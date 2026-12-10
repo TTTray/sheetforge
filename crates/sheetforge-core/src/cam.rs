@@ -139,6 +139,27 @@ pub struct Operation {
     /// Reverse the natural cut direction (CW outside / CCW holes). For CCW-swirl torches.
     #[serde(default)]
     pub reverse: bool,
+    /// Micro-joint tabs per outer part (0 = none).
+    #[serde(default)]
+    pub tabs: u32,
+    #[serde(default = "default_tab_width")]
+    pub tab_width: f64,
+    #[serde(default)]
+    pub order: CutOrder,
+}
+
+fn default_tab_width() -> f64 {
+    0.06 * 25.4
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CutOrder {
+    /// Shortest travel: nearest neighbour improved with 2-opt.
+    #[default]
+    Optimized,
+    Nearest,
+    LeftToRight,
+    BottomToTop,
 }
 
 impl Default for Operation {
@@ -155,6 +176,9 @@ impl Default for Operation {
             hole: HoleOpts::default(),
             start: StartMode::Auto,
             reverse: false,
+            tabs: 0,
+            tab_width: default_tab_width(),
+            order: CutOrder::Optimized,
         }
     }
 }
@@ -219,6 +243,12 @@ pub struct Cut {
     /// A spot mark: pierce only, no motion.
     #[serde(default)]
     pub mark: bool,
+    /// Edge restart after a tab: no probing, no pierce delay.
+    #[serde(default)]
+    pub restart: bool,
+    /// The next cut is a restart of this part (pause the torch, don't retract).
+    #[serde(default)]
+    pub pause_after: bool,
 }
 
 impl Cut {
@@ -264,13 +294,17 @@ impl Toolpath {
             let l = c.length();
             s.cut_length += l;
             s.seconds += l / c.feed.max(1.0) * 60.0;
-            if let Some(op) = doc.operations.get(c.op) {
-                s.seconds += op.tool.pierce_delay + op.tool.end_delay;
+            if let Some(op) = doc.operations.get(c.op)
+                && !c.restart
+            {
+                s.seconds += if c.mark { op.hole.mark_delay } else { op.tool.pierce_delay } + op.tool.end_delay;
                 if op.tool.ihs {
                     s.seconds += ihs_seconds;
                 }
             }
-            s.pierces += 1;
+            if !c.restart {
+                s.pierces += 1;
+            }
             pos = c.end();
         }
         s
@@ -381,11 +415,152 @@ fn generate_op(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, tp: &
     // Parts: top-level contours ordered nearest-neighbour; each part cuts its holes (and anything
     // inside those holes) first.
     let mut roots: Vec<usize> = (0..items.len()).filter(|&i| items[i].parent.is_none()).collect();
-    while !roots.is_empty() {
-        let k = nearest(&items, &roots, *cursor);
-        let i = roots.swap_remove(k);
-        ctx.cut_part(&items, i, cursor, tp);
+    match op.order {
+        CutOrder::Nearest => {
+            while !roots.is_empty() {
+                let k = nearest(&items, &roots, *cursor);
+                let i = roots.swap_remove(k);
+                ctx.cut_part(&items, i, cursor, tp);
+            }
+        }
+        order => {
+            let ordered = order_roots(&items, roots, *cursor, order);
+            for i in ordered {
+                ctx.cut_part(&items, i, cursor, tp);
+            }
+        }
     }
+}
+
+fn order_roots(items: &[Item], mut roots: Vec<usize>, start: V2, order: CutOrder) -> Vec<usize> {
+    let c = |i: usize| items[i].bbox.center();
+    match order {
+        CutOrder::LeftToRight => {
+            roots.sort_by(|&a, &b| items[a].bbox.min.x.partial_cmp(&items[b].bbox.min.x).unwrap().then(items[a].bbox.min.y.partial_cmp(&items[b].bbox.min.y).unwrap()));
+            roots
+        }
+        CutOrder::BottomToTop => {
+            roots.sort_by(|&a, &b| items[a].bbox.min.y.partial_cmp(&items[b].bbox.min.y).unwrap().then(items[a].bbox.min.x.partial_cmp(&items[b].bbox.min.x).unwrap()));
+            roots
+        }
+        _ => {
+            // Nearest neighbour on part centres, then 2-opt.
+            let mut route = vec![];
+            let mut pos = start;
+            let mut left = roots;
+            while !left.is_empty() {
+                let (k, _) = left.iter().enumerate().map(|(k, &i)| (k, c(i).dist(pos))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).unwrap();
+                let i = left.swap_remove(k);
+                pos = c(i);
+                route.push(i);
+            }
+            let n = route.len();
+            if n < 4 || n > 2500 {
+                return route;
+            }
+            let pt = |k: usize, route: &[usize]| if k == 0 { start } else { c(route[k - 1]) };
+            for _pass in 0..30 {
+                let mut improved = false;
+                for i in 1..n {
+                    for j in i + 1..=n {
+                        // Reverse route[i-1..j-1] (open path from `start`).
+                        let a = pt(i - 1, &route);
+                        let b = c(route[i - 1]);
+                        let cc = c(route[j - 1]);
+                        let d = if j < n { Some(c(route[j])) } else { None };
+                        let before = a.dist(b) + d.map_or(0.0, |d| cc.dist(d));
+                        let after = a.dist(cc) + d.map_or(0.0, |d| b.dist(d));
+                        if after + 1e-9 < before {
+                            route[i - 1..j].reverse();
+                            improved = true;
+                        }
+                    }
+                }
+                if !improved {
+                    break;
+                }
+            }
+            route
+        }
+    }
+}
+
+/// Cut a closed outer profile into pieces separated by `tabs` uncut micro-joints.
+fn split_tabs(cut: Cut, tabs: u32, width: f64) -> Vec<Cut> {
+    let segs = cut.segs();
+    let profile: Vec<Seg> = segs[cut.profile_start..cut.profile_end].to_vec();
+    let total: f64 = profile.iter().map(|s| s.length()).sum();
+    let n = tabs as f64;
+    if total < width * n * 4.0 || width <= 0.0 {
+        return vec![cut];
+    }
+    // Gap centres evenly spaced, offset half a pitch so none sits on the lead-in.
+    let gaps: Vec<(f64, f64)> = (0..tabs).map(|k| {
+        let c = total * (k as f64 + 0.5) / n;
+        (c - width / 2.0, c + width / 2.0)
+    }).collect();
+    let mut keep = vec![];
+    let mut a = 0.0;
+    for (g0, g1) in &gaps {
+        keep.push((a, *g0));
+        a = *g1;
+    }
+    keep.push((a, total));
+    let mut out = vec![];
+    let last = keep.len() - 1;
+    for (k, (a, b)) in keep.into_iter().enumerate() {
+        let piece = slice_segs(&profile, a, b);
+        if piece.is_empty() {
+            continue;
+        }
+        let mut moves: Vec<Move> = vec![];
+        let (pierce, profile_start) = if k == 0 {
+            moves.extend_from_slice(&cut.moves[..cut.profile_start]);
+            (cut.pierce, cut.profile_start)
+        } else {
+            (piece[0].start(), 0)
+        };
+        moves.extend(piece.iter().map(seg_move));
+        let profile_end = moves.len();
+        if k == last {
+            moves.extend_from_slice(&cut.moves[cut.profile_end..]);
+        }
+        out.push(Cut {
+            pierce,
+            moves,
+            profile_start,
+            profile_end,
+            restart: k > 0,
+            pause_after: k < last,
+            ..cut.clone()
+        });
+    }
+    out
+}
+
+/// Sub-path of `segs` between arc lengths a and b.
+fn slice_segs(segs: &[Seg], a: f64, b: f64) -> Vec<Seg> {
+    let mut out = vec![];
+    let mut s0 = 0.0;
+    for seg in segs {
+        let l = seg.length();
+        let s1 = s0 + l;
+        if s1 > a + 1e-9 && s0 < b - 1e-9 && l > 1e-12 {
+            let t0 = ((a - s0) / l).clamp(0.0, 1.0);
+            let t1 = ((b - s0) / l).clamp(0.0, 1.0);
+            let sub = match *seg {
+                Seg::Line { a: p, b: q } => Seg::Line { a: p.lerp(q, t0), b: p.lerp(q, t1) },
+                Seg::Arc { c, r, start, sweep, .. } => {
+                    let st = start + sweep * t0;
+                    let sw = sweep * (t1 - t0);
+                    Seg::Arc { a: c + V2::from_angle(st) * r, b: c + V2::from_angle(st + sw) * r, c, r, start: st, sweep: sw }
+                }
+            };
+            out.push(sub);
+        }
+        s0 = s1;
+    }
+    out
 }
 
 fn nearest(items: &[Item], list: &[usize], cursor: V2) -> usize {
@@ -462,7 +637,7 @@ impl Ctx<'_> {
                 TinyHole::Skip => return,
                 TinyHole::Mark => {
                     let c = item.contour.centroid();
-                    tp.cuts.push(Cut { op: self.oi, entity: item.entity, kind, pierce: c, moves: vec![], profile_start: 0, profile_end: 0, feed: op.tool.feed, thc: false, small_hole: true, mark: true });
+                    tp.cuts.push(Cut { op: self.oi, entity: item.entity, kind, pierce: c, moves: vec![], profile_start: 0, profile_end: 0, feed: op.tool.feed, thc: false, small_hole: true, mark: true, restart: false, pause_after: false });
                     *cursor = c;
                     return;
                 }
@@ -485,8 +660,11 @@ impl Ctx<'_> {
                 self.fit_hole_start(&mut path, item, *cursor);
             }
             let cut = self.build_closed(item.entity, kind, path, item, small, round);
-            *cursor = cut.end();
-            tp.cuts.push(cut);
+            let pieces = if kind == CutKind::Outer && op.tabs > 0 { split_tabs(cut, op.tabs, op.tab_width) } else { vec![cut] };
+            for cut in pieces {
+                *cursor = cut.end();
+                tp.cuts.push(cut);
+            }
         }
     }
 
@@ -693,7 +871,7 @@ impl Ctx<'_> {
                 len *= 0.5;
             }
         }
-        Cut { op: self.oi, entity, kind, pierce, moves, profile_start, profile_end, feed, thc, small_hole: small, mark: false }
+        Cut { op: self.oi, entity, kind, pierce, moves, profile_start, profile_end, feed, thc, small_hole: small, mark: false, restart: false, pause_after: false }
     }
 
     fn open_cut(&self, entity: Id, c: Contour, _cursor: &mut V2) -> Option<Cut> {
@@ -707,7 +885,7 @@ impl Ctx<'_> {
             moves.push(seg_move(&seg));
         }
         let n = moves.len();
-        Some(Cut { op: self.oi, entity, kind: CutKind::Open, pierce, moves, profile_start: 0, profile_end: n, feed: op.tool.feed, thc: op.tool.thc, small_hole: false, mark: false })
+        Some(Cut { op: self.oi, entity, kind: CutKind::Open, pierce, moves, profile_start: 0, profile_end: n, feed: op.tool.feed, thc: op.tool.thc, small_hole: false, mark: false, restart: false, pause_after: false })
     }
 }
 
@@ -811,6 +989,41 @@ mod tests {
         assert!((bb.w() - (100.0 + k)).abs() < 1e-6);
         // Pierce is outside the part.
         assert!(!Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)).contains(outer.pierce));
+    }
+
+    #[test]
+    fn tabs_split_outer() {
+        let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0))]);
+        d.operations[0].tabs = 3;
+        d.operations[0].tab_width = 2.0;
+        let tp = generate(&d);
+        assert_eq!(tp.cuts.len(), 4);
+        assert!(!tp.cuts[0].restart && tp.cuts[0].pause_after);
+        assert!(tp.cuts[3].restart && !tp.cuts[3].pause_after);
+        let cut: f64 = tp.cuts.iter().map(|c| c.segs()[c.profile_start..c.profile_end].iter().map(|s| s.length()).sum::<f64>()).sum();
+        let k = d.operations[0].tool.kerf;
+        // Outward offset rounds the corners: 4 sides + a full circle of radius k/2.
+        let perim = 400.0 + std::f64::consts::PI * k;
+        assert!((cut - (perim - 6.0)).abs() < 1e-6, "{cut} vs {}", perim - 6.0);
+    }
+
+    #[test]
+    fn optimized_order_not_worse() {
+        let mut cs = vec![];
+        for i in 0..6 {
+            for j in 0..6 {
+                let x = ((i * 37 + j * 11) % 6) as f64 * 40.0;
+                let y = ((j * 23 + i * 7) % 6) as f64 * 40.0;
+                cs.push(Contour::rect(v2(x, y), v2(x + 20.0, y + 20.0)));
+            }
+        }
+        let mut d = doc_with(cs);
+        let rapids = |d: &Document| generate(d).stats(d, 10000.0, 0.0).rapid_length;
+        d.operations[0].order = CutOrder::Nearest;
+        let nn = rapids(&d);
+        d.operations[0].order = CutOrder::Optimized;
+        let opt = rapids(&d);
+        assert!(opt <= nn * 1.05, "opt {opt} nn {nn}");
     }
 
     #[test]

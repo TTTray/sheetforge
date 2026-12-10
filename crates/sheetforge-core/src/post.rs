@@ -50,6 +50,12 @@ pub struct Post {
     pub arc_ccw: String,
     #[serde(default)]
     pub cut_end: String,
+    /// Torch off before a tab gap (no retract). Empty = use cut_end.
+    #[serde(default)]
+    pub cut_pause: String,
+    /// Torch back on after a tab gap (edge start, no probe/pierce). Empty = use pierce.
+    #[serde(default)]
+    pub restart: String,
     #[serde(default)]
     pub footer: String,
     #[serde(default = "default_comment")]
@@ -269,7 +275,11 @@ impl Post {
                     c
                 }, d));
             }
-            em.push_block(&expand(&self.pierce, &v, d));
+            if cut.restart && !self.restart.is_empty() {
+                em.push_block(&expand(&self.restart, &v, d));
+            } else {
+                em.push_block(&expand(&self.pierce, &v, d));
+            }
             last_feed = None; // pierce block may have set its own feed (plunge)
             let feed_out = cut.feed * sc;
             let mut p = cut.pierce;
@@ -305,7 +315,11 @@ impl Post {
                 }
             }
             pos = p;
-            em.push_block(&expand(&self.cut_end, &v, d));
+            if cut.pause_after && !self.cut_pause.is_empty() {
+                em.push_block(&expand(&self.cut_pause, &v, d));
+            } else {
+                em.push_block(&expand(&self.cut_end, &v, d));
+            }
         }
         em.push_block(&expand(&self.footer, &base, d));
         let mut s = em.lines.join("\n");
@@ -392,6 +406,14 @@ M5
 {?end_delay}G4 P{end_delay}{/end_delay}
 {?ihs}G0 Z{safe_z}{/ihs}
 """
+cut_pause = """
+H0
+M5
+"""
+restart = """
+M3
+{?thc}H1{/thc}
+"""
 footer = """
 M5
 M30
@@ -418,6 +440,8 @@ line = "G1 X{x} Y{y}{F}"
 arc_cw = "G2 X{x} Y{y} I{i} J{j}{F}"
 arc_ccw = "G3 X{x} Y{y} I{i} J{j}{F}"
 cut_end = "M5 $0"
+cut_pause = "M5 $0"
+restart = "M3 $0 S1"
 footer = """
 G0 X0 Y0
 M2
@@ -448,6 +472,8 @@ cut_end = """
 M5
 {?end_delay}G4 P{end_delay}{/end_delay}
 """
+cut_pause = "M5"
+restart = "M3 S1000"
 footer = """
 M5
 G0 X0 Y0
@@ -488,6 +514,8 @@ M5
 {?end_delay}G4 P{end_delay}{/end_delay}
 G0 Z{safe_z}
 """
+cut_pause = "M5"
+restart = "M3"
 footer = """
 G0 Z{safe_z}
 G0 X0 Y0

@@ -72,7 +72,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "list_operations", description: "List cut operations with their settings (doc units).", schema: || obj(json!({}), &[]) },
         CommandInfo {
             name: "set_operation",
-            description: "Create or change a cut operation. index omitted = add new. Fields (doc units, feed per minute): name, enabled, side(auto/outside/inside/online), tool (cut chart name), kerf, feed, amps, pierce_height, cut_height, pierce_delay, thc, ihs, lead_in(none/line/arc), lead_in_length, lead_out, lead_out_length, overcut, layers [names].",
+            description: "Create or change a cut operation. index omitted = add new. Fields (doc units, feed per minute): name, enabled, side(auto/outside/inside/online), tool (cut chart name), kerf, feed, amps, pierce_height, cut_height, pierce_delay, thc, ihs, lead_in(none/line/arc), lead_in_length, lead_out, lead_out_length, overcut, layers [names], tabs (micro-joints per part), tab_width, order (optimized/nearest/left_to_right/bottom_to_top).",
             schema: || obj(json!({"index": {"type": "integer"}, "name": {"type": "string"}, "tool": {"type": "string"}, "side": {"type": "string"}, "kerf": {"type": "number"}, "feed": {"type": "number"}}), &[]),
         },
         CommandInfo { name: "remove_operation", description: "Remove an operation by index.", schema: || obj(json!({"index": {"type": "integer"}}), &["index"]) },
@@ -539,6 +539,20 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             if let Some(v) = p.get("thc").and_then(|v| v.as_bool()) {
                 op.tool.thc = v;
             }
+            if let Some(v) = num(p, "tabs") {
+                op.tabs = v.max(0.0) as u32;
+            }
+            if let Some(v) = num(p, "tab_width") {
+                op.tab_width = mm(v);
+            }
+            if let Some(v) = s(p, "order") {
+                op.order = match v {
+                    "nearest" => cam::CutOrder::Nearest,
+                    "left_to_right" => cam::CutOrder::LeftToRight,
+                    "bottom_to_top" => cam::CutOrder::BottomToTop,
+                    _ => cam::CutOrder::Optimized,
+                };
+            }
             if let Some(v) = p.get("ihs").and_then(|v| v.as_bool()) {
                 op.tool.ihs = v;
             }
@@ -669,6 +683,7 @@ fn op_json(doc: &Document, i: usize, o: &Operation) -> Value {
         "lead_in": format!("{:?}", o.lead_in.kind).to_lowercase(), "lead_in_length": round(u.from_mm(o.lead_in.length)),
         "lead_out": format!("{:?}", o.lead_out.kind).to_lowercase(), "lead_out_length": round(u.from_mm(o.lead_out.length)),
         "overcut": round(u.from_mm(o.overcut)),
+        "tabs": o.tabs, "tab_width": round(u.from_mm(o.tab_width)), "order": format!("{:?}", o.order).to_lowercase(),
     })
 }
 

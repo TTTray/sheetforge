@@ -758,6 +758,23 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
         ui.label("Direction");
         ui.checkbox(&mut op.reverse, "Reverse (CCW-swirl torch)");
         ui.end_row();
+        ui.label("Cut order");
+        egui::ComboBox::from_id_salt("order").selected_text(format!("{:?}", op.order)).show_ui(ui, |ui| {
+            use sheetforge_core::cam::CutOrder;
+            ui.selectable_value(&mut op.order, CutOrder::Optimized, "Optimized (least travel)");
+            ui.selectable_value(&mut op.order, CutOrder::Nearest, "Nearest next");
+            ui.selectable_value(&mut op.order, CutOrder::LeftToRight, "Left to right");
+            ui.selectable_value(&mut op.order, CutOrder::BottomToTop, "Bottom to top");
+        });
+        ui.end_row();
+        ui.label("Tabs");
+        ui.horizontal(|ui| {
+            ui.add(egui::DragValue::new(&mut op.tabs).range(0..=24)).on_hover_text("Micro-joints per part: small uncut bridges that stop parts tipping into the slats");
+            if op.tabs > 0 {
+                len_edit(ui, "wide", &mut op.tab_width, u);
+            }
+        });
+        ui.end_row();
     });
     ui.add_space(6.0);
     section_label(ui, "Small holes");
