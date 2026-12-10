@@ -90,6 +90,8 @@ pub struct Dialogs {
     pub plate_open: bool,
     pub plate_dist: f64,
     pub plate_layer: bool,
+    pub pattern_open: bool,
+    pub pattern: generators::PatternOpts,
 }
 
 impl Default for Dialogs {
@@ -146,6 +148,8 @@ impl Default for Dialogs {
             plate_open: false,
             plate_dist: 0.375 * 25.4,
             plate_layer: true,
+            pattern_open: false,
+            pattern: Default::default(),
         }
     }
 }
@@ -176,6 +180,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     misc_windows(app, ctx);
     corner_window(app, ctx);
     plate_window(app, ctx);
+    pattern_window(app, ctx);
     kerf_window(app, ctx);
 }
 
@@ -214,6 +219,78 @@ fn corner_window(app: &mut App, ctx: &egui::Context) {
         Some("chamfer") => app.fillet_selection(app.dialogs.corner_r, true),
         Some("simplify") => app.simplify_selection(app.dialogs.simplify_tol),
         _ => {}
+    }
+}
+
+fn pattern_window(app: &mut App, ctx: &egui::Context) {
+    use generators::PatternKind;
+    let mut open = app.dialogs.pattern_open;
+    let u = app.doc.units;
+    // The boundary: largest closed loop in the selection; holes: other loops inside it.
+    let boundary = app
+        .doc
+        .entities
+        .iter()
+        .filter(|e| app.sel.contains(&e.id))
+        .flat_map(|e| e.contours.iter())
+        .filter(|c| c.closed)
+        .max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap())
+        .cloned();
+    let mut go = false;
+    egui::Window::new("Pattern fill").open(&mut open).default_width(300.0).show(ctx, |ui| {
+        let o = &mut app.dialogs.pattern;
+        ui.label(RichText::new("Fills the selected shape with holes — speaker grilles, lightening holes, perforated art. Keeps a web from every edge and existing hole.").small().color(theme::TEXT_DIM));
+        ui.horizontal_wrapped(|ui| {
+            for (k, n) in [(PatternKind::Circle, "Circles"), (PatternKind::Hexagon, "Hexagons"), (PatternKind::Square, "Squares"), (PatternKind::Diamond, "Diamonds"), (PatternKind::Slot, "Slots")] {
+                ui.selectable_value(&mut o.kind, k, n);
+            }
+        });
+        egui::Grid::new("pat").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Hole size");
+            len_edit(ui, "", &mut o.size, u);
+            ui.end_row();
+            ui.label("Spacing (c-c)");
+            len_edit(ui, "", &mut o.pitch, u);
+            ui.end_row();
+            ui.label("Edge margin");
+            len_edit(ui, "", &mut o.margin, u);
+            ui.end_row();
+            ui.label("Honeycomb");
+            ui.checkbox(&mut o.stagger, "Offset alternate rows");
+            ui.end_row();
+            ui.label("Angle");
+            ui.add(egui::DragValue::new(&mut o.angle).speed(1.0).suffix("°"));
+            ui.end_row();
+        });
+        if o.pitch < o.size + 0.03 * 25.4 {
+            ui.label(RichText::new("Spacing is tighter than size + a minimal web — the webs will burn away.").color(theme::WARN).small());
+        }
+        match &boundary {
+            Some(b) => {
+                let bb = b.bbox();
+                let holes: Vec<Contour> = app.doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| c.closed && *c != b && bb.contains_box(&c.bbox())).cloned().collect();
+                let n = generators::pattern_fill(b, &holes, o).len();
+                ui.label(format!("{n} holes will be added"));
+                if ui.add_enabled(n > 0, egui::Button::new(RichText::new("Fill").strong())).clicked() {
+                    go = true;
+                }
+            }
+            None => {
+                ui.label(RichText::new("Select a closed shape to fill").color(theme::WARN));
+            }
+        }
+    });
+    app.dialogs.pattern_open = open;
+    if go && let Some(b) = boundary {
+        let bb = b.bbox();
+        let holes: Vec<Contour> = app.doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| c.closed && **c != b && bb.contains_box(&c.bbox())).cloned().collect();
+        let cs = generators::pattern_fill(&b, &holes, &app.dialogs.pattern);
+        app.checkpoint();
+        let layer = app.active_layer();
+        let n = cs.len();
+        let id = app.doc.add_entity(layer, cs, None);
+        app.sel.push(id);
+        app.status(format!("Added {n} pattern holes"));
     }
 }
 

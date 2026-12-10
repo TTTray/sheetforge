@@ -66,6 +66,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "offset", description: "Offset outlines by distance (doc units, positive = grow). keep=true keeps originals.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}, "keep": {"type": "boolean"}}), &["ids", "distance"]) },
         CommandInfo { name: "fillet", description: "Round (or chamfer=true) sharp line-line corners of shapes. radius in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "radius": {"type": "number"}, "chamfer": {"type": "boolean"}}), &["radius"]) },
         CommandInfo { name: "simplify", description: "Re-fit dense paths (traced/downloaded art) into fewer lines and arcs within tolerance (doc units). Returns vertex counts.", schema: || obj(json!({"ids": {"type": "array"}, "tolerance": {"type": "number"}}), &[]) },
+        CommandInfo { name: "pattern_fill", description: "Fill a closed shape (id) with a grid of holes — speaker grilles, lightening, decoration. kind: circle/hexagon/square/diamond/slot; size, pitch, margin in doc units; stagger (honeycomb); angle degrees. Avoids existing holes inside the shape.", schema: || obj(json!({"id": {"type": "integer"}, "kind": {"type": "string"}, "size": {"type": "number"}, "pitch": {"type": "number"}, "margin": {"type": "number"}, "stagger": {"type": "boolean"}, "angle": {"type": "number"}}), &["id"]) },
         CommandInfo { name: "weld", description: "Merge overlapping shapes (script text, layered art) into one clean outline set so overlaps aren't cut through.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
         CommandInfo { name: "backing_plate", description: "Make a solid plate around art: offsets the selected shapes' outlines by distance (doc units) and merges them. Great for turning letters or silhouettes into one connected piece.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}}), &["distance"]) },
         CommandInfo { name: "add_bridges", description: "Stencil bridges so islands (letter centres) stay attached. width in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "width": {"type": "number"}, "vertical": {"type": "boolean"}}), &["ids"]) },
@@ -424,6 +425,45 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 }
             }
             Ok(json!({"vertices_before": before, "vertices_after": after}))
+        }
+        "pattern_fill" => {
+            let id = p.get("id").and_then(|v| v.as_u64()).ok_or("missing id")?;
+            let e = doc.entity(id).cloned().ok_or("no such shape")?;
+            let boundary = e.contours.iter().filter(|c| c.closed).max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()).cloned().ok_or("shape has no closed outline")?;
+            // Existing holes: any other closed contour inside the boundary.
+            let bb = boundary.bbox();
+            let holes: Vec<Contour> = doc.entities.iter().flat_map(|x| x.contours.iter()).filter(|c| c.closed && **c != boundary && bb.contains_box(&c.bbox())).cloned().collect();
+            let mut o = crate::generators::PatternOpts::default();
+            o.kind = match s(p, "kind") {
+                Some("hexagon") | Some("hex") => crate::generators::PatternKind::Hexagon,
+                Some("square") => crate::generators::PatternKind::Square,
+                Some("diamond") => crate::generators::PatternKind::Diamond,
+                Some("slot") => crate::generators::PatternKind::Slot,
+                _ => crate::generators::PatternKind::Circle,
+            };
+            if let Some(v) = num(p, "size") {
+                o.size = mm(v);
+            }
+            if let Some(v) = num(p, "pitch") {
+                o.pitch = mm(v);
+            }
+            if let Some(v) = num(p, "margin") {
+                o.margin = mm(v);
+            }
+            if let Some(v) = p.get("stagger").and_then(|v| v.as_bool()) {
+                o.stagger = v;
+            }
+            if let Some(v) = num(p, "angle") {
+                o.angle = v;
+            }
+            let cs = crate::generators::pattern_fill(&boundary, &holes, &o);
+            let n = cs.len();
+            if n == 0 {
+                return Err("no room for any holes with these settings".into());
+            }
+            let nid = doc.add_entity(e.layer, cs, None);
+            doc.entity_mut(nid).unwrap().group = e.group;
+            Ok(json!({"id": nid, "holes": n}))
         }
         "weld" => {
             let ids = ids(doc, p);

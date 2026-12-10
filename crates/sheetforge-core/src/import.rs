@@ -216,8 +216,18 @@ fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Impor
     let mut out = Imported::default();
     let mut skipped: HashMap<&'static str, usize> = HashMap::new();
     let root = Xform::scale(scale, scale);
+    // Layers that should never be cut: switched off in the DXF, or AutoCAD's Defpoints.
+    let hidden: std::collections::HashSet<String> = drawing.layers().filter(|l| !l.is_layer_on || l.name.eq_ignore_ascii_case("defpoints")).map(|l| l.name.clone()).collect();
+    let mut hidden_count = 0usize;
     for e in drawing.entities() {
+        if hidden.contains(&e.common.layer) || e.common.is_visible == false {
+            hidden_count += 1;
+            continue;
+        }
         dxf_entity(e, &root, &blocks, &mut loose, &mut out, &mut skipped, opts, 0, None);
+    }
+    if hidden_count > 0 {
+        out.warnings.push(format!("Skipped {hidden_count} entities on hidden/Defpoints layers"));
     }
     let mut names: Vec<String> = loose.keys().cloned().collect();
     names.sort();

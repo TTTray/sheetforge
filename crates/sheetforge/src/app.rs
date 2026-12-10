@@ -1244,6 +1244,10 @@ impl App {
                     }
                 }
                 Ribbon::Make => {
+                    if icons::big_button(ui, Icon::Array, "Pattern fill", self.dialogs.pattern_open, "Fill the selected shape with a grid of holes (grilles, lightening, decoration)").clicked() {
+                        self.dialogs.pattern_open = true;
+                    }
+                    group_sep(ui);
                     let gens = [
                         ("Flange", Icon::Circle),
                         ("Gusset", Icon::Polygon),

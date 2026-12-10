@@ -386,6 +386,87 @@ pub fn add_bridges(contours: &[Contour], width: f64, vertical: bool, cutout_dept
     out
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum PatternKind {
+    Circle,
+    Hexagon,
+    Square,
+    Diamond,
+    Slot,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PatternOpts {
+    pub kind: PatternKind,
+    /// Hole size (diameter / across flats), mm.
+    pub size: f64,
+    /// Centre-to-centre spacing, mm.
+    pub pitch: f64,
+    /// Minimum web to the boundary and to existing holes, mm.
+    pub margin: f64,
+    /// Offset every other row by half a pitch (honeycomb).
+    pub stagger: bool,
+    /// Grid rotation, degrees.
+    pub angle: f64,
+}
+
+impl Default for PatternOpts {
+    fn default() -> Self {
+        PatternOpts { kind: PatternKind::Circle, size: 0.25 * IN, pitch: 0.375 * IN, margin: 0.25 * IN, stagger: true, angle: 0.0 }
+    }
+}
+
+/// Fill the region inside `boundary` (minus `holes`) with a grid of holes.
+pub fn pattern_fill(boundary: &Contour, holes: &[Contour], o: &PatternOpts) -> Vec<Contour> {
+    let mut out = vec![];
+    if o.pitch <= 0.0 || o.size <= 0.0 || !boundary.closed {
+        return out;
+    }
+    let poly = boundary.flatten(0.05);
+    let hole_polys: Vec<Vec<V2>> = holes.iter().map(|h| h.flatten(0.05)).collect();
+    let bb = boundary.bbox();
+    let c0 = bb.center();
+    let rot = Xform::rotate(o.angle.to_radians());
+    let r = o.size / 2.0;
+    // Radius of the shape's circumscribed circle, for clearance checks.
+    let reach = match o.kind {
+        PatternKind::Hexagon => r / (PI / 6.0).cos(),
+        PatternKind::Square => r * std::f64::consts::SQRT_2,
+        PatternKind::Diamond => r,
+        PatternKind::Slot => r * 2.0,
+        PatternKind::Circle => r,
+    };
+    let row_h = if o.stagger { o.pitch * (3f64).sqrt() / 2.0 } else { o.pitch };
+    let span = bb.w().hypot(bb.h()) / 2.0 + o.pitch;
+    let nx = (span / o.pitch).ceil() as i64;
+    let ny = (span / row_h).ceil() as i64;
+    for j in -ny..=ny {
+        for i in -nx..=nx {
+            let off = if o.stagger && j.rem_euclid(2) == 1 { o.pitch / 2.0 } else { 0.0 };
+            let local = v2(i as f64 * o.pitch + off, j as f64 * row_h);
+            let c = c0 + rot.apply_vec(local);
+            if !bb.contains(c) || !point_in_poly(&poly, c) || boundary.distance(c) < o.margin + reach {
+                continue;
+            }
+            if holes.iter().zip(&hole_polys).any(|(h, hp)| point_in_poly(hp, c) || h.distance(c) < o.margin + reach) {
+                continue;
+            }
+            let shape = match o.kind {
+                PatternKind::Circle => Contour::circle(c, r),
+                PatternKind::Hexagon => Contour::polygon(c, r / (PI / 6.0).cos(), 6, o.angle.to_radians() + PI / 6.0),
+                PatternKind::Square => Contour::polygon(c, r * std::f64::consts::SQRT_2, 4, o.angle.to_radians() + PI / 4.0),
+                PatternKind::Diamond => Contour::polygon(c, r, 4, o.angle.to_radians()),
+                PatternKind::Slot => {
+                    let d = rot.apply_vec(v2(r, 0.0));
+                    Contour::slot(c - d, c + d, r / 2.0)
+                }
+            };
+            out.push(shape);
+        }
+    }
+    out
+}
+
 /// Weld overlapping shapes (script lettering, layered art) into clean outlines with holes.
 /// Uses nesting depth to tell holes from fills, so it works for any imported art.
 pub fn weld(contours: &[Contour], tol: f64) -> Vec<Contour> {
@@ -493,6 +574,20 @@ mod tests {
         let cs = generate("Sign", &defaults("Sign"), V2::ZERO);
         // plate + 4 border pieces + 2 mounting holes
         assert_eq!(cs.len(), 7, "{}", cs.len());
+    }
+
+    #[test]
+    fn pattern_fill_respects_margin() {
+        let plate = Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0));
+        let hole = Contour::circle(v2(50.0, 50.0), 15.0);
+        let o = PatternOpts { size: 5.0, pitch: 8.0, margin: 3.0, ..Default::default() };
+        let cs = pattern_fill(&plate, &[hole.clone()], &o);
+        assert!(cs.len() > 50, "{}", cs.len());
+        for c in &cs {
+            let ctr = c.bbox().center();
+            assert!(plate.distance(ctr) >= 3.0 + 2.5 - 1e-9);
+            assert!(hole.distance(ctr) >= 3.0 + 2.5 - 1e-9 && !hole.contains(ctr));
+        }
     }
 
     #[test]

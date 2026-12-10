@@ -310,7 +310,8 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
         ui.label(format!("{} cuts · {} pierces", tp.cuts.len(), st.pierces));
         ui.label(format!("Cut length {} {} · rapids {} {}", u.fmt(st.cut_length), u.suffix(), u.fmt(st.rapid_length), u.suffix()));
         ui.label(format!("Estimated time {}", sheetforge_core::util::fmt_duration(st.seconds)));
-        ui.label(RichText::new(format!("≈ {:.1} consumable pierces used (electrode/tip life ~300 pierces)", st.pierces as f64)).small().color(theme::TEXT_DIM));
+        let sets = st.pierces as f64 / 300.0;
+        ui.label(RichText::new(format!("Consumables: ≈ {:.0}% of a tip/electrode set (~300 pierces each)", sets * 100.0)).small().color(theme::TEXT_DIM));
         for w in &tp.warnings {
             ui.label(RichText::new(format!("⚠ {w}")).color(theme::WARN).small());
         }
