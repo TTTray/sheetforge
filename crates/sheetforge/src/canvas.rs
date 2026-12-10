@@ -51,7 +51,7 @@ impl View {
         let before = self.s2w(screen);
         self.scale = (self.scale * factor).clamp(0.005, 5000.0);
         let after = self.s2w(screen);
-        self.center = self.center + (before - after);
+        self.center += (before - after);
     }
 }
 
@@ -138,7 +138,6 @@ pub struct Interaction {
     pub hover: Option<Id>,
     pub snap: Option<(V2, SnapKind)>,
     pub cursor: V2,
-    pub last_click_time: f64,
 }
 
 /// Triangulated "finished metal" preview: world-space triangles per part region.
@@ -181,7 +180,7 @@ pub fn build_metal(doc: &sheetforge_core::Document) -> Vec<(Vec<V2>, Vec<u32>)> 
     }
     let mut out = vec![];
     for i in 0..n {
-        if depth[i] % 2 != 0 {
+        if !depth[i].is_multiple_of(2) {
             continue;
         }
         let mut verts: Vec<V2> = loops[i].0.clone();
@@ -314,7 +313,7 @@ impl App {
                     self.view.zoom_at(p, (scroll.y as f64 * 0.0025).exp());
                 } else if scroll.x != 0.0 || (mods.shift && scroll.y != 0.0) {
                     let d = if mods.shift { vec2(scroll.y, 0.0) } else { scroll };
-                    self.view.center = self.view.center - v2(d.x as f64 / self.view.scale, -d.y as f64 / self.view.scale);
+                    self.view.center -= v2(d.x as f64 / self.view.scale, -d.y as f64 / self.view.scale);
                 }
             }
         }
@@ -324,27 +323,25 @@ impl App {
             || (ui.input(|i| i.key_down(egui::Key::Space)) && resp.dragged_by(egui::PointerButton::Primary));
         if panning {
             let d = resp.drag_delta();
-            self.view.center = self.view.center - v2(d.x as f64 / self.view.scale, -d.y as f64 / self.view.scale);
+            self.view.center -= v2(d.x as f64 / self.view.scale, -d.y as f64 / self.view.scale);
         }
         let view = self.view;
 
         // Snapping for drawing tools.
         let drawing = !matches!(self.tool, Tool::Select | Tool::Pan);
         self.ix.snap = None;
-        if let Some(p) = pointer.filter(|_| hovering && !panning) {
-            if drawing || self.ix.drag_move.is_some() {
+        if let Some(p) = pointer.filter(|_| hovering && !panning)
+            && (drawing || self.ix.drag_move.is_some()) {
                 self.ix.snap = self.find_snap(p);
             }
-        }
         let snapped = self.ix.snap.map(|s| s.0).unwrap_or(self.ix.cursor);
 
         // Hover pick.
         self.ix.hover = None;
-        if hovering && !panning && self.ix.box_start.is_none() && self.ix.drag_move.is_none() && self.ix.handle.is_none() {
-            if let Some(p) = pointer {
+        if hovering && !panning && self.ix.box_start.is_none() && self.ix.drag_move.is_none() && self.ix.handle.is_none()
+            && let Some(p) = pointer {
                 self.ix.hover = self.pick(p, 7.0);
             }
-        }
 
         if self.tool == Tool::Select {
             if resp.secondary_clicked()
@@ -943,7 +940,7 @@ impl App {
         let tol = radius_px as f64 / v.scale;
         if self.snap_points {
             let mut best: Option<(V2, SnapKind, f64)> = None;
-            let mut consider = |p: V2, k: SnapKind, best: &mut Option<(V2, SnapKind, f64)>| {
+            let consider = |p: V2, k: SnapKind, best: &mut Option<(V2, SnapKind, f64)>| {
                 let d = p.dist(w);
                 if d <= tol && best.is_none_or(|b| d < b.2) {
                     *best = Some((p, k, d));

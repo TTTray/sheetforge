@@ -4,7 +4,12 @@ use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
 use std::f32::consts::{PI, TAU};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(dead_code)] // a few icons are drawn but not placed on the ribbon yet
 pub enum Icon {
+    New,
+    Undo,
+    Redo,
+    Move,
     Select,
     Pan,
     Line,
@@ -18,14 +23,10 @@ pub enum Icon {
     Ellipse,
     Text,
     Measure,
-    New,
     Open,
     Save,
     Import,
     Image,
-    Undo,
-    Redo,
-    Move,
     Rotate,
     Mirror,
     Array,
@@ -281,27 +282,6 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             p.circle_stroke(at(0.5, 0.5), w * 0.1, thin);
         }
     }
-}
-
-/// An icon button with tooltip. Returns the response.
-pub fn button(ui: &mut egui::Ui, icon: Icon, selected: bool, tip: &str) -> egui::Response {
-    let size = vec2(30.0, 30.0);
-    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
-    let hovered = resp.hovered();
-    let bg = if selected {
-        crate::theme::ACCENT_DIM
-    } else if hovered {
-        crate::theme::PANEL_HI
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, 5.0, bg);
-    if selected {
-        ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
-    }
-    let col = if selected { Color32::WHITE } else if hovered { crate::theme::HOVER } else { crate::theme::TEXT };
-    paint(ui.painter(), rect, icon, col);
-    resp.on_hover_text(tip)
 }
 
 /// Icon + label button for the ribbon.

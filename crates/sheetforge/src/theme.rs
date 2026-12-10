@@ -6,7 +6,6 @@ pub const fn hex(c: u32) -> Color32 {
     Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
-pub const BG: Color32 = hex(0x232831);
 pub const PANEL: Color32 = hex(0x2b313c);
 pub const PANEL_HI: Color32 = hex(0x353c49);
 pub const PANEL_LO: Color32 = hex(0x262b34);

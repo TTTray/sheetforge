@@ -18,7 +18,6 @@ pub struct Request {
 
 pub struct ControlServer {
     rx: Receiver<Request>,
-    pub port: u16,
 }
 
 impl ControlServer {
@@ -61,7 +60,7 @@ impl ControlServer {
                 });
             }
         });
-        Ok(ControlServer { rx, port })
+        Ok(ControlServer { rx })
     }
 }
 

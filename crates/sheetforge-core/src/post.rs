@@ -249,7 +249,7 @@ impl Post {
         em.push_block(&expand(&self.header, &base, d));
 
         let mut last_op: Option<usize> = None;
-        let mut last_feed: Option<f64> = None;
+        let mut last_feed: Option<f64>;
         let mut pos = V2 { x: f64::NAN, y: f64::NAN };
         for (ci, cut) in input.toolpath.cuts.iter().enumerate() {
             let Some(op) = input.doc.operations.get(cut.op) else { continue };
@@ -276,7 +276,6 @@ impl Post {
             if last_op != Some(cut.op) {
                 em.push_block(&expand(&self.op_start, &v, d));
                 last_op = Some(cut.op);
-                last_feed = None;
             }
             v.insert("x", Val::Num(cut.pierce.x * sc));
             v.insert("y", Val::Num(cut.pierce.y * sc));

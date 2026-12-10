@@ -127,10 +127,8 @@ pub fn chain(open: Vec<Contour>, tol: f64) -> Vec<Contour> {
             prev.verts.extend(cur.verts);
             cur = prev;
         }
-        if cur.verts.len() > 2 && cur.start().near(cur.end(), tol) {
-            cur.verts.pop();
-            cur.closed = true;
-        } else if cur.verts.len() == 2 && cur.verts[0].b.abs() > 0.0 && cur.start().near(cur.end(), tol) {
+        // Loops of 3+ vertices, or a 2-vertex chain whose arc comes back to its start.
+        if (cur.verts.len() > 2 || (cur.verts.len() == 2 && cur.verts[0].b.abs() > 0.0)) && cur.start().near(cur.end(), tol) {
             cur.verts.pop();
             cur.closed = true;
         }

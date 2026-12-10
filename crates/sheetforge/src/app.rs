@@ -115,7 +115,6 @@ pub struct App {
     pub dialogs: crate::dialogs::Dialogs,
     pub time: f64,
     pub control: Option<crate::control::ControlServer>,
-    pub screenshot_waiters: Vec<std::sync::mpsc::Sender<Result<serde_json::Value, String>>>,
     /// Synthetic input from the control port, one batch of events per frame.
     pub input_queue: std::collections::VecDeque<Vec<egui::Event>>,
     pub input_waiter: Option<(std::sync::mpsc::Sender<Result<serde_json::Value, String>>, u32)>,
@@ -271,7 +270,6 @@ impl App {
             dialogs: Default::default(),
             time: 0.0,
             control,
-            screenshot_waiters: vec![],
             input_queue: Default::default(),
             input_waiter: None,
             recent: vec![],
@@ -634,7 +632,7 @@ impl App {
             Ok(_) => {
                 self.lib.parts.retain(|p| p.name != part.name);
                 self.lib.parts.push(part);
-                self.lib.parts.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                self.lib.parts.sort_by_key(|a| a.name.to_lowercase());
                 self.status(format!("Saved \"{}\" to your parts library", name.trim()));
             }
             Err(e) => self.error(e),
@@ -858,7 +856,7 @@ impl App {
         let group = ents[0].group;
         self.doc.remove_entities(&self.sel.clone());
         let mut ids = vec![];
-        for c in keep.into_iter().chain(joined.into_iter()) {
+        for c in keep.into_iter().chain(joined) {
             let id = self.doc.add_entity(layer, vec![c], None);
             self.doc.entity_mut(id).unwrap().group = group;
             ids.push(id);
@@ -1610,7 +1608,7 @@ pub fn feed_edit(ui: &mut egui::Ui, mm_min: &mut f64, u: Units) -> egui::Respons
 }
 
 pub fn font_combo(ui: &mut egui::Ui, id: &str, family: &mut String, fonts: &FontLib) {
-    let fid = egui::Id::new(("font_filter", id));
+    let fid = egui::Id::NULL.with(("font_filter", id));
     egui::ComboBox::from_id_salt(id).width(150.0).selected_text(family.as_str()).height(420.0).show_ui(ui, |ui| {
         let mut filter: String = ui.ctx().data_mut(|d| d.get_temp::<String>(fid)).unwrap_or_default();
         ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Search fonts…").desired_width(180.0));

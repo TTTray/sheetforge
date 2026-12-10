@@ -519,7 +519,8 @@ pub fn outline(contours: &[Contour], dist: f64, corner_round: bool) -> Vec<Conto
         if inside {
             continue;
         }
-        let grown = if corner_round { crate::geom::offset_outward(c, dist) } else { crate::geom::offset_outward(c, dist) };
+        let grown = crate::geom::offset_outward(c, dist); // offsets round outside corners
+        let _ = corner_round;
         if let Some(g) = grown.into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) {
             let mut g = g;
             if !g.is_ccw() {

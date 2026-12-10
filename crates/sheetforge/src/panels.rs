@@ -135,7 +135,7 @@ fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
 
 fn parts_tab(app: &mut App, ui: &mut egui::Ui) {
     section_label(ui, "Your parts library");
-    let id = egui::Id::new("new_part_name");
+    let id = egui::Id::NULL.with("new_part_name");
     let mut name: String = ui.ctx().data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
     ui.horizontal(|ui| {
         ui.add_enabled(!app.sel.is_empty(), egui::TextEdit::singleline(&mut name).hint_text("Name for selection").desired_width(130.0));
@@ -439,7 +439,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui) {
     let mut y = bb.min.y;
     let mut w = bb.w();
     let mut h = bb.h();
-    let lock = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::new("lock_aspect"), || true));
+    let lock = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::NULL.with("lock_aspect"), || true));
     let mut lock_v = lock;
     let mut xf: Option<Xform> = None;
     egui::Grid::new("selxf").num_columns(4).spacing([6.0, 6.0]).show(ui, |ui| {
@@ -467,13 +467,13 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui) {
         ui.end_row();
     });
     if ui.checkbox(&mut lock_v, "Lock aspect ratio").changed() {
-        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("lock_aspect"), lock_v));
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL.with("lock_aspect"), lock_v));
     }
     ui.horizontal(|ui| {
         ui.label("Rotate");
-        let mut ang: f64 = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::new("rot_amt"), || 15.0));
+        let mut ang: f64 = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::NULL.with("rot_amt"), || 15.0));
         if ui.add(egui::DragValue::new(&mut ang).speed(1.0).suffix("°")).changed() {
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rot_amt"), ang));
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL.with("rot_amt"), ang));
         }
         if ui.button("⟲").on_hover_text("Rotate CCW").clicked() {
             xf = Some(Xform::about(bb.center(), Xform::rotate(ang.to_radians())));
@@ -484,9 +484,9 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui) {
     });
     ui.horizontal(|ui| {
         ui.label("Scale");
-        let mut pct: f64 = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::new("scale_amt"), || 100.0));
+        let mut pct: f64 = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::NULL.with("scale_amt"), || 100.0));
         if ui.add(egui::DragValue::new(&mut pct).speed(1.0).range(0.1..=10000.0).suffix(" %")).changed() {
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("scale_amt"), pct));
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL.with("scale_amt"), pct));
         }
         if ui.button("Apply").clicked() {
             let s = pct / 100.0;
