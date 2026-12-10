@@ -47,6 +47,10 @@ If the SheetForge app is running (it listens on `127.0.0.1:27879`), tools act on
 
 The control port only listens on localhost. Start the app with `--no-control` to turn it off.
 
+## Documentation
+
+See [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
+
 ## Layout
 
 - `crates/sheetforge-core`: geometry, import/export, CAM, nesting, posts, the command API (no UI).

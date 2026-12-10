@@ -1,0 +1,27 @@
+# Maintainer: SheetForge contributors
+# Build from the local checkout:  cd packaging && makepkg -si
+pkgname=sheetforge
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Free, open-source 2D CAD/CAM for CNC plasma tables (with MCP server)"
+arch=('x86_64')
+license=('MIT' 'Apache-2.0')
+depends=('glibc' 'gcc-libs' 'libxkbcommon' 'wayland' 'libx11' 'libglvnd' 'fontconfig')
+optdepends=('xdg-desktop-portal: native file dialogs')
+makedepends=('cargo')
+source=()
+
+build() {
+  cd "$startdir/.."
+  cargo build --release --locked
+}
+
+package() {
+  cd "$startdir/.."
+  install -Dm755 target/release/sheetforge "$pkgdir/usr/bin/sheetforge"
+  install -Dm755 target/release/sheetforge-mcp "$pkgdir/usr/bin/sheetforge-mcp"
+  install -Dm644 packaging/sheetforge.desktop "$pkgdir/usr/share/applications/sheetforge.desktop"
+  install -Dm644 packaging/sheetforge.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/sheetforge.svg"
+  install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
+  install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
+}
