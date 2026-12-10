@@ -1442,6 +1442,9 @@ impl App {
                 if !tp.warnings.is_empty() {
                     ui.label(RichText::new(format!("⚠ {}", tp.warnings.len())).color(theme::WARN)).on_hover_text(tp.warnings.join("\n"));
                 }
+                if !tp.adjusted.is_empty() && ui.add(egui::Button::new(RichText::new(format!("⚑ {} adjusted", tp.adjusted.len())).color(theme::WARN)).small()).on_hover_text("Details too small for a normal cut — click for the list").clicked() {
+                    self.dialogs.adjust_open = true;
+                }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if !self.dialogs.log.is_empty() && ui.small_button(format!("Log ({})", self.dialogs.log.len())).clicked() {

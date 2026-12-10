@@ -885,44 +885,112 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
         ui.end_row();
     });
     ui.add_space(6.0);
-    section_label(ui, "Small holes");
-    egui::Grid::new("holes").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        let h = &mut op.hole;
-        ui.label("Enabled");
-        ui.checkbox(&mut h.enabled, "Special handling");
-        ui.end_row();
-        ui.label("Up to size");
-        len_edit(ui, "", &mut h.max_size, u);
-        ui.end_row();
-        ui.label("Feed");
-        ui.add(egui::DragValue::new(&mut h.feed_pct).range(10.0..=100.0).suffix(" %"));
-        ui.end_row();
-        ui.label("THC");
-        ui.checkbox(&mut h.thc_off, "Off in small holes");
-        ui.end_row();
-        ui.label("Pierce");
-        ui.checkbox(&mut h.center_pierce, "In the centre of round holes");
-        ui.end_row();
-        ui.label("Tiny holes ≤");
-        len_edit(ui, "", &mut h.tiny_size, u);
-        ui.end_row();
-        ui.label("  then");
-        ui.horizontal(|ui| {
-            use sheetforge_core::cam::TinyHole;
-            ui.selectable_value(&mut h.tiny_action, TinyHole::Cut, "Cut");
-            ui.selectable_value(&mut h.tiny_action, TinyHole::Mark, "Drill mark");
-            ui.selectable_value(&mut h.tiny_action, TinyHole::Skip, "Skip");
-        });
-        ui.end_row();
-        if h.tiny_action == sheetforge_core::cam::TinyHole::Mark {
-            ui.label("  mark time");
-            ui.add(egui::DragValue::new(&mut h.mark_delay).speed(0.01).range(0.0..=2.0).suffix(" s"));
-            ui.end_row();
+    section_label(ui, "Hole size groups");
+    ui.label(RichText::new("Each hole uses the first group it fits (smallest limit first). Nothing is skipped silently: holes too small for full kerf comp are cut best-effort and listed.").small().color(theme::TEXT_DIM));
+    {
+        use sheetforge_core::cam::{HoleAction, HoleRule, SizeUnit};
+        let kerf = op.tool.kerf;
+        let thick = app.doc.sheet.thickness;
+        let mut remove = None;
+        let mut swap: Option<(usize, usize)> = None;
+        let n = op.hole_rules.len();
+        for (i, r) in op.hole_rules.iter_mut().enumerate() {
+            egui::Frame::new().fill(theme::PANEL_LO).corner_radius(6).inner_margin(6).show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut r.enabled, "");
+                    ui.add(egui::TextEdit::singleline(&mut r.name).desired_width(150.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").clicked() {
+                            remove = Some(i);
+                        }
+                        if i + 1 < n && ui.small_button("↓").clicked() {
+                            swap = Some((i, i + 1));
+                        }
+                    });
+                });
+                ui.add_enabled_ui(r.enabled, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label("≤");
+                        match r.unit {
+                            SizeUnit::Length => {
+                                len_edit(ui, "", &mut r.limit, u);
+                            }
+                            _ => {
+                                ui.add(egui::DragValue::new(&mut r.limit).speed(0.05).range(0.0..=100.0).suffix(" ×"));
+                            }
+                        }
+                        let prev = r.unit;
+                        egui::ComboBox::from_id_salt(("unit", i)).width(90.0).selected_text(match r.unit {
+                            SizeUnit::Length => u.suffix(),
+                            SizeUnit::Kerf => "kerf",
+                            SizeUnit::Thickness => "thickness",
+                        }).show_ui(ui, |ui| {
+                            ui.selectable_value(&mut r.unit, SizeUnit::Length, u.suffix());
+                            ui.selectable_value(&mut r.unit, SizeUnit::Kerf, "× kerf");
+                            ui.selectable_value(&mut r.unit, SizeUnit::Thickness, "× thickness");
+                        });
+                        if prev != r.unit {
+                            // Keep the same real size when switching what it's measured in.
+                            let mm = HoleRule { unit: prev, ..r.clone() }.limit_mm(kerf, thick);
+                            r.limit = match r.unit {
+                                SizeUnit::Length => mm,
+                                SizeUnit::Kerf => mm / kerf.max(1e-6),
+                                SizeUnit::Thickness => mm / thick.max(0.1),
+                            };
+                        }
+                        if r.unit != SizeUnit::Length {
+                            ui.label(RichText::new(format!("= {} {}", u.fmt(r.limit_mm(kerf, thick)), u.suffix())).small().color(theme::TEXT_DIM));
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        egui::ComboBox::from_id_salt(("act", i)).width(110.0).selected_text(r.action.label()).show_ui(ui, |ui| {
+                            for a in [HoleAction::Normal, HoleAction::BestEffort, HoleAction::OnLine, HoleAction::Mark, HoleAction::Skip] {
+                                ui.selectable_value(&mut r.action, a, a.label());
+                            }
+                        });
+                        if matches!(r.action, HoleAction::Normal | HoleAction::BestEffort | HoleAction::OnLine) {
+                            ui.add(egui::DragValue::new(&mut r.feed_pct).range(5.0..=100.0).suffix(" % feed"));
+                        }
+                    });
+                    if matches!(r.action, HoleAction::Normal | HoleAction::BestEffort | HoleAction::OnLine) {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut r.thc_off, "THC off");
+                            ui.checkbox(&mut r.center_pierce, "Centre pierce");
+                            ui.checkbox(&mut r.lead_out, "Lead-out");
+                        });
+                    }
+                });
+            });
+            ui.add_space(2.0);
         }
-    });
-    if op.hole.tiny_size == 0.0 && ui.small_button("Tiny holes = material thickness").on_hover_text("Plasma can't cut clean holes smaller than about the material thickness").clicked() {
-        op.hole.tiny_size = app.doc.sheet.thickness;
-        op.hole.tiny_action = sheetforge_core::cam::TinyHole::Mark;
+        if let Some((a, b)) = swap {
+            op.hole_rules.swap(a, b);
+        }
+        if let Some(i) = remove {
+            op.hole_rules.remove(i);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("+ Group").clicked() {
+                op.hole_rules.push(HoleRule {
+                    name: format!("Group {}", op.hole_rules.len() + 1),
+                    enabled: true,
+                    limit: 0.5 * 25.4,
+                    unit: SizeUnit::Length,
+                    action: HoleAction::Normal,
+                    feed_pct: 70.0,
+                    thc_off: true,
+                    center_pierce: true,
+                    lead_out: false,
+                });
+            }
+            if ui.button("Reset to defaults").clicked() {
+                op.hole_rules = sheetforge_core::cam::default_hole_rules();
+            }
+        });
+        ui.horizontal(|ui| {
+            ui.label("Drill mark time");
+            ui.add(egui::DragValue::new(&mut op.hole.mark_delay).speed(0.01).range(0.0..=2.0).suffix(" s"));
+        });
     }
     let t = op.tool.thc;
     let ihs = op.tool.ihs;

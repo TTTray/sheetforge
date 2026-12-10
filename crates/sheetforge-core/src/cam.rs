@@ -95,6 +95,90 @@ fn default_mark_delay() -> f64 {
     0.1
 }
 
+/// How a size group of holes is cut.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum HoleAction {
+    /// Full kerf compensation and leads, with this group's feed / THC settings.
+    Normal,
+    /// Compensate as much as fits (down to on-the-line), centre pierce, no lead-out.
+    BestEffort,
+    /// Cut the drawn line with no compensation.
+    OnLine,
+    /// Fire a spot at the centre (drill mark).
+    Mark,
+    Skip,
+}
+
+impl HoleAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            HoleAction::Normal => "Normal cut",
+            HoleAction::BestEffort => "Best effort",
+            HoleAction::OnLine => "On the line",
+            HoleAction::Mark => "Drill mark",
+            HoleAction::Skip => "Skip",
+        }
+    }
+}
+
+/// What a size limit is measured in, so groups follow the cut chart and material.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SizeUnit {
+    /// Millimetres (shown in the document's units).
+    Length,
+    /// Multiples of the kerf width.
+    Kerf,
+    /// Multiples of the material thickness.
+    Thickness,
+}
+
+/// A size group of holes: every hole whose largest dimension is at or below the limit (and
+/// above the previous group's) gets this treatment.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HoleRule {
+    pub name: String,
+    pub enabled: bool,
+    pub limit: f64,
+    pub unit: SizeUnit,
+    pub action: HoleAction,
+    /// Feed as a percentage of the cut chart feed.
+    pub feed_pct: f64,
+    pub thc_off: bool,
+    /// Pierce in the middle and run a straight lead to the edge.
+    pub center_pierce: bool,
+    pub lead_out: bool,
+}
+
+impl HoleRule {
+    pub fn limit_mm(&self, kerf: f64, thickness: f64) -> f64 {
+        match self.unit {
+            SizeUnit::Length => self.limit,
+            SizeUnit::Kerf => self.limit * kerf,
+            SizeUnit::Thickness => self.limit * thickness.max(0.1),
+        }
+    }
+}
+
+pub fn default_hole_rules() -> Vec<HoleRule> {
+    let r = |name: &str, limit: f64, unit: SizeUnit, action: HoleAction, feed_pct: f64| HoleRule {
+        name: name.into(),
+        enabled: true,
+        limit,
+        unit,
+        action,
+        feed_pct,
+        thc_off: true,
+        center_pierce: true,
+        lead_out: false,
+    };
+    vec![
+        r("Smaller than the kerf", 1.0, SizeUnit::Kerf, HoleAction::Mark, 100.0),
+        r("Under 2× kerf", 2.0, SizeUnit::Kerf, HoleAction::BestEffort, 40.0),
+        r("Under material thickness", 1.0, SizeUnit::Thickness, HoleAction::BestEffort, 50.0),
+        r("Small holes", 1.5 * 25.4, SizeUnit::Length, HoleAction::Normal, 60.0),
+    ]
+}
+
 /// What to do with holes too small to cut cleanly (smaller than ~the material thickness).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum TinyHole {
@@ -135,6 +219,9 @@ pub struct Operation {
     /// Overcut past the start point on closed loops (mm).
     pub overcut: f64,
     pub hole: HoleOpts,
+    /// Size groups for holes, checked smallest first. Replaces `hole` when present.
+    #[serde(default = "default_hole_rules")]
+    pub hole_rules: Vec<HoleRule>,
     pub start: StartMode,
     /// Reverse the natural cut direction (CW outside / CCW holes). For CCW-swirl torches.
     #[serde(default)]
@@ -174,6 +261,7 @@ impl Default for Operation {
             lead_out: Lead { kind: LeadKind::Line, length: 0.06 * 25.4, angle: 90.0 },
             overcut: 0.03 * 25.4,
             hole: HoleOpts::default(),
+            hole_rules: default_hole_rules(),
             start: StartMode::Auto,
             reverse: false,
             tabs: 0,
@@ -273,6 +361,49 @@ impl Cut {
 pub struct Toolpath {
     pub cuts: Vec<Cut>,
     pub warnings: Vec<String>,
+    /// Cuts that were changed from a normal cut so the detail survives (or was dropped).
+    #[serde(default)]
+    pub adjusted: Vec<Adjustment>,
+    /// How many holes each size group handled: (group name, action, feed %, count).
+    #[serde(default)]
+    pub groups: Vec<(String, HoleAction, f64, usize)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum AdjustKind {
+    /// Kerf compensation reduced to this percent of normal so the hole could still be cut.
+    ReducedComp(u8),
+    /// Cut on the drawn line (no compensation): comes out about one kerf oversize.
+    OnLine,
+    /// Only a drill mark was fired.
+    Marked,
+    /// Not cut at all.
+    Skipped,
+}
+
+impl AdjustKind {
+    pub fn describe(&self) -> String {
+        match self {
+            AdjustKind::ReducedComp(p) => format!("cut with {p}% kerf compensation (slightly oversize)"),
+            AdjustKind::OnLine => "cut on the line (about one kerf oversize)".into(),
+            AdjustKind::Marked => "drill mark only".into(),
+            AdjustKind::Skipped => "skipped".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Adjustment {
+    pub op: usize,
+    pub entity: Id,
+    pub at: V2,
+    /// Largest dimension of the drawn feature (mm).
+    pub size: f64,
+    pub kind: AdjustKind,
+    /// The size group that handled it ("" when it was an automatic fallback).
+    pub group: String,
+    #[serde(default)]
+    pub bbox: BBox,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -387,7 +518,7 @@ fn generate_op(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, tp: &
         }
     }
 
-    let ctx = Ctx { op, oi, items: &items };
+    let ctx = Ctx { op, oi, items: &items, thickness: doc.sheet.thickness };
 
     // Open paths first (etching / marking happens before parts can move).
     let mut open_left: Vec<usize> = (0..opens.len()).collect();
@@ -590,6 +721,25 @@ struct Ctx<'a> {
     op: &'a Operation,
     oi: usize,
     items: &'a [Item],
+    thickness: f64,
+}
+
+/// Per-cut handling resolved from the hole size groups.
+#[derive(Clone, Debug)]
+struct Treat {
+    group: String,
+    action: HoleAction,
+    feed_pct: f64,
+    thc_off: bool,
+    center_pierce: bool,
+    lead_out: bool,
+    small: bool,
+}
+
+impl Treat {
+    fn normal() -> Treat {
+        Treat { group: String::new(), action: HoleAction::Normal, feed_pct: 100.0, thc_off: false, center_pierce: false, lead_out: true, small: false }
+    }
 }
 
 impl Ctx<'_> {
@@ -626,39 +776,115 @@ impl Ctx<'_> {
         self.closed_cut(&items[i], kind, cursor, tp);
     }
 
+    /// The size group (if any) for a hole of this size.
+    fn treat_for(&self, kind: CutKind, size: f64) -> Treat {
+        let op = self.op;
+        if kind != CutKind::Hole {
+            return Treat::normal();
+        }
+        if !op.hole_rules.is_empty() {
+            let kerf = op.tool.kerf;
+            let mut rules: Vec<&HoleRule> = op.hole_rules.iter().filter(|r| r.enabled).collect();
+            rules.sort_by(|a, b| a.limit_mm(kerf, self.thickness).partial_cmp(&b.limit_mm(kerf, self.thickness)).unwrap());
+            if let Some(r) = rules.into_iter().find(|r| size <= r.limit_mm(kerf, self.thickness) + 1e-9) {
+                return Treat {
+                    group: r.name.clone(),
+                    action: r.action,
+                    feed_pct: r.feed_pct,
+                    thc_off: r.thc_off,
+                    center_pierce: r.center_pierce,
+                    lead_out: r.lead_out,
+                    small: true,
+                };
+            }
+            return Treat::normal();
+        }
+        // Legacy single small-hole setting.
+        if op.hole.tiny_size > 0.0 && size <= op.hole.tiny_size {
+            let action = match op.hole.tiny_action {
+                TinyHole::Skip => HoleAction::Skip,
+                TinyHole::Mark => HoleAction::Mark,
+                TinyHole::Cut => HoleAction::BestEffort,
+            };
+            return Treat { group: "Tiny holes".into(), action, feed_pct: op.hole.feed_pct, thc_off: op.hole.thc_off, center_pierce: true, lead_out: false, small: true };
+        }
+        if op.hole.enabled && size <= op.hole.max_size {
+            return Treat { group: "Small holes".into(), action: HoleAction::Normal, feed_pct: op.hole.feed_pct, thc_off: op.hole.thc_off, center_pierce: op.hole.center_pierce, lead_out: false, small: true };
+        }
+        Treat::normal()
+    }
+
     fn closed_cut(&self, item: &Item, kind: CutKind, cursor: &mut V2, tp: &mut Toolpath) {
         let op = self.op;
         let half = op.tool.kerf * 0.5;
-        let comp = match kind {
-            CutKind::Outer => offset_outward(&item.contour, half),
-            CutKind::Hole => offset_outward(&item.contour, -half),
-            CutKind::Open => vec![item.contour.clone()],
-        };
-        if comp.is_empty() {
-            tp.warnings.push(format!(
-                "A {} too narrow for the kerf was skipped ({:.2} × {:.2} mm near {:.1}, {:.1})",
-                if kind == CutKind::Hole { "hole/sliver" } else { "shape" },
-                item.bbox.w(),
-                item.bbox.h(),
-                item.bbox.center().x,
-                item.bbox.center().y
-            ));
-            return;
-        }
         let size = item.bbox.w().max(item.bbox.h());
-        if kind == CutKind::Hole && op.hole.tiny_size > 0.0 && size <= op.hole.tiny_size {
-            match op.hole.tiny_action {
-                TinyHole::Skip => return,
-                TinyHole::Mark => {
-                    let c = item.contour.centroid();
-                    tp.cuts.push(Cut { op: self.oi, entity: item.entity, kind, pierce: c, moves: vec![], profile_start: 0, profile_end: 0, feed: op.tool.feed, thc: false, small_hole: true, mark: true, restart: false, pause_after: false });
-                    *cursor = c;
-                    return;
-                }
-                TinyHole::Cut => {}
+        let mut treat = self.treat_for(kind, size);
+        if treat.small {
+            match tp.groups.iter_mut().find(|g| g.0 == treat.group) {
+                Some(g) => g.3 += 1,
+                None => tp.groups.push((treat.group.clone(), treat.action, treat.feed_pct, 1)),
             }
         }
-        let small = kind == CutKind::Hole && op.hole.enabled && size <= op.hole.max_size;
+        let adjust = |tp: &mut Toolpath, kind_adj: AdjustKind, group: &str| {
+            tp.adjusted.push(Adjustment { op: self.oi, entity: item.entity, at: item.bbox.center(), size, kind: kind_adj, group: group.to_string(), bbox: item.bbox });
+        };
+        match treat.action {
+            HoleAction::Skip => {
+                adjust(tp, AdjustKind::Skipped, &treat.group);
+                return;
+            }
+            HoleAction::Mark => {
+                let c = item.contour.centroid();
+                let c = if point_in_poly(&item.poly, c) { c } else { item.bbox.center() };
+                tp.cuts.push(Cut { op: self.oi, entity: item.entity, kind, pierce: c, moves: vec![], profile_start: 0, profile_end: 0, feed: op.tool.feed, thc: false, small_hole: true, mark: true, restart: false, pause_after: false });
+                adjust(tp, AdjustKind::Marked, &treat.group);
+                *cursor = c;
+                return;
+            }
+            _ => {}
+        }
+        // Kerf compensation, falling back step by step when the feature is too small for it.
+        let comp_for = |f: f64| -> Vec<Contour> {
+            match kind {
+                CutKind::Outer => offset_outward(&item.contour, half * f),
+                CutKind::Hole => {
+                    if f <= 0.0 {
+                        vec![item.contour.clone()]
+                    } else {
+                        offset_outward(&item.contour, -half * f)
+                    }
+                }
+                CutKind::Open => vec![item.contour.clone()],
+            }
+        };
+        let mut factor = if treat.action == HoleAction::OnLine { 0.0 } else { 1.0 };
+        let mut comp = comp_for(factor);
+        if comp.is_empty() && kind == CutKind::Hole {
+            // Never silently drop a detail: shrink compensation until it fits.
+            for f in [0.75, 0.5, 0.25, 0.0] {
+                comp = comp_for(f);
+                if !comp.is_empty() {
+                    factor = f;
+                    break;
+                }
+            }
+            if treat.action == HoleAction::Normal {
+                // Automatic fallback: treat it like a best-effort tiny hole.
+                treat = Treat { group: if treat.group.is_empty() { "Automatic (too small for kerf)".into() } else { treat.group.clone() }, action: HoleAction::BestEffort, feed_pct: treat.feed_pct.min(50.0), thc_off: true, center_pierce: true, lead_out: false, small: true };
+            }
+        }
+        if comp.is_empty() {
+            tp.warnings.push(format!("A shape ({:.2} × {:.2} mm near {:.1}, {:.1}) could not be cut", item.bbox.w(), item.bbox.h(), item.bbox.center().x, item.bbox.center().y));
+            adjust(tp, AdjustKind::Skipped, &treat.group);
+            return;
+        }
+        if kind == CutKind::Hole {
+            if factor <= 0.0 {
+                adjust(tp, AdjustKind::OnLine, &treat.group);
+            } else if factor < 1.0 {
+                adjust(tp, AdjustKind::ReducedComp((factor * 100.0).round() as u8), &treat.group);
+            }
+        }
         for mut path in comp {
             if !path.closed || path.verts.len() < 2 {
                 continue;
@@ -669,17 +895,24 @@ impl Ctx<'_> {
                 path.reverse();
             }
             let round = is_round(&path);
+            let centre = item.contour.centroid();
+            let centre_ok = treat.center_pierce && point_in_poly(&item.poly, centre);
             if let Some(h) = item.hint {
                 if let Some((sg, t, _)) = path.closest(h) {
+                    path.set_start(sg, t);
+                }
+            } else if centre_ok && !round {
+                // Straight lead from the middle: start at the edge point nearest the centre.
+                if let Some((sg, t, _)) = path.closest(centre) {
                     path.set_start(sg, t);
                 }
             } else {
                 self.choose_start(&mut path, *cursor);
             }
-            if item.hint.is_none() && kind == CutKind::Hole && !(small && round && op.hole.center_pierce) && op.lead_in.kind != LeadKind::None {
+            if item.hint.is_none() && kind == CutKind::Hole && !centre_ok && op.lead_in.kind != LeadKind::None {
                 self.fit_hole_start(&mut path, item, *cursor);
             }
-            let cut = self.build_closed(item.entity, kind, path, item, small, round);
+            let cut = self.build_closed(item.entity, kind, path, item, &treat, centre_ok);
             let pieces = if kind == CutKind::Outer && op.tabs > 0 { split_tabs(cut, op.tabs, op.tab_width) } else { vec![cut] };
             for cut in pieces {
                 *cursor = cut.end();
@@ -825,21 +1058,22 @@ impl Ctx<'_> {
         }
     }
 
-    fn build_closed(&self, entity: Id, kind: CutKind, path: Contour, item: &Item, small: bool, round: bool) -> Cut {
+    fn build_closed(&self, entity: Id, kind: CutKind, path: Contour, item: &Item, treat: &Treat, centre_ok: bool) -> Cut {
         let op = self.op;
+        let small = treat.small;
         let s = path.start();
         let first = path.seg(0);
         let t_in = first.tangent(0.0);
         let mut moves: Vec<Move> = vec![];
-        let feed = if small { op.tool.feed * op.hole.feed_pct / 100.0 } else { op.tool.feed };
-        let thc = op.tool.thc && !(small && op.hole.thc_off);
+        let feed = op.tool.feed * treat.feed_pct / 100.0;
+        let thc = op.tool.thc && !treat.thc_off;
 
         // --- lead-in
         let mut pierce = s;
         let lead_in = op.lead_in;
         let centre = item.contour.centroid();
         let mut done = false;
-        if kind == CutKind::Hole && small && round && op.hole.center_pierce && point_in_poly(&item.poly, centre) {
+        if kind == CutKind::Hole && centre_ok && centre.dist(s) > 1e-6 {
             pierce = centre;
             moves.push(Move::Line { to: s });
             done = true;
@@ -874,11 +1108,12 @@ impl Ctx<'_> {
         }
         let profile_end = moves.len();
 
-        // --- overcut: follow the path again from the start.
+        // --- overcut: follow the path again from the start (never more than a quarter of it).
         let mut end = s;
         let mut t_out = path.seg(path.seg_count() - 1).tangent(1.0);
-        if op.overcut > 1e-6 {
-            let mut left = op.overcut;
+        let overcut = op.overcut.min(path.length() * 0.25);
+        if overcut > 1e-6 {
+            let mut left = overcut;
             for seg in path.segs() {
                 let l = seg.length();
                 if l <= 1e-9 {
@@ -899,9 +1134,9 @@ impl Ctx<'_> {
                 left -= l;
             }
         }
-        // --- lead-out (skip for small holes: the slug is gone, nothing to protect).
+        // --- lead-out (groups can turn it off: in small holes the slug is gone, nothing to protect).
         let lo = op.lead_out;
-        if lo.kind != LeadKind::None && lo.length > 1e-6 && !(small && round) {
+        if lo.kind != LeadKind::None && lo.length > 1e-6 && treat.lead_out {
             let mut len = lo.length;
             for _ in 0..4 {
                 let (q, m) = lead_out_geom(lo.kind, len, lo.angle, end, t_out, self.side());
@@ -1123,6 +1358,7 @@ mod tests {
     #[test]
     fn tiny_holes_marked() {
         let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)), Contour::circle(v2(50.0, 50.0), 1.5), Contour::circle(v2(20.0, 20.0), 10.0)]);
+        d.operations[0].hole_rules.clear(); // legacy setting path
         d.operations[0].hole.tiny_size = 5.0;
         d.operations[0].hole.tiny_action = TinyHole::Mark;
         let tp = generate(&d);
@@ -1130,6 +1366,35 @@ mod tests {
         assert_eq!(tp.cuts.iter().filter(|c| c.mark).count(), 1);
         let m = tp.cuts.iter().find(|c| c.mark).unwrap();
         assert!(m.pierce.near(v2(50.0, 50.0), 1e-6) && m.moves.is_empty());
+    }
+
+    #[test]
+    fn hole_groups_and_best_effort() {
+        let k = Tool::default().kerf; // ~1.4 mm
+        let plate = Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0));
+        let dot = Contour::circle(v2(20.0, 20.0), k * 0.4); // smaller than the kerf → mark
+        let small = Contour::circle(v2(40.0, 20.0), k * 0.8); // under 2× kerf → best effort
+        let normal = Contour::circle(v2(60.0, 60.0), 8.0);
+        let d = doc_with(vec![plate, dot, small, normal]);
+        let tp = generate(&d);
+        assert_eq!(tp.cuts.iter().filter(|c| c.mark).count(), 1);
+        assert_eq!(tp.cuts.len(), 4, "plate + mark + best-effort + normal");
+        assert!(tp.adjusted.iter().any(|a| a.kind == AdjustKind::Marked));
+        // The best-effort hole is cut slowly with THC off.
+        let be = tp.cuts.iter().find(|c| !c.mark && c.kind == CutKind::Hole && c.pierce.near(v2(40.0, 20.0), 1e-6)).unwrap();
+        assert!(be.feed < Tool::default().feed * 0.5 && !be.thc);
+    }
+
+    #[test]
+    fn sub_kerf_hole_never_silently_skipped() {
+        let k = Tool::default().kerf;
+        let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(50.0, 50.0)), Contour::circle(v2(25.0, 25.0), k * 0.45)]);
+        d.operations[0].hole_rules.clear();
+        d.operations[0].hole.enabled = false;
+        let tp = generate(&d);
+        assert_eq!(tp.cuts.len(), 2, "hole must still be cut");
+        assert_eq!(tp.adjusted.len(), 1);
+        assert!(matches!(tp.adjusted[0].kind, AdjustKind::ReducedComp(_) | AdjustKind::OnLine));
     }
 
     #[test]

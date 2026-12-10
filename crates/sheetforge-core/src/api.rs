@@ -83,7 +83,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "list_operations", description: "List cut operations with their settings (doc units).", schema: || obj(json!({}), &[]) },
         CommandInfo {
             name: "set_operation",
-            description: "Create or change a cut operation. index omitted = add new. Fields (doc units, feed per minute): name, enabled, side(auto/outside/inside/online), tool (cut chart name), kerf, feed, amps, pierce_height, cut_height, pierce_delay, thc, ihs, lead_in(none/line/arc), lead_in_length, lead_out, lead_out_length, overcut, layers [names], tabs (micro-joints per part), tab_width, order (optimized/nearest/left_to_right/bottom_to_top).",
+            description: "Create or change a cut operation. index omitted = add new. Fields (doc units, feed per minute): name, enabled, side(auto/outside/inside/online), tool (cut chart name), kerf, feed, amps, pierce_height, cut_height, pierce_delay, thc, ihs, lead_in(none/line/arc), lead_in_length, lead_out, lead_out_length, overcut, layers [names], tabs (micro-joints per part), tab_width, order (optimized/nearest/left_to_right/bottom_to_top), hole_rules (size groups: [{name, enabled, limit, unit Length|Kerf|Thickness, action Normal|BestEffort|OnLine|Mark|Skip, feed_pct, thc_off, center_pierce, lead_out}]).",
             schema: || obj(json!({"index": {"type": "integer"}, "name": {"type": "string"}, "tool": {"type": "string"}, "side": {"type": "string"}, "kerf": {"type": "number"}, "feed": {"type": "number"}}), &[]),
         },
         CommandInfo { name: "remove_operation", description: "Remove an operation by index.", schema: || obj(json!({"index": {"type": "integer"}}), &["index"]) },
@@ -679,6 +679,17 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             if let Some(l) = layer_ids {
                 op.layers = l;
             }
+            if let Some(rules) = p.get("hole_rules").and_then(|v| v.as_array()) {
+                let mut out = vec![];
+                for r in rules {
+                    let mut rule: cam::HoleRule = serde_json::from_value(r.clone()).map_err(|e| format!("hole_rules: {e} (fields: name, enabled, limit, unit Length|Kerf|Thickness, action Normal|BestEffort|OnLine|Mark|Skip, feed_pct, thc_off, center_pierce, lead_out)"))?;
+                    if rule.unit == cam::SizeUnit::Length {
+                        rule.limit = mm(rule.limit);
+                    }
+                    out.push(rule);
+                }
+                op.hole_rules = out;
+            }
             let o = doc.operations[idx].clone();
             Ok(op_json(doc, idx, &o))
         }
@@ -749,6 +760,8 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 "rapid_length": round(u.from_mm(st.rapid_length)),
                 "estimated_time": crate::util::fmt_duration(st.seconds),
                 "warnings": tp.warnings,
+                "adjusted": tp.adjusted.iter().map(|a| json!({"id": a.entity, "what": a.kind.describe(), "size": round(u.from_mm(a.size)), "group": a.group})).collect::<Vec<_>>(),
+                "hole_groups": tp.groups.iter().map(|g| json!({"group": g.0, "action": g.1.label(), "feed_pct": g.2, "holes": g.3})).collect::<Vec<_>>(),
             }))
         }
         "post_gcode" => {

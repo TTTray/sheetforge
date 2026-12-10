@@ -773,6 +773,13 @@ impl App {
             }
             prev = cut.end();
         }
+        // Adjusted details: pink rings so they're easy to find.
+        for a in &tp.adjusted {
+            let r = if a.bbox.is_empty() { Rect::from_center_size(v.w2s(a.at), vec2(10.0, 10.0)) } else { Rect::from_two_pos(v.w2s(a.bbox.min), v.w2s(a.bbox.max)) };
+            let r = r.expand(6.0);
+            let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+            p.add(Shape::dashed_line(&pts, Stroke::new(1.5, Color32::from_rgb(236, 112, 190)), 4.0, 3.0));
+        }
         // Simulation: burnt path on the current cut up to the torch, and the torch itself.
         if let (Some(t), Some(plan), Some(pos)) = (sim_t, &self.sim_plan, sim_pos) {
             let mut pts = vec![];

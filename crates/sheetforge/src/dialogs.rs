@@ -101,6 +101,9 @@ pub struct Dialogs {
     pub script_msg: String,
     pub script_replace: bool,
     pub script_last_group: Option<Id>,
+    pub adjust_open: bool,
+    /// The adjustments the user already acknowledged (so the popup doesn't nag).
+    pub adjust_ack: Vec<(Id, String)>,
 }
 
 impl Default for Dialogs {
@@ -166,6 +169,8 @@ impl Default for Dialogs {
             script_msg: String::new(),
             script_replace: true,
             script_last_group: None,
+            adjust_open: false,
+            adjust_ack: vec![],
         }
     }
 }
@@ -195,10 +200,83 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     generator_window(app, ctx);
     misc_windows(app, ctx);
     corner_window(app, ctx);
+    adjust_window(app, ctx);
     plate_window(app, ctx);
     pattern_window(app, ctx);
     script_window(app, ctx);
     kerf_window(app, ctx);
+}
+
+/// "Some cuts were adjusted" popup: lists every detail that couldn't get a normal cut.
+fn adjust_window(app: &mut App, ctx: &egui::Context) {
+    let Some(tp) = &app.toolpath else { return };
+    let key: Vec<(Id, String)> = tp.adjusted.iter().map(|a| (a.entity, format!("{:?}", a.kind))).collect();
+    if !key.is_empty() && key != app.dialogs.adjust_ack && !app.dialogs.adjust_open && app.show_toolpath {
+        app.dialogs.adjust_open = true;
+    }
+    if !app.dialogs.adjust_open {
+        return;
+    }
+    let u = app.doc.units;
+    let adjusted = tp.adjusted.clone();
+    let groups = tp.groups.clone();
+    let mut select: Option<Vec<Id>> = None;
+    let mut close = false;
+    egui::Window::new("Some cuts were adjusted").collapsible(false).default_width(420.0).anchor(egui::Align2::RIGHT_TOP, [-310.0, 140.0]).show(ctx, |ui| {
+        if adjusted.is_empty() {
+            ui.label("Every hole now gets a normal cut.");
+        } else {
+            ui.label(RichText::new(format!("{} detail(s) were too small for a normal cut. They're ringed in pink on the drawing.", adjusted.len())).strong());
+        }
+        // Group by what happened.
+        let mut kinds: Vec<(String, Vec<Id>, f64, f64)> = vec![];
+        for a in &adjusted {
+            let k = format!("{}{}", a.kind.describe(), if a.group.is_empty() { String::new() } else { format!(" · {}", a.group) });
+            match kinds.iter_mut().find(|x| x.0 == k) {
+                Some(x) => {
+                    x.1.push(a.entity);
+                    x.2 = x.2.min(a.size);
+                    x.3 = x.3.max(a.size);
+                }
+                None => kinds.push((k, vec![a.entity], a.size, a.size)),
+            }
+        }
+        for (k, ids, lo, hi) in &kinds {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(format!("{} ×", ids.len())).strong().color(theme::WARN));
+                ui.label(k);
+                ui.label(RichText::new(format!("({}–{} {})", u.fmt(*lo), u.fmt(*hi), u.suffix())).small().color(theme::TEXT_DIM));
+                if ui.small_button("Select").clicked() {
+                    select = Some(ids.clone());
+                }
+            });
+        }
+        if !groups.is_empty() {
+            ui.separator();
+            ui.label(RichText::new("HOLE GROUPS USED").small().strong().color(theme::TEXT_DIM));
+            for (name, action, feed, n) in &groups {
+                ui.label(format!("{name}: {n} hole(s) — {}{}", action.label(), if matches!(action, sheetforge_core::cam::HoleAction::Mark | sheetforge_core::cam::HoleAction::Skip) { String::new() } else { format!(", {feed:.0}% feed") }));
+            }
+        }
+        ui.label(RichText::new("Change how each size is handled in Operations ▸ Hole size groups.").small().color(theme::TEXT_DIM));
+        ui.horizontal(|ui| {
+            if ui.button("OK").clicked() {
+                close = true;
+            }
+            if ui.button("Edit groups").clicked() {
+                app.left_tab = crate::app::LeftTab::Operations;
+                app.selected_op = Some(0);
+                close = true;
+            }
+        });
+    });
+    if let Some(ids) = select {
+        app.sel = ids;
+    }
+    if close {
+        app.dialogs.adjust_open = false;
+        app.dialogs.adjust_ack = key;
+    }
 }
 
 fn corner_window(app: &mut App, ctx: &egui::Context) {
