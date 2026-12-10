@@ -138,6 +138,7 @@ const APP_ONLY: &[(&str, &str)] = &[
     ("redo", "Redo in the app."),
     ("simulate", "Start the cut simulation in the app (play: bool, t: seconds)."),
     ("show_gcode", "Post and open the G-code window in the app."),
+    ("open_file", "Open a file in the app like File ▸ Open: .sfg project, DXF/SVG import, image (opens the trace dialog), or .nc/.tap G-code (preview). path required."),
     ("show_window", "Open (or close with open=false) one of the app's windows by name: script, nest, pattern, generator, machine, posts, cut_chart, kerf, array, offset, bridges, plate, corners, check, gcode, help."),
     ("ui_input", "Drive the app's UI like a person: events [{type:'click',x,y,button?,double?}, {type:'drag',x1,y1,x2,y2}, {type:'key',key:'R',ctrl?,shift?}, {type:'text',text}, {type:'move',x,y}, {type:'scroll',x,y,dy}]. Coordinates are window points as seen in screenshot."),
 ];
@@ -156,7 +157,7 @@ impl Server {
         v.push(json!({"name": "app_status", "description": "Is the SheetForge app running (live mode) or is this server headless? Also the open file and selection.", "inputSchema": {"type": "object", "properties": {}}}));
         v.push(json!({"name": "launch_app", "description": "Start the SheetForge desktop app so the user can watch; later calls then act on the live window. Pass open=path to open a file.", "inputSchema": {"type": "object", "properties": {"open": {"type": "string"}}}}));
         for (n, d) in APP_ONLY {
-            v.push(json!({"name": n, "description": format!("{d} (needs the app running)"), "inputSchema": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "integer"}}, "play": {"type": "boolean"}, "t": {"type": "number"}, "events": {"type": "array", "items": {"type": "object"}}, "name": {"type": "string"}, "open": {"type": "boolean"}}}}));
+            v.push(json!({"name": n, "description": format!("{d} (needs the app running)"), "inputSchema": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "integer"}}, "play": {"type": "boolean"}, "t": {"type": "number"}, "events": {"type": "array", "items": {"type": "object"}}, "name": {"type": "string"}, "open": {"type": "boolean"}, "path": {"type": "string"}}}}));
         }
         v
     }

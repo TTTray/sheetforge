@@ -34,6 +34,9 @@ pub struct Post {
     pub max_arc_sweep: f64,
     #[serde(default)]
     pub line_numbers: bool,
+    /// Always write a decimal point ("5.0" not "5"), like Langmuir's own posts.
+    #[serde(default)]
+    pub force_decimal: bool,
     #[serde(default)]
     pub header: String,
     #[serde(default)]
@@ -111,8 +114,18 @@ pub fn fmt_num(v: f64, decimals: usize) -> String {
     s
 }
 
+/// Like [`fmt_num`] but keeps at least one decimal ("5.0").
+pub fn fmt_num_dec(v: f64, decimals: usize) -> String {
+    let s = fmt_num(v, decimals);
+    if s.contains('.') || decimals == 0 { s } else { format!("{s}.0") }
+}
+
 /// Expand a template with variables.
 pub fn expand(tpl: &str, vars: &HashMap<&str, Val>, decimals: usize) -> String {
+    expand_opt(tpl, vars, decimals, false)
+}
+
+pub fn expand_opt(tpl: &str, vars: &HashMap<&str, Val>, decimals: usize, force_decimal: bool) -> String {
     // Conditionals first.
     let mut s = tpl.to_string();
     loop {
@@ -145,7 +158,7 @@ pub fn expand(tpl: &str, vars: &HashMap<&str, Val>, decimals: usize) -> String {
             Some(j) => {
                 let name = &after[..j];
                 match vars.get(name) {
-                    Some(Val::Num(n)) => out.push_str(&fmt_num(*n, decimals)),
+                    Some(Val::Num(n)) => out.push_str(&if force_decimal { fmt_num_dec(*n, decimals) } else { fmt_num(*n, decimals) }),
                     Some(Val::Str(t)) => out.push_str(t),
                     Some(Val::Bool(b)) => out.push_str(if *b { "1" } else { "0" }),
                     None => {}
@@ -206,6 +219,8 @@ impl Post {
         let d = self.decimals;
         let m = input.machine;
         let mut em = Emitter { lines: vec![], line_numbers: self.line_numbers, n: 0 };
+        let fd = self.force_decimal;
+        let expand = |t: &str, v: &HashMap<&str, Val>, d: usize| expand_opt(t, v, d, fd);
 
         let mut base: HashMap<&str, Val> = HashMap::new();
         base.insert("units_code", Val::Str(if units == Units::Inch { "G20".into() } else { "G21".into() }));
@@ -288,7 +303,7 @@ impl Post {
                 for piece in pieces {
                     let fstr = if last_feed.is_none_or(|f| (f - feed_out).abs() > 1e-9) {
                         last_feed = Some(feed_out);
-                        format!(" F{}", fmt_num(feed_out, d.min(2)))
+                        format!(" F{}", if fd { fmt_num_dec(feed_out, d.min(2)) } else { fmt_num(feed_out, d.min(2)) })
                     } else {
                         String::new()
                     };
@@ -373,6 +388,7 @@ extension = "nc"
 decimals = 4
 arcs = true
 max_arc_sweep = 180
+force_decimal = true
 header = """
 (v1.6-sc)
 (SheetForge {app_version})
@@ -555,7 +571,7 @@ mod tests {
         let lines: Vec<&str> = g.lines().collect();
         assert_eq!(lines[0], "(v1.6-sc)");
         assert!(lines.last().unwrap().starts_with("(PS"));
-        assert!(g.contains("G38.2 Z-5 F100"));
+        assert!(g.contains("G38.2 Z-5.0 F100.0"), "{g}");
         assert!(g.contains("\nH1\n"));
         assert!(g.contains("G20"));
         // Max 4 decimals everywhere.

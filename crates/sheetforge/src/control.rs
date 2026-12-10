@@ -104,6 +104,15 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
                 Err(e) => Err(e),
             }
         }
+        "open_file" => {
+            let path = p.get("path").and_then(|v| v.as_str()).unwrap_or("");
+            if !std::path::Path::new(path).exists() {
+                Err(format!("no such file: {path}"))
+            } else {
+                app.open_path(std::path::Path::new(path));
+                Ok(json!({"ok": true, "shapes": app.doc.entities.len(), "trace_dialog": app.dialogs.trace.is_some()}))
+            }
+        }
         "show_window" => {
             let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
             let d = &mut app.dialogs;
