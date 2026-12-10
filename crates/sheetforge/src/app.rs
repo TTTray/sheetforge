@@ -114,6 +114,20 @@ pub struct App {
     /// Synthetic input from the control port, one batch of events per frame.
     pub input_queue: std::collections::VecDeque<Vec<egui::Event>>,
     pub input_waiter: Option<(std::sync::mpsc::Sender<Result<serde_json::Value, String>>, u32)>,
+    pub recent: Vec<String>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize, Default)]
+struct Settings {
+    recent: Vec<String>,
+    machine: String,
+    units: Option<Units>,
+    snap_grid: bool,
+    snap_points: Option<bool>,
+    grid_size: Option<f64>,
+    show_rapids: Option<bool>,
+    show_order: bool,
+    last_op: Option<Operation>,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -244,7 +258,29 @@ impl App {
             screenshot_waiters: vec![],
             input_queue: Default::default(),
             input_waiter: None,
+            recent: vec![],
         };
+        if let Some(st) = cc.storage.and_then(|s| eframe::get_value::<Settings>(s, "settings")) {
+            app.recent = st.recent;
+            if app.lib.machines.iter().any(|m| m.name == st.machine) {
+                app.doc.machine = st.machine;
+                let m = app.machine();
+                app.doc.sheet.w = m.bed_w;
+                app.doc.sheet.h = m.bed_h;
+            }
+            if let Some(u) = st.units {
+                app.doc.units = u;
+            }
+            app.snap_grid = st.snap_grid;
+            app.snap_points = st.snap_points.unwrap_or(true);
+            app.grid_size = st.grid_size.unwrap_or(app.grid_size);
+            app.show_rapids = st.show_rapids.unwrap_or(true);
+            app.show_order = st.show_order;
+            if let Some(op) = st.last_op {
+                app.doc.operations = vec![op];
+            }
+            app.saved_doc = app.doc.clone();
+        }
         if let Some(p) = open {
             app.open_path(&p);
         }
@@ -393,6 +429,7 @@ impl App {
                     self.sel.clear();
                     self.zoom_extents();
                     self.status(format!("Opened {}", p.display()));
+                    self.push_recent(p);
                 }
                 Err(e) => self.error(format!("Could not open project: {e}")),
             },
@@ -434,6 +471,7 @@ impl App {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let n = self.add_imported(imp, &name, true);
                 self.status(format!("Imported {n} shapes from {}", p.display()));
+                self.push_recent(p);
             }
             Err(e) => self.error(e),
         }
@@ -488,6 +526,7 @@ impl App {
             Ok(_) => {
                 self.saved_doc = self.doc.clone();
                 self.status(format!("Saved {}", path.display()));
+                self.push_recent(&path);
                 self.path = Some(path);
             }
             Err(e) => self.error(format!("Save failed: {e}")),
@@ -745,6 +784,48 @@ impl App {
         self.sel = ids;
     }
 
+    pub fn fillet_selection(&mut self, r: f64, chamfer: bool) {
+        if self.sel.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        for id in self.sel.clone() {
+            if let Some(e) = self.doc.entity_mut(id) {
+                e.prim = None;
+                for c in &mut e.contours {
+                    *c = sheetforge_core::curves::fillet_corners(c, r, chamfer);
+                }
+            }
+        }
+        self.status(format!("{} corners", if chamfer { "Chamfered" } else { "Filleted" }));
+    }
+
+    pub fn simplify_selection(&mut self, tol: f64) {
+        if self.sel.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let (mut before, mut after) = (0, 0);
+        for id in self.sel.clone() {
+            if let Some(e) = self.doc.entity_mut(id) {
+                e.prim = None;
+                for c in &mut e.contours {
+                    before += c.verts.len();
+                    *c = sheetforge_core::curves::simplify(c, tol);
+                    after += c.verts.len();
+                }
+            }
+        }
+        self.status(format!("Simplified {before} → {after} vertices"));
+    }
+
+    pub fn push_recent(&mut self, p: &Path) {
+        let s = p.display().to_string();
+        self.recent.retain(|x| *x != s);
+        self.recent.insert(0, s);
+        self.recent.truncate(10);
+    }
+
     pub fn align_selection(&mut self, how: &str) {
         let target = BBox::from_pts(V2::ZERO, v2(self.doc.sheet.w, self.doc.sheet.h));
         let bb = self.doc.bbox_of(&self.sel);
@@ -986,6 +1067,9 @@ impl App {
                         if icons::big_button(ui, Icon::Offset, "Offset", false, "Offset outlines in or out").clicked() {
                             self.dialogs.offset_open = true;
                         }
+                        if icons::big_button(ui, Icon::Polygon, "Corners", false, "Fillet / chamfer corners, simplify dense paths").clicked() {
+                            self.dialogs.corner_open = true;
+                        }
                     });
                     group_sep(ui);
                     ui.add_enabled_ui(self.sel.len() >= 2, |ui| {
@@ -1064,6 +1148,9 @@ impl App {
                     }
                     if icons::big_button(ui, Icon::Gear, "Cut chart", self.dialogs.tools_open, "Tool / cut chart library").clicked() {
                         self.dialogs.tools_open = true;
+                    }
+                    if icons::big_button(ui, Icon::Measure, "Kerf wizard", self.dialogs.kerf_open, "Measure a test cut and dial in your real kerf").clicked() {
+                        self.dialogs.kerf_open = true;
                     }
                 }
                 Ribbon::Make => {
@@ -1227,6 +1314,17 @@ impl App {
                 if ui.button("Import… (Ctrl+I)").clicked() {
                     self.import_dialog();
                 }
+                let recent = self.recent.clone();
+                ui.add_enabled_ui(!recent.is_empty(), |ui| {
+                    ui.menu_button("Open recent", |ui| {
+                        for r in recent {
+                            let name = Path::new(&r).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(r.clone());
+                            if ui.button(name).on_hover_text(&r).clicked() {
+                                self.open_path(Path::new(&r));
+                            }
+                        }
+                    });
+                });
                 ui.separator();
                 if ui.button("Save (Ctrl+S)").clicked() {
                     self.save(false);
@@ -1333,6 +1431,21 @@ pub fn font_combo(ui: &mut egui::Ui, id: &str, family: &mut String, fonts: &Font
 }
 
 impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let st = Settings {
+            recent: self.recent.clone(),
+            machine: self.doc.machine.clone(),
+            units: Some(self.doc.units),
+            snap_grid: self.snap_grid,
+            snap_points: Some(self.snap_points),
+            grid_size: Some(self.grid_size),
+            show_rapids: Some(self.show_rapids),
+            show_order: self.show_order,
+            last_op: self.doc.operations.first().cloned(),
+        };
+        eframe::set_value(storage, "settings", &st);
+    }
+
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         if let Some(batch) = self.input_queue.pop_front() {
             raw.events.extend(batch);

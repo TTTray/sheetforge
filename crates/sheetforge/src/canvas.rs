@@ -275,6 +275,16 @@ impl App {
             }
         }
 
+        if self.tool == Tool::Select {
+            if resp.secondary_clicked()
+                && let Some(p) = pointer
+                && let Some(id) = self.pick(p, 7.0)
+                && !self.sel.contains(&id)
+            {
+                self.sel = self.doc.expand_groups(&[id]);
+            }
+            resp.context_menu(|ui| self.context_menu(ui));
+        }
         if !panning {
             match self.tool {
                 Tool::Select => self.select_input(&resp, pointer),
@@ -352,6 +362,67 @@ impl App {
         );
         if self.sim.playing {
             ui.ctx().request_repaint();
+        }
+    }
+
+    fn context_menu(&mut self, ui: &mut egui::Ui) {
+        let has = !self.sel.is_empty();
+        if !has {
+            if ui.button("Paste").clicked() {
+                self.paste();
+                ui.close();
+            }
+            if ui.button("Select all").clicked() {
+                self.select_all();
+                ui.close();
+            }
+            if ui.button("Zoom to fit").clicked() {
+                self.zoom_extents();
+                ui.close();
+            }
+            return;
+        }
+        ui.label(egui::RichText::new(format!("{} selected", self.sel.len())).small().color(theme::TEXT_DIM));
+        let items: [(&str, fn(&mut App)); 13] = [
+            ("Duplicate", |a| a.duplicate_selection()),
+            ("Copy", |a| a.copy()),
+            ("Delete", |a| a.delete_selection()),
+            ("Rotate 90° CCW", |a| a.rotate_selection(90.0)),
+            ("Rotate 90° CW", |a| a.rotate_selection(-90.0)),
+            ("Mirror left/right", |a| a.mirror_selection(true)),
+            ("Mirror top/bottom", |a| a.mirror_selection(false)),
+            ("Move to sheet corner", |a| a.align_selection("origin")),
+            ("Center on sheet", |a| a.align_selection("center")),
+            ("Group", |a| a.group_selection()),
+            ("Ungroup", |a| a.ungroup_selection()),
+            ("Join open paths", |a| a.join_selection(0.1)),
+            ("Explode", |a| a.explode_selection()),
+        ];
+        for (i, (label, f)) in items.iter().enumerate() {
+            if i == 3 || i == 7 || i == 9 {
+                ui.separator();
+            }
+            if ui.button(*label).clicked() {
+                f(self);
+                ui.close();
+            }
+        }
+        ui.separator();
+        if ui.button("Array…").clicked() {
+            self.dialogs.array_open = true;
+            ui.close();
+        }
+        if ui.button("Offset…").clicked() {
+            self.dialogs.offset_open = true;
+            ui.close();
+        }
+        if ui.button("Fillet / simplify…").clicked() {
+            self.dialogs.corner_open = true;
+            ui.close();
+        }
+        if ui.button("Stencil bridges…").clicked() {
+            self.dialogs.bridge_open = true;
+            ui.close();
         }
     }
 

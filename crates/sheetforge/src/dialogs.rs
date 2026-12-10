@@ -77,6 +77,15 @@ pub struct Dialogs {
     pub generator: GeneratorState,
     pub help_open: bool,
     pub about_open: bool,
+    pub corner_open: bool,
+    pub corner_r: f64,
+    pub simplify_tol: f64,
+    pub kerf_open: bool,
+    pub kerf_square: f64,
+    pub kerf_hole: f64,
+    pub kerf_meas_square: f64,
+    pub kerf_meas_hole: f64,
+    pub kerf_used: f64,
 }
 
 impl Default for Dialogs {
@@ -120,6 +129,15 @@ impl Default for Dialogs {
             generator: GeneratorState::default(),
             help_open: false,
             about_open: false,
+            corner_open: false,
+            corner_r: 0.125 * 25.4,
+            simplify_tol: 0.005 * 25.4,
+            kerf_open: false,
+            kerf_square: 25.4,
+            kerf_hole: 12.7,
+            kerf_meas_square: 25.4,
+            kerf_meas_hole: 12.7,
+            kerf_used: 0.0,
         }
     }
 }
@@ -148,6 +166,125 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     bridge_window(app, ctx);
     generator_window(app, ctx);
     misc_windows(app, ctx);
+    corner_window(app, ctx);
+    kerf_window(app, ctx);
+}
+
+fn corner_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.corner_open;
+    let u = app.doc.units;
+    let mut action: Option<&str> = None;
+    egui::Window::new("Corners & cleanup").open(&mut open).default_width(280.0).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Radius / size");
+            len_edit(ui, "", &mut app.dialogs.corner_r, u);
+        });
+        ui.horizontal(|ui| {
+            if ui.button("Fillet corners").clicked() {
+                action = Some("fillet");
+            }
+            if ui.button("Chamfer corners").clicked() {
+                action = Some("chamfer");
+            }
+        });
+        ui.separator();
+        ui.horizontal(|ui| {
+            ui.label("Tolerance");
+            len_edit(ui, "", &mut app.dialogs.simplify_tol, u);
+        });
+        if ui.button("Simplify (re-fit arcs)").on_hover_text("Turns thousands of tiny segments from traced or downloaded art into smooth arcs — smaller G-code, smoother motion").clicked() {
+            action = Some("simplify");
+        }
+        if app.sel.is_empty() {
+            ui.label(RichText::new("Select shapes first").color(theme::WARN).small());
+        }
+    });
+    app.dialogs.corner_open = open;
+    match action {
+        Some("fillet") => app.fillet_selection(app.dialogs.corner_r, false),
+        Some("chamfer") => app.fillet_selection(app.dialogs.corner_r, true),
+        Some("simplify") => app.simplify_selection(app.dialogs.simplify_tol),
+        _ => {}
+    }
+}
+
+fn kerf_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.kerf_open;
+    let u = app.doc.units;
+    let mut place = false;
+    let mut apply: Option<f64> = None;
+    egui::Window::new("Kerf wizard").open(&mut open).default_width(340.0).show(ctx, |ui| {
+        let d = &mut app.dialogs;
+        let cur_kerf = app.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+        if d.kerf_used == 0.0 {
+            d.kerf_used = cur_kerf;
+        }
+        ui.label(RichText::new("1. Place the test coupon and cut it with your normal settings.").strong());
+        egui::Grid::new("kw1").num_columns(2).show(ui, |ui| {
+            ui.label("Square");
+            len_edit(ui, "", &mut d.kerf_square, u);
+            ui.end_row();
+            ui.label("Hole");
+            len_edit(ui, "", &mut d.kerf_hole, u);
+            ui.end_row();
+        });
+        if ui.button("Place test coupon").clicked() {
+            place = true;
+        }
+        ui.add_space(6.0);
+        ui.label(RichText::new("2. Measure the cut part with calipers.").strong());
+        egui::Grid::new("kw2").num_columns(2).show(ui, |ui| {
+            ui.label("Kerf used for the cut");
+            len_edit(ui, "", &mut d.kerf_used, u);
+            ui.end_row();
+            ui.label("Measured square");
+            len_edit(ui, "", &mut d.kerf_meas_square, u);
+            ui.end_row();
+            ui.label("Measured hole");
+            len_edit(ui, "", &mut d.kerf_meas_hole, u);
+            ui.end_row();
+        });
+        // Outer grows by (used - actual); hole shrinks by (used - actual).
+        let from_outer = d.kerf_used - (d.kerf_meas_square - d.kerf_square);
+        let from_hole = d.kerf_used - (d.kerf_hole - d.kerf_meas_hole);
+        let k = ((from_outer + from_hole) / 2.0).max(0.0);
+        ui.add_space(6.0);
+        ui.label(RichText::new(format!("3. Real kerf ≈ {} {}", u.fmt(k), u.suffix())).strong().color(theme::ACCENT));
+        ui.label(RichText::new(format!("(outside says {}, hole says {})", u.fmt(from_outer), u.fmt(from_hole))).small().color(theme::TEXT_DIM));
+        if (from_outer - from_hole).abs() > 0.01 * 25.4 {
+            ui.label(RichText::new("The two disagree a lot: check for bevel/taper (cut height, speed) before trusting this number.").small().color(theme::WARN));
+        }
+        if ui.button("Apply to the first operation").clicked() {
+            apply = Some(k);
+        }
+    });
+    app.dialogs.kerf_open = open;
+    if place {
+        let mut p = Params(vec![]);
+        p.set("square", app.dialogs.kerf_square);
+        p.set("hole diameter", app.dialogs.kerf_hole);
+        p.set("count", 1.0);
+        let cs = generators::generate("Kerf test", &p, v2(0.5 * 25.4, 0.5 * 25.4));
+        app.checkpoint();
+        let layer = app.active_layer();
+        let g = app.doc.add_group("Kerf test");
+        let mut ids = vec![];
+        for c in cs {
+            let id = app.doc.add_entity(layer, vec![c], None);
+            app.doc.entity_mut(id).unwrap().group = Some(g);
+            ids.push(id);
+        }
+        app.sel = ids;
+        app.dialogs.kerf_meas_square = app.dialogs.kerf_square;
+        app.dialogs.kerf_meas_hole = app.dialogs.kerf_hole;
+    }
+    if let Some(k) = apply
+        && let Some(op) = app.doc.operations.first_mut()
+    {
+        op.tool.kerf = k;
+        app.dialogs.kerf_used = k;
+        app.status_msg = (format!("Kerf set to {} {}", u.fmt(k), u.suffix()), app.time);
+    }
 }
 
 fn gcode_window(app: &mut App, ctx: &egui::Context) {

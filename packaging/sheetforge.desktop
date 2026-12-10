@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=SheetForge
+GenericName=Plasma CAD/CAM
+Comment=Draw, nest and post G-code for CNC plasma tables
+Exec=sheetforge %f
+Icon=sheetforge
+Terminal=false
+Categories=Graphics;Engineering;
+MimeType=image/vnd.dxf;image/svg+xml;
+Keywords=CNC;plasma;CAM;DXF;G-code;FireControl;

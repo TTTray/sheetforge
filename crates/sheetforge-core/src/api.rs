@@ -64,6 +64,8 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "duplicate", description: "Copy shapes, offset by [dx,dy] in doc units. Returns new ids.", schema: || obj(json!({"ids": {"type": "array"}, "offset": {"type": "array"}}), &["ids"]) },
         CommandInfo { name: "boolean", description: "Union / subtract / intersect closed shapes (first id is the base).", schema: || obj(json!({"ids": {"type": "array"}, "op": {"type": "string", "enum": ["union", "subtract", "intersect"]}}), &["ids", "op"]) },
         CommandInfo { name: "offset", description: "Offset outlines by distance (doc units, positive = grow). keep=true keeps originals.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}, "keep": {"type": "boolean"}}), &["ids", "distance"]) },
+        CommandInfo { name: "fillet", description: "Round (or chamfer=true) sharp line-line corners of shapes. radius in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "radius": {"type": "number"}, "chamfer": {"type": "boolean"}}), &["radius"]) },
+        CommandInfo { name: "simplify", description: "Re-fit dense paths (traced/downloaded art) into fewer lines and arcs within tolerance (doc units). Returns vertex counts.", schema: || obj(json!({"ids": {"type": "array"}, "tolerance": {"type": "number"}}), &[]) },
         CommandInfo { name: "add_bridges", description: "Stencil bridges so islands (letter centres) stay attached. width in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "width": {"type": "number"}, "vertical": {"type": "boolean"}}), &["ids"]) },
         CommandInfo { name: "nest", description: "True-shape nest shapes onto the sheet. spacing/margin in doc units, rotation_step degrees (0 = none).", schema: || obj(json!({"ids": {"type": "array"}, "spacing": {"type": "number"}, "margin": {"type": "number"}, "rotation_step": {"type": "number"}}), &[]) },
         CommandInfo { name: "list_operations", description: "List cut operations with their settings (doc units).", schema: || obj(json!({}), &[]) },
@@ -384,6 +386,36 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 }
             }
             Ok(json!({"ids": new}))
+        }
+        "fillet" => {
+            let ids = ids(doc, p);
+            let r = mm(num(p, "radius").ok_or("missing radius")?);
+            let ch = p.get("chamfer").and_then(|v| v.as_bool()).unwrap_or(false);
+            for id in &ids {
+                if let Some(e) = doc.entity_mut(*id) {
+                    e.prim = None;
+                    for c in &mut e.contours {
+                        *c = crate::curves::fillet_corners(c, r, ch);
+                    }
+                }
+            }
+            Ok(json!({"shapes": ids.len()}))
+        }
+        "simplify" => {
+            let ids = ids(doc, p);
+            let tol = num(p, "tolerance").map(mm).unwrap_or(0.1);
+            let (mut before, mut after) = (0, 0);
+            for id in &ids {
+                if let Some(e) = doc.entity_mut(*id) {
+                    e.prim = None;
+                    for c in &mut e.contours {
+                        before += c.verts.len();
+                        *c = crate::curves::simplify(c, tol);
+                        after += c.verts.len();
+                    }
+                }
+            }
+            Ok(json!({"vertices_before": before, "vertices_after": after}))
         }
         "add_bridges" => {
             let ids = ids(doc, p);
