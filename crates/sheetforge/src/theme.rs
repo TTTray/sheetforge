@@ -76,9 +76,12 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.open.bg_fill = PANEL_HI;
     v.widgets.open.weak_bg_fill = PANEL_HI;
     v.widgets.open.corner_radius = r;
-    ctx.set_visuals(v);
+    // Dark regardless of the OS theme (Windows/KDE light mode would otherwise switch styles).
+    ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
+    ctx.set_visuals_of(egui::Theme::Dark, v.clone());
+    ctx.set_visuals_of(egui::Theme::Light, v);
 
-    ctx.global_style_mut(|s| {
+    ctx.all_styles_mut(|s| {
         s.spacing.item_spacing = egui::vec2(6.0, 5.0);
         s.spacing.button_padding = egui::vec2(8.0, 4.0);
         s.spacing.interact_size.y = 22.0;
