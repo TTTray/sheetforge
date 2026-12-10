@@ -205,6 +205,31 @@ mod tests {
     }
 }
 
+/// Round (or chamfer) one corner (vertex index `vi`) between two straight segments.
+pub fn fillet_vertex(c: &Contour, vi: usize, r: f64, chamfer: bool) -> Contour {
+    let n = c.verts.len();
+    if n < 3 || r <= 0.0 || vi >= n || (!c.closed && (vi == 0 || vi == n - 1)) {
+        return c.clone();
+    }
+    let prev = c.verts[(vi + n - 1) % n];
+    let v = c.verts[vi];
+    let next = c.verts[(vi + 1) % n];
+    if prev.b != 0.0 || v.b != 0.0 {
+        return c.clone();
+    }
+    let d0 = (v.p - prev.p).norm();
+    let d1 = (next.p - v.p).norm();
+    let turn = d0.cross(d1).atan2(d0.dot(d1));
+    if turn.abs() < 0.02 || turn.abs() > std::f64::consts::PI - 0.02 {
+        return c.clone();
+    }
+    let t = (r * (turn.abs() / 2.0).tan()).min(v.p.dist(prev.p) / 2.0).min(v.p.dist(next.p) / 2.0);
+    let mut out = c.clone();
+    out.verts[vi] = Vertex { p: v.p - d0 * t, b: if chamfer { 0.0 } else { (turn / 4.0).tan() } };
+    out.verts.insert(vi + 1, Vertex { p: v.p + d1 * t, b: 0.0 });
+    out
+}
+
 /// Round (or chamfer) every sharp line-line corner of a contour.
 pub fn fillet_corners(c: &Contour, r: f64, chamfer: bool) -> Contour {
     let n = c.verts.len();

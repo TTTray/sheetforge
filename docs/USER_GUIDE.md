@@ -24,6 +24,9 @@ Imported art lands at the sheet corner as one **group**: click it to select it a
 - Drag a square to move a point. In the side panel you can type an exact X/Y.
 - Drag a round handle to bend that segment into an arc. Drag it back to straighten it, or pick *Straight / Arc* in the panel and set the sweep.
 - Double-click a segment to add a point. **Delete** removes selected points.
+- With a corner point selected, **Fillet** or **Chamfer** rounds or cuts off just that corner, at the radius you set.
+
+**Trim (X)**: click the piece of a line or arc you want gone. It's cut back to where other shapes cross it, with a pink preview of what will be removed. Then **Modify ▸ Join** closes the result into a cuttable outline. Overlapping rectangles become a clean plus-sign part in a few clicks.
 
 **Sketches** add Fusion-style constraints on top of points:
 

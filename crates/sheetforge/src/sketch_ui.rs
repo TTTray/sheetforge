@@ -866,6 +866,22 @@ impl App {
                     }
                     self.checkpoint_coalesce("nodexy", before);
                 }
+                ui.horizontal(|ui| {
+                    let rid = egui::Id::NULL.with("corner_r");
+                    let mut r: f64 = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(rid, || 0.25 * 25.4));
+                    len_edit(ui, "R", &mut r, u);
+                    ui.ctx().data_mut(|d| d.insert_temp(rid, r));
+                    for (label, chamfer) in [("Fillet", false), ("Chamfer", true)] {
+                        if ui.button(label).on_hover_text("Round off / cut off this corner").clicked() {
+                            self.checkpoint();
+                            if let Some(e) = self.doc.entity_mut(id) {
+                                e.prim = None;
+                                e.contours[ci] = sheetforge_core::curves::fillet_vertex(&e.contours[ci], vi, r, chamfer);
+                            }
+                            self.node.sel.clear();
+                        }
+                    }
+                });
                 if ui.button("Delete point").clicked() {
                     self.node_delete();
                 }
