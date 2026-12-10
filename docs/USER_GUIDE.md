@@ -16,6 +16,26 @@ Imported art lands at the sheet corner as one **group**: click it to select it a
 
 **Size it:** select it, then type a width or height in **Properties** (aspect ratio stays locked), or drag a corner handle. Drag the round knob above the selection to rotate (Shift snaps to 15°).
 
+## Points and sketches (precise editing)
+
+**Points tool (N)** edits nodes on *any* shape, including imported DXF and traced art:
+
+- Click a shape to show its points: squares are points, round handles sit mid-segment.
+- Drag a square to move a point. In the side panel you can type an exact X/Y.
+- Drag a round handle to bend that segment into an arc. Drag it back to straighten it, or pick *Straight / Arc* in the panel and set the sweep.
+- Double-click a segment to add a point. **Delete** removes selected points.
+
+**Sketches** add Fusion-style constraints on top of points:
+
+- **Draw ▸ Sketch** starts a new sketch, or converts the selection into one. You can also use **Convert to sketch** in the Points panel or the right-click menu.
+- In a sketch, lines and arcs share their end points. Axis-aligned lines get horizontal/vertical constraints, and smooth joins get tangency, automatically.
+- Click points or curves (Shift adds more), then a constraint on the sketch bar: **H, V, ∥ (parallel), ⊥, T (tangent), = (equal), ⦿ (coincident), Mid, Fix**.
+- **Dim** adds a dimension: a line gives its length, a circle or arc its radius, two points their distance, two lines their angle. Change any value in the side panel and the sketch re-solves.
+- The bar shows how many **degrees of freedom** are left. *Fully constrained* means nothing can move by accident.
+- Drag points to try the sketch: it stays solved. Constraints that conflict are refused.
+- While a sketch is open, the Line, Polyline, Rect, Circle and Arc tools draw into it.
+- Double-click a sketch later to edit it again. **Finish sketch** (or Esc) closes it.
+
 ## 2. Make it cuttable
 
 - **Open paths** (yellow with end circles) get cut on the line. If they should be closed shapes, use **Modify ▸ Join**.
@@ -33,7 +53,13 @@ Open the **Operations** tab (left panel):
 1. **Cut chart**: pick your material and thickness (e.g. *CUT60 · Mild steel 16 ga*). That fills in amps, kerf, speed, pierce height and delay, and cut height.
 2. **Cut side**: *Auto* is right almost always. It cuts outside parts, inside holes, and islands before the holes that free them.
 3. **Leads**: an arc lead-in and a short line lead-out are good defaults. Leads always start in scrap and never pierce a neighboring part.
-4. **Small holes**: slower feed and THC off inside holes up to a size you choose. Optionally **drill-mark** or skip holes too small to cut cleanly.
+4. **Hole size groups** control how small holes are cut. Each group has a size limit (in inches/mm, × kerf, or × material thickness) and an action: *Normal*, *Best effort*, *On the line*, *Drill mark* or *Skip*, plus its own feed %, THC off, centre pierce and lead-out. The defaults are:
+   - smaller than the kerf → drill mark,
+   - under 2× kerf → best effort at 40% feed,
+   - under the material thickness → best effort at 50% feed,
+   - up to 1.5″ → normal cut at 60% feed with THC off.
+
+   Nothing gets skipped silently. If a detail is too small for full kerf compensation, it's cut best-effort (compensation reduced as far as needed). A **"Some cuts were adjusted"** popup then lists every one, and pink boxes mark them on the drawing.
 5. **Tabs**: micro-joints keep parts from tipping into the slats.
 6. **Start pt** (Cut ribbon): click a part's edge to choose exactly where it pierces.
 
