@@ -558,6 +558,95 @@ pub fn trace_image(img: &image::RgbaImage, t: &TraceOpts) -> Result<Imported, St
 }
 
 // ---------------------------------------------------------------------------------------------
+// Halftone
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HalftoneOpts {
+    /// Output width in mm (height follows the image aspect).
+    pub width_mm: f64,
+    /// Centre-to-centre spacing, mm.
+    pub pitch: f64,
+    /// Smallest hole worth cutting, mm (smaller dots are dropped).
+    pub min_d: f64,
+    /// Largest hole, mm (leave a web: keep below pitch).
+    pub max_d: f64,
+    /// Dark areas become big holes (false) or light areas do (true).
+    pub invert: bool,
+    /// Offset alternate rows.
+    pub stagger: bool,
+    /// Contrast curve exponent (1 = linear).
+    pub gamma: f64,
+    /// Add a border plate around the pattern, mm (0 = none).
+    pub border: f64,
+}
+
+impl Default for HalftoneOpts {
+    fn default() -> Self {
+        HalftoneOpts { width_mm: 18.0 * 25.4, pitch: 0.35 * 25.4, min_d: 0.1 * 25.4, max_d: 0.3 * 25.4, invert: false, stagger: true, gamma: 1.0, border: 0.75 * 25.4 }
+    }
+}
+
+/// Turn a picture into a field of round holes whose size follows the image darkness.
+pub fn halftone(img: &image::RgbaImage, o: &HalftoneOpts) -> Imported {
+    let (w, h) = img.dimensions();
+    let mut out = Imported::default();
+    if w == 0 || h == 0 || o.pitch <= 0.0 {
+        return out;
+    }
+    let scale = o.width_mm / w as f64; // mm per pixel
+    let height_mm = h as f64 * scale;
+    let row_h = if o.stagger { o.pitch * 3f64.sqrt() / 2.0 } else { o.pitch };
+    // Average brightness in a pitch-sized window around (x,y) mm (y up).
+    let lum = |xm: f64, ym: f64| -> f64 {
+        let r = (o.pitch / 2.0 / scale).max(0.5);
+        let cx = xm / scale;
+        let cy = (height_mm - ym) / scale;
+        let (x0, x1) = ((cx - r).floor().max(0.0) as u32, (cx + r).ceil().min(w as f64 - 1.0) as u32);
+        let (y0, y1) = ((cy - r).floor().max(0.0) as u32, (cy + r).ceil().min(h as f64 - 1.0) as u32);
+        let (mut sum, mut n) = (0.0, 0.0);
+        for y in y0..=y1 {
+            for x in x0..=x1 {
+                let p = img.get_pixel(x, y).0;
+                let a = p[3] as f64 / 255.0;
+                let l = (0.2126 * p[0] as f64 + 0.7152 * p[1] as f64 + 0.0722 * p[2] as f64) / 255.0;
+                sum += l * a + (1.0 - a);
+                n += 1.0;
+            }
+        }
+        if n > 0.0 { sum / n } else { 1.0 }
+    };
+    let mut holes = vec![];
+    let margin = o.max_d / 2.0;
+    let mut j = 0;
+    let mut y = margin;
+    while y <= height_mm - margin {
+        let off = if o.stagger && j % 2 == 1 { o.pitch / 2.0 } else { 0.0 };
+        let mut x = margin + off;
+        while x <= o.width_mm - margin {
+            let l = lum(x, y);
+            let dark = if o.invert { l } else { 1.0 - l };
+            let t = dark.clamp(0.0, 1.0).powf(o.gamma.max(0.05));
+            let d = t * o.max_d;
+            if d >= o.min_d {
+                holes.push(Contour::circle(v2(x, y), d / 2.0));
+            }
+            x += o.pitch;
+        }
+        y += row_h;
+        j += 1;
+    }
+    let n = holes.len();
+    out.layers.push(("Halftone".into(), holes));
+    if o.border > 0.0 {
+        let b = o.border;
+        out.layers[0].1.push(Contour::rounded_rect(v2(-b, -b), v2(o.width_mm + b, height_mm + b), b * 0.5));
+    }
+    out.warnings.push(format!("{n} holes"));
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
 // G-code (preview of existing programs)
 // ---------------------------------------------------------------------------------------------
 
@@ -700,6 +789,22 @@ mod tests {
         assert_eq!(imp.count(), 2);
         let bb = imp.bbox();
         assert!((bb.w() - 25.4).abs() < 1e-3, "{bb:?}");
+    }
+
+    #[test]
+    fn halftone_gradient() {
+        let mut img = image::RgbaImage::new(100, 50);
+        for (x, _, p) in img.enumerate_pixels_mut() {
+            let v = (x as f32 / 99.0 * 255.0) as u8; // dark on the left
+            *p = image::Rgba([v, v, v, 255]);
+        }
+        let o = HalftoneOpts { width_mm: 100.0, pitch: 5.0, min_d: 0.5, max_d: 4.5, border: 0.0, ..Default::default() };
+        let r = halftone(&img, &o);
+        let holes = &r.layers[0].1;
+        assert!(holes.len() > 50);
+        let left: f64 = holes.iter().filter(|c| c.bbox().center().x < 30.0).map(|c| c.bbox().w()).sum::<f64>();
+        let right: f64 = holes.iter().filter(|c| c.bbox().center().x > 70.0).map(|c| c.bbox().w()).sum::<f64>();
+        assert!(left > right * 2.0, "{left} vs {right}");
     }
 
     #[test]

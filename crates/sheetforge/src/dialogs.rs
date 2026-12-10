@@ -12,6 +12,8 @@ use sheetforge_core::{Id, Units};
 use std::path::{Path, PathBuf};
 
 pub struct TraceState {
+    pub halftone: bool,
+    pub ht: import::HalftoneOpts,
     pub path: PathBuf,
     pub image: Option<image::RgbaImage>,
     pub texture: Option<egui::TextureHandle>,
@@ -170,7 +172,7 @@ impl Default for Dialogs {
 
 impl Dialogs {
     pub fn open_trace(&mut self, p: &Path) {
-        let mut st = TraceState { path: p.to_path_buf(), image: None, texture: None, opts: TraceOpts::default(), result: None, error: None, dirty: true };
+        let mut st = TraceState { halftone: false, ht: Default::default(), path: p.to_path_buf(), image: None, texture: None, opts: TraceOpts::default(), result: None, error: None, dirty: true };
         match import::load_image(p) {
             Ok(img) => st.image = Some(img),
             Err(e) => st.error = Some(e),
@@ -551,9 +553,60 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
             st.texture = Some(ui.ctx().load_texture("trace", ci, egui::TextureOptions::LINEAR));
         }
         ui.horizontal(|ui| {
+            if ui.selectable_label(!st.halftone, "Outline trace").clicked() {
+                st.halftone = false;
+                st.dirty = true;
+                st.result = None;
+            }
+            if ui.selectable_label(st.halftone, "Halftone (dots)").on_hover_text("Holes sized by darkness — portraits, photos, gradients").clicked() {
+                st.halftone = true;
+                st.dirty = true;
+                st.result = None;
+            }
+        });
+        ui.horizontal(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(230.0);
                 let mut changed = false;
+                if st.halftone {
+                    let o = &mut st.ht;
+                    egui::Grid::new("ht").num_columns(2).show(ui, |ui| {
+                        ui.label("Width");
+                        changed |= len_edit(ui, "", &mut o.width_mm, u).changed();
+                        ui.end_row();
+                        ui.label("Spacing");
+                        changed |= len_edit(ui, "", &mut o.pitch, u).changed();
+                        ui.end_row();
+                        ui.label("Max hole");
+                        changed |= len_edit(ui, "", &mut o.max_d, u).changed();
+                        ui.end_row();
+                        ui.label("Min hole");
+                        changed |= len_edit(ui, "", &mut o.min_d, u).changed();
+                        ui.end_row();
+                        ui.label("Contrast");
+                        changed |= ui.add(egui::Slider::new(&mut o.gamma, 0.3..=3.0)).changed();
+                        ui.end_row();
+                        ui.label("Border");
+                        changed |= len_edit(ui, "", &mut o.border, u).changed();
+                        ui.end_row();
+                    });
+                    changed |= ui.checkbox(&mut o.invert, "Invert (light = holes)").changed();
+                    changed |= ui.checkbox(&mut o.stagger, "Honeycomb rows").changed();
+                    if o.max_d > o.pitch - 0.03 * 25.4 {
+                        ui.label(RichText::new("Max hole leaves almost no web between dots.").color(theme::WARN).small());
+                    }
+                    if changed || st.result.is_none() {
+                        st.result = Some(import::halftone(img, &st.ht));
+                        st.dirty = false;
+                    }
+                    if let Some(r) = &st.result {
+                        ui.label(format!("{} holes", r.layers.first().map(|l| l.1.len()).unwrap_or(0)));
+                        if ui.add(egui::Button::new(RichText::new("Add to drawing").strong())).clicked() {
+                            add = st.result.take();
+                        }
+                    }
+                    return;
+                }
                 ui.label("Threshold");
                 changed |= ui.add(egui::Slider::new(&mut st.opts.threshold, 1..=254)).changed();
                 changed |= ui.checkbox(&mut st.opts.adaptive, "Adaptive (uneven lighting)").changed();
@@ -603,8 +656,9 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
                 }
                 if let Some(res) = &st.result {
                     let bb = res.bbox();
-                    let full_h = st.opts.width_mm * aspect as f64;
-                    let sx = w as f64 / st.opts.width_mm;
+                    let wmm = if st.halftone { st.ht.width_mm } else { st.opts.width_mm };
+                    let full_h = wmm * aspect as f64;
+                    let sx = w as f64 / wmm;
                     let _ = bb;
                     for (_, cs) in &res.layers {
                         for c in cs {

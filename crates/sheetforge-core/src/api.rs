@@ -53,6 +53,11 @@ pub fn commands() -> Vec<CommandInfo> {
             schema: || obj(json!({"path": {"type": "string"}, "threshold": {"type": "integer"}, "width": {"type": "number"}, "invert": {"type": "boolean"}, "speckle": {"type": "integer"}}), &["path"]),
         },
         CommandInfo {
+            name: "halftone_image",
+            description: "Turn a photo into a halftone of round holes (bigger = darker). width, pitch (spacing), min_d, max_d, border in doc units; invert; gamma (contrast).",
+            schema: || obj(json!({"path": {"type": "string"}, "width": {"type": "number"}, "pitch": {"type": "number"}, "min_d": {"type": "number"}, "max_d": {"type": "number"}, "border": {"type": "number"}, "invert": {"type": "boolean"}, "gamma": {"type": "number"}}), &["path"]),
+        },
+        CommandInfo {
             name: "generate_part",
             description: "Make a parametric part: Flange, Gusset, Bracket, Gear, Sprocket, Sign, Mandala, Bolt circle, Kerf test. params uses the generator's own names (lengths in doc units); call with list=true to see them.",
             schema: || obj(json!({"kind": {"type": "string"}, "params": {"type": "object"}, "x": {"type": "number"}, "y": {"type": "number"}, "list": {"type": "boolean"}}), &["kind"]),
@@ -289,6 +294,35 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             }
             let imp = crate::import::trace_image(&img, &o)?;
             let ids = add_imported(doc, imp, "Trace", true);
+            Ok(json!({"ids": ids, "count": ids.len(), "bbox": bbox_json(u, &doc.bbox_of(&ids))}))
+        }
+        "halftone_image" => {
+            let path = s(p, "path").ok_or("missing path")?;
+            let img = crate::import::load_image(std::path::Path::new(path))?;
+            let mut o = crate::import::HalftoneOpts::default();
+            if let Some(v) = num(p, "width") {
+                o.width_mm = mm(v);
+            }
+            if let Some(v) = num(p, "pitch") {
+                o.pitch = mm(v);
+            }
+            if let Some(v) = num(p, "min_d") {
+                o.min_d = mm(v);
+            }
+            if let Some(v) = num(p, "max_d") {
+                o.max_d = mm(v);
+            }
+            if let Some(v) = num(p, "border") {
+                o.border = mm(v);
+            }
+            if let Some(v) = num(p, "gamma") {
+                o.gamma = v;
+            }
+            if let Some(v) = p.get("invert").and_then(|v| v.as_bool()) {
+                o.invert = v;
+            }
+            let imp = crate::import::halftone(&img, &o);
+            let ids = add_imported(doc, imp, "Halftone", true);
             Ok(json!({"ids": ids, "count": ids.len(), "bbox": bbox_json(u, &doc.bbox_of(&ids))}))
         }
         "generate_part" => {
