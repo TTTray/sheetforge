@@ -1,0 +1,940 @@
+//! Constraint sketches: points shared by lines, arcs and circles, held in shape by geometric
+//! constraints and driving dimensions. A Levenberg–Marquardt solver keeps everything satisfied
+//! while staying as close as possible to where things were (so dragging feels natural).
+//!
+//! Sketches turn into ordinary contours for CAM, so a sketch is just another shape to cut.
+
+use crate::geom::{Contour, V2, Vertex, v2};
+use serde::{Deserialize, Serialize};
+use std::f64::consts::{PI, TAU};
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SPoint {
+    pub p: V2,
+    #[serde(default)]
+    pub fixed: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Curve {
+    Line { a: usize, b: usize },
+    /// Counter-clockwise from `a` to `b` around centre `c`.
+    Arc { c: usize, a: usize, b: usize },
+    Circle { c: usize, r: f64 },
+}
+
+impl Curve {
+    pub fn points(&self) -> Vec<usize> {
+        match *self {
+            Curve::Line { a, b } => vec![a, b],
+            Curve::Arc { c, a, b } => vec![c, a, b],
+            Curve::Circle { c, .. } => vec![c],
+        }
+    }
+    pub fn name(&self) -> &'static str {
+        match self {
+            Curve::Line { .. } => "line",
+            Curve::Arc { .. } => "arc",
+            Curve::Circle { .. } => "circle",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Constraint {
+    Coincident(usize, usize),
+    Horizontal(usize),
+    Vertical(usize),
+    Parallel(usize, usize),
+    Perpendicular(usize, usize),
+    /// Equal length (lines) or radius (arcs/circles).
+    Equal(usize, usize),
+    /// Tangent where two curves meet (line–arc or arc–arc sharing an end point).
+    Tangent(usize, usize),
+    PointOnCurve(usize, usize),
+    Midpoint(usize, usize),
+    /// Driving dimensions (mm / degrees).
+    Distance(usize, usize, f64),
+    HDistance(usize, usize, f64),
+    VDistance(usize, usize, f64),
+    Length(usize, f64),
+    Radius(usize, f64),
+    Angle(usize, usize, f64),
+}
+
+impl Constraint {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Constraint::Coincident(..) => "Coincident",
+            Constraint::Horizontal(_) => "Horizontal",
+            Constraint::Vertical(_) => "Vertical",
+            Constraint::Parallel(..) => "Parallel",
+            Constraint::Perpendicular(..) => "Perpendicular",
+            Constraint::Equal(..) => "Equal",
+            Constraint::Tangent(..) => "Tangent",
+            Constraint::PointOnCurve(..) => "Point on curve",
+            Constraint::Midpoint(..) => "Midpoint",
+            Constraint::Distance(..) => "Distance",
+            Constraint::HDistance(..) => "Horizontal distance",
+            Constraint::VDistance(..) => "Vertical distance",
+            Constraint::Length(..) => "Length",
+            Constraint::Radius(..) => "Radius",
+            Constraint::Angle(..) => "Angle",
+        }
+    }
+    /// The dimension value (mm or degrees), if this is a dimension.
+    pub fn value(&self) -> Option<f64> {
+        match *self {
+            Constraint::Distance(_, _, v) | Constraint::HDistance(_, _, v) | Constraint::VDistance(_, _, v) | Constraint::Length(_, v) | Constraint::Radius(_, v) | Constraint::Angle(_, _, v) => Some(v),
+            _ => None,
+        }
+    }
+    pub fn set_value(&mut self, nv: f64) {
+        match self {
+            Constraint::Distance(_, _, v) | Constraint::HDistance(_, _, v) | Constraint::VDistance(_, _, v) | Constraint::Length(_, v) | Constraint::Radius(_, v) | Constraint::Angle(_, _, v) => *v = nv,
+            _ => {}
+        }
+    }
+    pub fn is_angle(&self) -> bool {
+        matches!(self, Constraint::Angle(..))
+    }
+    /// Curves this constraint refers to (for drawing glyphs).
+    pub fn curves(&self) -> Vec<usize> {
+        match *self {
+            Constraint::Horizontal(c) | Constraint::Vertical(c) | Constraint::Length(c, _) | Constraint::Radius(c, _) => vec![c],
+            Constraint::Parallel(a, b) | Constraint::Perpendicular(a, b) | Constraint::Equal(a, b) | Constraint::Tangent(a, b) | Constraint::Angle(a, b, _) => vec![a, b],
+            Constraint::PointOnCurve(_, c) | Constraint::Midpoint(_, c) => vec![c],
+            _ => vec![],
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sketch {
+    pub points: Vec<SPoint>,
+    pub curves: Vec<Curve>,
+    pub constraints: Vec<Constraint>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SolveReport {
+    pub converged: bool,
+    pub residual: f64,
+    /// Remaining degrees of freedom (0 = fully constrained).
+    pub dof: usize,
+    pub iterations: usize,
+}
+
+impl Sketch {
+    pub fn add_point(&mut self, p: V2) -> usize {
+        self.points.push(SPoint { p, fixed: false });
+        self.points.len() - 1
+    }
+    /// Reuse an existing point within `tol`, else add one.
+    pub fn point_at(&mut self, p: V2, tol: f64) -> usize {
+        if let Some(i) = self.points.iter().position(|q| q.p.near(p, tol)) {
+            return i;
+        }
+        self.add_point(p)
+    }
+    pub fn add_line(&mut self, a: V2, b: V2, tol: f64) -> usize {
+        let a = self.point_at(a, tol);
+        let b = self.point_at(b, tol);
+        self.curves.push(Curve::Line { a, b });
+        self.curves.len() - 1
+    }
+    pub fn add_circle(&mut self, c: V2, r: f64, tol: f64) -> usize {
+        let c = self.point_at(c, tol);
+        self.curves.push(Curve::Circle { c, r });
+        self.curves.len() - 1
+    }
+    pub fn add_arc(&mut self, c: V2, a: V2, b: V2, tol: f64) -> usize {
+        let c = self.point_at(c, tol);
+        let a = self.point_at(a, tol);
+        let b = self.point_at(b, tol);
+        self.curves.push(Curve::Arc { c, a, b });
+        self.curves.len() - 1
+    }
+
+    fn radius_of(&self, x: &[V2], radii: &[f64], ci: usize) -> f64 {
+        match self.curves[ci] {
+            Curve::Circle { .. } => radii[ci],
+            Curve::Arc { c, a, .. } => (x[a] - x[c]).len(),
+            Curve::Line { a, b } => (x[b] - x[a]).len(),
+        }
+    }
+
+    fn dir(&self, x: &[V2], ci: usize) -> Option<V2> {
+        match self.curves[ci] {
+            Curve::Line { a, b } => Some(x[b] - x[a]),
+            _ => None,
+        }
+    }
+
+    /// Shared point of two curves (end/start points only).
+    fn shared(&self, c1: usize, c2: usize) -> Option<usize> {
+        let ends = |c: &Curve| -> Vec<usize> {
+            match *c {
+                Curve::Line { a, b } | Curve::Arc { a, b, .. } => vec![a, b],
+                Curve::Circle { .. } => vec![],
+            }
+        };
+        let e1 = ends(&self.curves[c1]);
+        let e2 = ends(&self.curves[c2]);
+        e1.into_iter().find(|p| e2.contains(p))
+    }
+
+    /// All residuals for positions `x` and circle radii.
+    fn residuals(&self, x: &[V2], radii: &[f64], out: &mut Vec<f64>) {
+        out.clear();
+        // Implicit: arcs keep both ends on one circle.
+        for cv in &self.curves {
+            if let Curve::Arc { c, a, b } = *cv {
+                out.push((x[a] - x[c]).len() - (x[b] - x[c]).len());
+            }
+        }
+        for k in &self.constraints {
+            match *k {
+                Constraint::Coincident(p, q) => {
+                    out.push(x[p].x - x[q].x);
+                    out.push(x[p].y - x[q].y);
+                }
+                Constraint::Horizontal(c) => {
+                    if let Some(d) = self.dir(x, c) {
+                        out.push(d.y);
+                    }
+                }
+                Constraint::Vertical(c) => {
+                    if let Some(d) = self.dir(x, c) {
+                        out.push(d.x);
+                    }
+                }
+                Constraint::Parallel(c1, c2) => {
+                    if let (Some(d1), Some(d2)) = (self.dir(x, c1), self.dir(x, c2)) {
+                        out.push(d1.norm().cross(d2.norm()) * 10.0);
+                    }
+                }
+                Constraint::Perpendicular(c1, c2) => {
+                    if let (Some(d1), Some(d2)) = (self.dir(x, c1), self.dir(x, c2)) {
+                        out.push(d1.norm().dot(d2.norm()) * 10.0);
+                    }
+                }
+                Constraint::Equal(c1, c2) => out.push(self.radius_of(x, radii, c1) - self.radius_of(x, radii, c2)),
+                Constraint::Tangent(c1, c2) => {
+                    let (l, arc) = match (self.curves[c1], self.curves[c2]) {
+                        (Curve::Line { .. }, Curve::Arc { .. } | Curve::Circle { .. }) => (Some(c1), c2),
+                        (Curve::Arc { .. } | Curve::Circle { .. }, Curve::Line { .. }) => (Some(c2), c1),
+                        _ => (None, c1),
+                    };
+                    match l {
+                        Some(li) => {
+                            let Curve::Line { a, b } = self.curves[li] else { continue };
+                            let centre = match self.curves[arc] {
+                                Curve::Arc { c, .. } | Curve::Circle { c, .. } => x[c],
+                                _ => continue,
+                            };
+                            let d = x[b] - x[a];
+                            match self.shared(c1, c2) {
+                                // Meeting at an end point: the radius there is perpendicular to the
+                                // line. (Distance-equals-radius would have a zero gradient at the
+                                // solution and stall the solver.)
+                                Some(p) => out.push((x[p] - centre).norm().dot(d.norm()) * 10.0),
+                                None => {
+                                    let r = self.radius_of(x, radii, arc);
+                                    let dist = d.cross(centre - x[a]) / d.len().max(1e-9);
+                                    out.push(dist.abs() - r);
+                                }
+                            }
+                        }
+                        None => {
+                            // Arc–arc: centres and the shared point are collinear.
+                            if let (Curve::Arc { c: ca, .. }, Curve::Arc { c: cb, .. }) = (self.curves[c1], self.curves[c2])
+                                && let Some(p) = self.shared(c1, c2)
+                            {
+                                out.push((x[p] - x[ca]).norm().cross((x[p] - x[cb]).norm()) * 10.0);
+                            }
+                        }
+                    }
+                }
+                Constraint::PointOnCurve(p, c) => match self.curves[c] {
+                    Curve::Line { a, b } => {
+                        let d = x[b] - x[a];
+                        out.push(d.cross(x[p] - x[a]) / d.len().max(1e-9));
+                    }
+                    Curve::Arc { c: cc, .. } | Curve::Circle { c: cc, .. } => {
+                        let r = self.radius_of(x, radii, c);
+                        out.push((x[p] - x[cc]).len() - r);
+                    }
+                },
+                Constraint::Midpoint(p, c) => {
+                    if let Curve::Line { a, b } = self.curves[c] {
+                        let m = (x[a] + x[b]) * 0.5;
+                        out.push(x[p].x - m.x);
+                        out.push(x[p].y - m.y);
+                    }
+                }
+                Constraint::Distance(p, q, v) => out.push((x[q] - x[p]).len() - v),
+                Constraint::HDistance(p, q, v) => out.push((x[q].x - x[p].x).abs() - v),
+                Constraint::VDistance(p, q, v) => out.push((x[q].y - x[p].y).abs() - v),
+                Constraint::Length(c, v) => out.push(self.radius_of(x, radii, c) - v),
+                Constraint::Radius(c, v) => out.push(self.radius_of(x, radii, c) - v),
+                Constraint::Angle(c1, c2, deg) => {
+                    if let (Some(d1), Some(d2)) = (self.dir(x, c1), self.dir(x, c2)) {
+                        let ang = d1.cross(d2).atan2(d1.dot(d2)).abs();
+                        let mut e = ang - deg.to_radians().abs();
+                        while e > PI {
+                            e -= TAU;
+                        }
+                        out.push(e * 10.0);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Variable layout: free point x/y, then circle radii.
+    fn vars(&self) -> (Vec<(usize, u8)>, Vec<usize>) {
+        let mut pv = vec![];
+        for (i, p) in self.points.iter().enumerate() {
+            if !p.fixed {
+                pv.push((i, 0));
+                pv.push((i, 1));
+            }
+        }
+        let rv: Vec<usize> = self.curves.iter().enumerate().filter(|(_, c)| matches!(c, Curve::Circle { .. })).map(|(i, _)| i).collect();
+        (pv, rv)
+    }
+
+    /// Solve all constraints. `drag` softly pulls a point toward a target (for interactive drags).
+    pub fn solve(&mut self, drag: Option<(usize, V2)>) -> SolveReport {
+        let (pv, rv) = self.vars();
+        let n = pv.len() + rv.len();
+        let mut x: Vec<V2> = self.points.iter().map(|p| p.p).collect();
+        let mut radii: Vec<f64> = self.curves.iter().map(|c| if let Curve::Circle { r, .. } = c { *r } else { 0.0 }).collect();
+        let x0 = x.clone();
+        let r0 = radii.clone();
+        let get = |x: &[V2], radii: &[f64]| -> Vec<f64> {
+            let mut v = Vec::with_capacity(n);
+            for &(i, k) in &pv {
+                v.push(if k == 0 { x[i].x } else { x[i].y });
+            }
+            for &c in &rv {
+                v.push(radii[c]);
+            }
+            v
+        };
+        let set = |v: &[f64], x: &mut [V2], radii: &mut [f64]| {
+            for (j, &(i, k)) in pv.iter().enumerate() {
+                if k == 0 {
+                    x[i].x = v[j];
+                } else {
+                    x[i].y = v[j];
+                }
+            }
+            for (j, &c) in rv.iter().enumerate() {
+                radii[c] = v[pv.len() + j];
+            }
+        };
+        // Soft terms: stay near the start (tiny weight) and follow the drag (strong weight).
+        let full = |me: &Sketch, x: &[V2], radii: &[f64], out: &mut Vec<f64>| {
+            me.residuals(x, radii, out);
+            let hard = out.len();
+            if let Some((pi, t)) = drag
+                && !me.points[pi].fixed
+            {
+                out.push((x[pi].x - t.x) * 0.3);
+                out.push((x[pi].y - t.y) * 0.3);
+            }
+            hard
+        };
+        let mut v = get(&x, &radii);
+        let mut r = vec![];
+        let mut hard = full(self, &x, &radii, &mut r);
+        let cost = |r: &[f64]| r.iter().map(|e| e * e).sum::<f64>();
+        let mut c = cost(&r);
+        let mut lambda = 1e-3;
+        let mut iterations = 0;
+        if n > 0 && !r.is_empty() {
+            for it in 0..200 {
+                iterations = it + 1;
+                if r[..hard].iter().all(|e| e.abs() < 1e-9) && drag.is_none() {
+                    break;
+                }
+                // Numeric Jacobian.
+                let m = r.len();
+                let mut jac = vec![0.0; m * n];
+                let mut rp = vec![];
+                for j in 0..n {
+                    let h = 1e-7 * v[j].abs().max(1.0);
+                    let mut vj = v.clone();
+                    vj[j] += h;
+                    let (mut xj, mut rj) = (x.clone(), radii.clone());
+                    set(&vj, &mut xj, &mut rj);
+                    full(self, &xj, &rj, &mut rp);
+                    for i in 0..m {
+                        jac[i * n + j] = (rp[i] - r[i]) / h;
+                    }
+                }
+                // (JᵀJ + λ·diag + μI) δ = −Jᵀr, with a small μ that prefers minimal motion.
+                let mut a = vec![0.0; n * n];
+                let mut g = vec![0.0; n];
+                for i in 0..m {
+                    for p in 0..n {
+                        let jp = jac[i * n + p];
+                        if jp == 0.0 {
+                            continue;
+                        }
+                        g[p] += jp * r[i];
+                        for q in 0..n {
+                            a[p * n + q] += jp * jac[i * n + q];
+                        }
+                    }
+                }
+                let mut improved = false;
+                for _ in 0..10 {
+                    let mut aa = a.clone();
+                    for p in 0..n {
+                        aa[p * n + p] += lambda * (a[p * n + p] + 1e-6) + 1e-9;
+                    }
+                    let Some(delta) = solve_linear(&mut aa, &g.iter().map(|x| -x).collect::<Vec<_>>(), n) else { break };
+                    let vn: Vec<f64> = v.iter().zip(&delta).map(|(a, b)| a + b).collect();
+                    let (mut xn, mut rn) = (x.clone(), radii.clone());
+                    set(&vn, &mut xn, &mut rn);
+                    let mut resn = vec![];
+                    let hn = full(self, &xn, &rn, &mut resn);
+                    let cn = cost(&resn);
+                    if cn < c {
+                        v = vn;
+                        x = xn;
+                        radii = rn;
+                        r = resn;
+                        hard = hn;
+                        let rel = (c - cn) / c.max(1e-30);
+                        c = cn;
+                        lambda = (lambda * 0.3).max(1e-12);
+                        improved = true;
+                        if rel < 1e-14 {
+                            break;
+                        }
+                        break;
+                    }
+                    lambda *= 10.0;
+                }
+                if !improved {
+                    break;
+                }
+            }
+        }
+        let residual = r[..hard.min(r.len())].iter().map(|e| e * e).sum::<f64>().sqrt();
+        let converged = residual < 1e-6;
+        if converged || drag.is_some() {
+            for (i, p) in self.points.iter_mut().enumerate() {
+                p.p = x[i];
+            }
+            for (i, cv) in self.curves.iter_mut().enumerate() {
+                if let Curve::Circle { r, .. } = cv {
+                    *r = radii[i].abs().max(1e-6);
+                }
+            }
+        } else {
+            // Couldn't satisfy: keep the previous geometry.
+            for (i, p) in self.points.iter_mut().enumerate() {
+                p.p = x0[i];
+            }
+            for (i, cv) in self.curves.iter_mut().enumerate() {
+                if let Curve::Circle { r, .. } = cv {
+                    *r = r0[i];
+                }
+            }
+        }
+        SolveReport { converged, residual, dof: self.dof(), iterations }
+    }
+
+    /// Degrees of freedom left: variables minus the rank of the constraint Jacobian.
+    pub fn dof(&self) -> usize {
+        let (pv, rv) = self.vars();
+        let n = pv.len() + rv.len();
+        if n == 0 {
+            return 0;
+        }
+        let x: Vec<V2> = self.points.iter().map(|p| p.p).collect();
+        let radii: Vec<f64> = self.curves.iter().map(|c| if let Curve::Circle { r, .. } = c { *r } else { 0.0 }).collect();
+        let mut r0 = vec![];
+        self.residuals(&x, &radii, &mut r0);
+        let m = r0.len();
+        if m == 0 {
+            return n;
+        }
+        let mut jac = vec![0.0; m * n];
+        let mut rp = vec![];
+        for j in 0..n {
+            let (mut xj, mut rj) = (x.clone(), radii.clone());
+            let h = 1e-6;
+            if j < pv.len() {
+                let (i, k) = pv[j];
+                if k == 0 {
+                    xj[i].x += h;
+                } else {
+                    xj[i].y += h;
+                }
+            } else {
+                rj[rv[j - pv.len()]] += h;
+            }
+            self.residuals(&xj, &rj, &mut rp);
+            for i in 0..m {
+                jac[i * n + j] = (rp[i] - r0[i]) / h;
+            }
+        }
+        n - matrix_rank(&mut jac, m, n, 1e-6)
+    }
+
+    /// Contours for cutting: curves chained into loops/paths through shared points.
+    pub fn contours(&self) -> Vec<Contour> {
+        let mut out = vec![];
+        let mut used = vec![false; self.curves.len()];
+        // Circles are their own loops.
+        for (i, c) in self.curves.iter().enumerate() {
+            if let Curve::Circle { c, r } = *c {
+                out.push(Contour::circle(self.points[c].p, r));
+                used[i] = true;
+            }
+        }
+        // Each piece is (start point, end point, bulge).
+        let piece = |i: usize, rev: bool| -> (usize, usize, f64) {
+            match self.curves[i] {
+                Curve::Line { a, b } => {
+                    if rev {
+                        (b, a, 0.0)
+                    } else {
+                        (a, b, 0.0)
+                    }
+                }
+                Curve::Arc { c, a, b } => {
+                    let pc = self.points[c].p;
+                    let s = (self.points[a].p - pc).angle();
+                    let e = (self.points[b].p - pc).angle();
+                    let mut sweep = e - s;
+                    while sweep <= 1e-9 {
+                        sweep += TAU;
+                    }
+                    let bulge = (sweep / 4.0).tan();
+                    if rev { (b, a, -bulge) } else { (a, b, bulge) }
+                }
+                Curve::Circle { .. } => unreachable!(),
+            }
+        };
+        let ends = |i: usize| -> (usize, usize) {
+            match self.curves[i] {
+                Curve::Line { a, b } | Curve::Arc { a, b, .. } => (a, b),
+                Curve::Circle { c, .. } => (c, c),
+            }
+        };
+        // Points used by 1 or 3+ curves end chains; start from those so open paths come out whole.
+        let mut degree = vec![0usize; self.points.len()];
+        for (i, _) in self.curves.iter().enumerate().filter(|(i, _)| !used[*i]) {
+            let (a, b) = ends(i);
+            degree[a] += 1;
+            degree[b] += 1;
+        }
+        let mut order: Vec<usize> = (0..self.curves.len()).filter(|i| !used[*i]).collect();
+        order.sort_by_key(|&i| {
+            let (a, b) = ends(i);
+            if degree[a] != 2 || degree[b] != 2 { 0 } else { 1 }
+        });
+        for start in order {
+            if used[start] {
+                continue;
+            }
+            used[start] = true;
+            let (a, b) = ends(start);
+            let rev0 = degree[b] != 2 && degree[a] == 2;
+            let (s0, mut cur, bulge) = piece(start, rev0);
+            let mut verts = vec![Vertex { p: self.points[s0].p, b: bulge }];
+            let mut closed = false;
+            loop {
+                if cur == s0 {
+                    closed = true;
+                    break;
+                }
+                let next = (0..self.curves.len()).find(|&j| !used[j] && {
+                    let (x, y) = ends(j);
+                    x == cur || y == cur
+                });
+                let Some(j) = next else { break };
+                used[j] = true;
+                let (x, _) = ends(j);
+                let (_, e, bj) = piece(j, x != cur);
+                verts.push(Vertex { p: self.points[cur].p, b: bj });
+                cur = e;
+            }
+            if !closed {
+                verts.push(Vertex { p: self.points[cur].p, b: 0.0 });
+            }
+            let _ = (a, b);
+            let mut c = Contour::new(verts, closed);
+            c.cleanup(1e-9);
+            if c.verts.len() >= 2 {
+                out.push(c);
+            }
+        }
+        out
+    }
+
+    /// Turn existing contours into a sketch (each vertex becomes a point, each segment a line or
+    /// arc), adding horizontal/vertical constraints to axis-aligned lines and tangency where
+    /// segments meet smoothly.
+    pub fn from_contours(cs: &[Contour]) -> Sketch {
+        let mut s = Sketch::default();
+        s.append_contours(cs, 1e-6);
+        s
+    }
+
+    /// Add contours to this sketch, merging end points within `tol` with existing points.
+    pub fn append_contours(&mut self, cs: &[Contour], tol: f64) {
+        let s = self;
+        for c in cs {
+            // A two-vertex loop of half circles is a circle.
+            if c.closed && c.verts.len() == 2 && (c.verts[0].b - 1.0).abs() < 1e-9 && (c.verts[1].b - 1.0).abs() < 1e-9 {
+                let ctr = (c.verts[0].p + c.verts[1].p) * 0.5;
+                s.add_circle(ctr, c.verts[0].p.dist(ctr), tol);
+                continue;
+            }
+            let mut ids = vec![];
+            for seg in c.segs() {
+                let id = match seg {
+                    crate::geom::Seg::Line { a, b } => s.add_line(a, b, tol),
+                    crate::geom::Seg::Arc { a, b, c: ctr, sweep, .. } => {
+                        if sweep > 0.0 {
+                            s.add_arc(ctr, a, b, tol)
+                        } else {
+                            s.add_arc(ctr, b, a, tol)
+                        }
+                    }
+                };
+                ids.push(id);
+            }
+            s.auto_constraints(&ids, c.closed);
+        }
+    }
+
+    /// Add obvious constraints between consecutive curves `ids` (H/V lines, smooth tangency).
+    pub fn auto_constraints(&mut self, ids: &[usize], closed: bool) {
+        for &i in ids {
+            if let Curve::Line { a, b } = self.curves[i] {
+                let d = self.points[b].p - self.points[a].p;
+                if d.len() > 1e-6 {
+                    if d.y.abs() < 1e-6 * d.len().max(1.0) {
+                        self.constraints.push(Constraint::Horizontal(i));
+                    } else if d.x.abs() < 1e-6 * d.len().max(1.0) {
+                        self.constraints.push(Constraint::Vertical(i));
+                    }
+                }
+            }
+        }
+        let n = ids.len();
+        let pairs = if closed { n } else { n.saturating_sub(1) };
+        for k in 0..pairs {
+            let (c1, c2) = (ids[k], ids[(k + 1) % n]);
+            let is_arc = |c: usize| matches!(self.curves[c], Curve::Arc { .. });
+            if !(is_arc(c1) || is_arc(c2)) {
+                continue;
+            }
+            if let Some(p) = self.shared(c1, c2) {
+                let t1 = self.tangent_at(c1, p);
+                let t2 = self.tangent_at(c2, p);
+                if let (Some(t1), Some(t2)) = (t1, t2)
+                    && t1.cross(t2).abs() < 1e-4
+                {
+                    self.constraints.push(Constraint::Tangent(c1, c2));
+                }
+            }
+        }
+    }
+
+    fn tangent_at(&self, ci: usize, p: usize) -> Option<V2> {
+        match self.curves[ci] {
+            Curve::Line { a, b } => Some((self.points[b].p - self.points[a].p).norm()),
+            Curve::Arc { c, .. } => Some((self.points[p].p - self.points[c].p).norm().perp()),
+            Curve::Circle { .. } => None,
+        }
+    }
+
+    /// Apply a similarity transform (positions, radii and length dimensions).
+    pub fn transform(&mut self, xf: &crate::geom::Xform) {
+        let s = xf.uniform_scale();
+        for p in &mut self.points {
+            p.p = xf.apply(p.p);
+        }
+        for c in &mut self.curves {
+            if let Curve::Circle { r, .. } = c {
+                *r *= s;
+            }
+        }
+        for k in &mut self.constraints {
+            if let Some(v) = k.value()
+                && !k.is_angle()
+            {
+                k.set_value(v * s);
+            }
+        }
+    }
+
+    /// Remove a point and everything that uses it.
+    pub fn remove_point(&mut self, pi: usize) {
+        let dead: Vec<usize> = self.curves.iter().enumerate().filter(|(_, c)| c.points().contains(&pi)).map(|(i, _)| i).collect();
+        for ci in dead.into_iter().rev() {
+            self.remove_curve(ci);
+        }
+        self.constraints.retain(|k| !constraint_points(k).contains(&pi));
+        self.points.remove(pi);
+        let fix = |i: &mut usize| {
+            if *i > pi {
+                *i -= 1;
+            }
+        };
+        for c in &mut self.curves {
+            match c {
+                Curve::Line { a, b } => {
+                    fix(a);
+                    fix(b);
+                }
+                Curve::Arc { c, a, b } => {
+                    fix(c);
+                    fix(a);
+                    fix(b);
+                }
+                Curve::Circle { c, .. } => fix(c),
+            }
+        }
+        for k in &mut self.constraints {
+            remap_points(k, &fix);
+        }
+    }
+
+    /// Remove a curve and the constraints on it (its points stay).
+    pub fn remove_curve(&mut self, ci: usize) {
+        self.constraints.retain(|k| !k.curves().contains(&ci));
+        self.curves.remove(ci);
+        for k in &mut self.constraints {
+            remap_curves(k, ci);
+        }
+    }
+}
+
+fn constraint_points(k: &Constraint) -> Vec<usize> {
+    match *k {
+        Constraint::Coincident(a, b) | Constraint::Distance(a, b, _) | Constraint::HDistance(a, b, _) | Constraint::VDistance(a, b, _) => vec![a, b],
+        Constraint::PointOnCurve(p, _) | Constraint::Midpoint(p, _) => vec![p],
+        _ => vec![],
+    }
+}
+
+fn remap_points(k: &mut Constraint, f: &dyn Fn(&mut usize)) {
+    match k {
+        Constraint::Coincident(a, b) | Constraint::Distance(a, b, _) | Constraint::HDistance(a, b, _) | Constraint::VDistance(a, b, _) => {
+            f(a);
+            f(b);
+        }
+        Constraint::PointOnCurve(p, _) | Constraint::Midpoint(p, _) => f(p),
+        _ => {}
+    }
+}
+
+fn remap_curves(k: &mut Constraint, removed: usize) {
+    let fix = |i: &mut usize| {
+        if *i > removed {
+            *i -= 1;
+        }
+    };
+    match k {
+        Constraint::Horizontal(c) | Constraint::Vertical(c) | Constraint::Length(c, _) | Constraint::Radius(c, _) => fix(c),
+        Constraint::Parallel(a, b) | Constraint::Perpendicular(a, b) | Constraint::Equal(a, b) | Constraint::Tangent(a, b) | Constraint::Angle(a, b, _) => {
+            fix(a);
+            fix(b);
+        }
+        Constraint::PointOnCurve(_, c) | Constraint::Midpoint(_, c) => fix(c),
+        _ => {}
+    }
+}
+
+/// Gaussian elimination with partial pivoting. `a` is n×n row-major (destroyed).
+fn solve_linear(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
+    let mut b = b.to_vec();
+    for col in 0..n {
+        let piv = (col..n).max_by(|&i, &j| a[i * n + col].abs().partial_cmp(&a[j * n + col].abs()).unwrap())?;
+        if a[piv * n + col].abs() < 1e-300 {
+            return None;
+        }
+        if piv != col {
+            for k in 0..n {
+                a.swap(piv * n + k, col * n + k);
+            }
+            b.swap(piv, col);
+        }
+        let d = a[col * n + col];
+        for row in col + 1..n {
+            let f = a[row * n + col] / d;
+            if f == 0.0 {
+                continue;
+            }
+            for k in col..n {
+                a[row * n + k] -= f * a[col * n + k];
+            }
+            b[row] -= f * b[col];
+        }
+    }
+    let mut x = vec![0.0; n];
+    for row in (0..n).rev() {
+        let mut s = b[row];
+        for k in row + 1..n {
+            s -= a[row * n + k] * x[k];
+        }
+        x[row] = s / a[row * n + row];
+    }
+    Some(x)
+}
+
+/// Rank of an m×n row-major matrix (destroyed) by elimination with a relative tolerance.
+fn matrix_rank(a: &mut [f64], m: usize, n: usize, tol: f64) -> usize {
+    let scale = a.iter().fold(0.0f64, |s, x| s.max(x.abs())).max(1e-12);
+    let mut rank = 0;
+    let mut row = 0;
+    for col in 0..n {
+        if row >= m {
+            break;
+        }
+        let piv = (row..m).max_by(|&i, &j| a[i * n + col].abs().partial_cmp(&a[j * n + col].abs()).unwrap()).unwrap();
+        if a[piv * n + col].abs() <= tol * scale {
+            continue;
+        }
+        for k in 0..n {
+            a.swap(piv * n + k, row * n + k);
+        }
+        for r in row + 1..m {
+            let f = a[r * n + col] / a[row * n + col];
+            for k in col..n {
+                a[r * n + k] -= f * a[row * n + k];
+            }
+        }
+        row += 1;
+        rank += 1;
+    }
+    rank
+}
+
+/// The centre of the circle through three points (for 3-point arcs).
+pub fn circle_centre(a: V2, b: V2, c: V2) -> Option<V2> {
+    let d = 2.0 * (a.x * (b.y - c.y) + b.x * (c.y - a.y) + c.x * (a.y - b.y));
+    if d.abs() < 1e-12 {
+        return None;
+    }
+    let (a2, b2, c2) = (a.len2(), b.len2(), c.len2());
+    Some(v2((a2 * (b.y - c.y) + b2 * (c.y - a.y) + c2 * (a.y - b.y)) / d, (a2 * (c.x - b.x) + b2 * (a.x - c.x) + c2 * (b.x - a.x)) / d))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn rect_sketch() -> Sketch {
+        // A sloppy quadrilateral that constraints will square up.
+        let mut s = Sketch::default();
+        let p = [v2(0.0, 0.0), v2(48.0, 2.0), v2(51.0, 31.0), v2(-1.0, 29.0)];
+        let l: Vec<usize> = (0..4).map(|i| s.add_line(p[i], p[(i + 1) % 4], 1e-6)).collect();
+        s.points[0].fixed = true;
+        s.constraints.push(Constraint::Horizontal(l[0]));
+        s.constraints.push(Constraint::Horizontal(l[2]));
+        s.constraints.push(Constraint::Vertical(l[1]));
+        s.constraints.push(Constraint::Vertical(l[3]));
+        s.constraints.push(Constraint::Length(l[0], 50.0));
+        s.constraints.push(Constraint::Length(l[1], 30.0));
+        s
+    }
+
+    #[test]
+    fn rectangle_solves_fully() {
+        let mut s = rect_sketch();
+        let r = s.solve(None);
+        assert!(r.converged, "{r:?}");
+        assert_eq!(r.dof, 0, "{r:?}");
+        let cs = s.contours();
+        assert_eq!(cs.len(), 1);
+        assert!(cs[0].closed);
+        assert!((cs[0].area().abs() - 1500.0).abs() < 1e-6, "{}", cs[0].area());
+    }
+
+    #[test]
+    fn changing_a_dimension_resizes() {
+        let mut s = rect_sketch();
+        s.solve(None);
+        let li = s.constraints.iter().position(|k| matches!(k, Constraint::Length(_, v) if (*v - 50.0).abs() < 1e-9)).unwrap();
+        s.constraints[li].set_value(80.0);
+        let r = s.solve(None);
+        assert!(r.converged);
+        assert!((s.contours()[0].bbox().w() - 80.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn under_constrained_reports_dof() {
+        let mut s = Sketch::default();
+        s.add_line(v2(0.0, 0.0), v2(10.0, 0.0), 1e-6);
+        assert_eq!(s.dof(), 4);
+        s.constraints.push(Constraint::Horizontal(0));
+        assert_eq!(s.dof(), 3);
+    }
+
+    #[test]
+    fn tangent_line_arc() {
+        // Slot outline from contours keeps tangency and stays valid when the width changes.
+        let slot = Contour::slot(v2(0.0, 0.0), v2(40.0, 0.0), 5.0);
+        let mut s = Sketch::from_contours(&[slot]);
+        assert!(s.constraints.iter().any(|k| matches!(k, Constraint::Tangent(..))));
+        let r = s.solve(None);
+        assert!(r.converged, "{r:?}");
+        let cs = s.contours();
+        assert_eq!(cs.len(), 1);
+        assert!(cs[0].closed);
+        let want = 40.0 * 10.0 + std::f64::consts::PI * 25.0;
+        assert!((cs[0].area().abs() - want).abs() < 1e-6, "{} vs {want}", cs[0].area());
+    }
+
+    #[test]
+    fn drag_moves_free_point_only() {
+        let mut s = rect_sketch();
+        s.solve(None);
+        // Drag corner 2 (opposite the fixed origin): with full constraints nothing can move.
+        let before = s.points[2].p;
+        s.solve(Some((2, before + v2(10.0, 10.0))));
+        let r = s.solve(None);
+        assert!(r.converged);
+        assert!(s.points[2].p.near(before, 1e-4), "{:?}", s.points[2].p);
+        // Remove the length dimension: now the drag stretches it.
+        s.constraints.retain(|k| !matches!(k, Constraint::Length(_, v) if (*v - 50.0).abs() < 1e-9));
+        s.solve(Some((2, before + v2(10.0, 0.0))));
+        assert!(s.points[2].p.x > before.x + 5.0, "{:?}", s.points[2].p);
+        assert!(s.solve(None).converged);
+    }
+
+    #[test]
+    fn circle_radius_dimension() {
+        let mut s = Sketch::default();
+        let c = s.add_circle(v2(10.0, 10.0), 4.0, 1e-6);
+        s.constraints.push(Constraint::Radius(c, 7.5));
+        assert!(s.solve(None).converged);
+        if let Curve::Circle { r, .. } = s.curves[c] {
+            assert!((r - 7.5).abs() < 1e-6);
+        }
+    }
+}
+
+#[cfg(test)]
+mod dof_tests {
+    use super::*;
+    #[test]
+    fn rounded_rect_has_eight_dof() {
+        // Position (2) + width + height + 4 corner radii.
+        let c = Contour::rounded_rect(v2(0.0, 0.0), v2(120.0, 80.0), 15.0);
+        let s = Sketch::from_contours(&[c]);
+        assert_eq!(s.dof(), 8);
+    }
+}

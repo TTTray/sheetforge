@@ -71,6 +71,7 @@ pub enum Tool {
     Text,
     Measure,
     StartPoint,
+    Points,
 }
 
 impl Tool {
@@ -90,6 +91,7 @@ impl Tool {
             Tool::Text => "Text",
             Tool::Measure => "Measure",
             Tool::StartPoint => "Start point",
+            Tool::Points => "Points",
         }
     }
     pub fn hint(self) -> &'static str {
@@ -108,6 +110,7 @@ impl Tool {
             Tool::Text => "Click to place text, then edit it in Properties",
             Tool::Measure => "Click two points to measure",
             Tool::StartPoint => "Click on a shape's edge to start (pierce) its cut there · right-click a shape to clear",
+            Tool::Points => "Click a shape · drag points · drag round handles to bend · double-click to add a point · Del removes",
         }
     }
 }
@@ -343,7 +346,7 @@ impl App {
                 self.ix.hover = self.pick(p, 7.0);
             }
 
-        if self.tool == Tool::Select {
+        if self.tool == Tool::Select && self.sketch_edit.is_none() {
             if resp.secondary_clicked()
                 && let Some(p) = pointer
                 && let Some(id) = self.pick(p, 7.0)
@@ -367,10 +370,14 @@ impl App {
             ui.ctx().set_cursor_icon(icon);
         }
         if !panning {
-            match self.tool {
-                Tool::Select => self.select_input(&resp, pointer),
-                Tool::Pan => {}
-                _ => self.draw_input(ui, &resp, snapped),
+            if self.node_mode() {
+                self.node_input(ui, &resp, pointer);
+            } else {
+                match self.tool {
+                    Tool::Select => self.select_input(&resp, pointer),
+                    Tool::Pan => {}
+                    _ => self.draw_input(ui, &resp, snapped),
+                }
             }
         }
 
@@ -380,8 +387,11 @@ impl App {
             self.draw_metal(&painter);
         }
         self.draw_entities(&painter, moving.as_ref());
-        if self.show_toolpath {
+        if self.show_toolpath && self.sketch_edit.is_none() {
             self.draw_toolpath(&painter);
+        }
+        if self.node_mode() || self.sketch_edit.is_some() {
+            self.draw_nodes(&painter);
         }
         self.draw_preview(&painter, snapped);
         if let Some(start) = self.ix.box_start
@@ -516,6 +526,16 @@ impl App {
             self.dialogs.bridge_open = true;
             ui.close();
         }
+        ui.separator();
+        if ui.button("Edit points").clicked() {
+            self.node.target = self.sel.first().copied();
+            self.set_tool(Tool::Points);
+            ui.close();
+        }
+        if ui.button("Convert to sketch (constraints)").clicked() {
+            self.convert_selection_to_sketch();
+            ui.close();
+        }
     }
 
     fn zoom_sheet(&mut self) {
@@ -639,7 +659,9 @@ impl App {
                 if pts.len() < 2 {
                     continue;
                 }
-                let col = if selected {
+                let col = if self.sketch_edit == Some(e.id) {
+                    Color32::from_rgb(160, 210, 255)
+                } else if selected {
                     theme::SELECT
                 } else if hovered {
                     theme::HOVER
@@ -664,8 +686,8 @@ impl App {
         }
         p.extend(sel_shapes);
         p.extend(shapes);
-        // Selection bounding box with size label.
-        if !self.sel.is_empty() {
+        // Selection bounding box with size label (not while editing points/sketches).
+        if !self.sel.is_empty() && !self.node_mode() && self.sketch_edit.is_none() {
             let mut bb = self.doc.bbox_of(&self.sel);
             if let Some(x) = moving {
                 let mut nb = BBox::EMPTY;
@@ -845,7 +867,7 @@ impl App {
                 Prim::Slot { a, b, .. } => format!("L {}", u.fmt(a.dist(*b))),
                 Prim::Ellipse { rx, ry, .. } => format!("{} × {}", u.fmt(rx * 2.0), u.fmt(ry * 2.0)),
                 Prim::Arc { r, sweep, .. } => format!("R {}  {:.1}°", u.fmt(*r), sweep.to_degrees()),
-                Prim::Text(_) => String::new(),
+                Prim::Text(_) | Prim::Sketch(_) => String::new(),
             };
             p.text(v.w2s(cur) + vec2(14.0, -14.0), egui::Align2::LEFT_BOTTOM, label, egui::FontId::proportional(12.0), theme::ACCENT);
         }
@@ -1166,8 +1188,15 @@ impl App {
                 }
             }
         }
-        if resp.double_clicked() && self.sel.len() == 1 {
-            self.right_tab_focus = true;
+        if resp.double_clicked()
+            && let Some(p) = pointer
+            && let Some(id) = self.pick(p, 7.0)
+        {
+            if self.sketch_of(id).is_some() {
+                self.enter_sketch(id);
+            } else {
+                self.right_tab_focus = true;
+            }
         }
     }
 
@@ -1381,6 +1410,9 @@ impl App {
     fn add_shape(&mut self, contours: Vec<Contour>, prim: Option<Prim>) {
         self.ix.pts.clear();
         if contours.is_empty() {
+            return;
+        }
+        if self.add_to_sketch(&contours) {
             return;
         }
         self.checkpoint();

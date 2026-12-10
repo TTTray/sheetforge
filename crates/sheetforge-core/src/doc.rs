@@ -71,6 +71,7 @@ pub enum Prim {
     Slot { a: V2, b: V2, r: f64 },
     Ellipse { c: V2, rx: f64, ry: f64, rot: f64 },
     Text(crate::text::TextSpec),
+    Sketch(crate::sketch::Sketch),
 }
 
 impl Prim {
@@ -85,6 +86,7 @@ impl Prim {
             Prim::Slot { .. } => "Slot",
             Prim::Ellipse { .. } => "Ellipse",
             Prim::Text(_) => "Text",
+            Prim::Sketch(_) => "Sketch",
         }
     }
     /// Build the contours of this primitive. Text needs the font library.
@@ -99,6 +101,7 @@ impl Prim {
             Prim::Slot { a, b, r } => vec![Contour::slot(*a, *b, *r)],
             Prim::Ellipse { c, rx, ry, rot } => vec![Contour::ellipse(*c, *rx, *ry, *rot)],
             Prim::Text(t) => fonts.map(|f| f.layout(t)).unwrap_or_default(),
+            Prim::Sketch(s) => s.contours(),
         }
     }
     /// Apply a transform to the parameters. Returns false if the primitive can't represent it.
@@ -177,6 +180,13 @@ impl Prim {
                 *rx *= s;
                 *ry *= s;
                 *er += rot;
+                true
+            }
+            Prim::Sketch(sk) => {
+                if !sim || mirror {
+                    return false;
+                }
+                sk.transform(xf);
                 true
             }
             Prim::Text(t) => {

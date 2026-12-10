@@ -13,6 +13,7 @@ pub mod library;
 pub mod nest;
 pub mod post;
 pub mod script;
+pub mod sketch;
 pub mod text;
 pub mod util;
 

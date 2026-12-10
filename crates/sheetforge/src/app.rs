@@ -119,6 +119,8 @@ pub struct App {
     pub input_queue: std::collections::VecDeque<Vec<egui::Event>>,
     pub input_waiter: Option<(std::sync::mpsc::Sender<Result<serde_json::Value, String>>, u32)>,
     pub recent: Vec<String>,
+    pub node: crate::sketch_ui::NodeState,
+    pub sketch_edit: Option<Id>,
     last_autosave: f64,
     autosaved_doc: Option<Document>,
     pub recover: Option<Document>,
@@ -273,6 +275,8 @@ impl App {
             input_queue: Default::default(),
             input_waiter: None,
             recent: vec![],
+            node: Default::default(),
+            sketch_edit: None,
             last_autosave: 0.0,
             autosaved_doc: None,
             recover: None,
@@ -1059,10 +1063,10 @@ impl App {
             self.rotate_selection(90.0);
         }
         let pressed = |k: Key| ctx.input(|i| i.key_pressed(k) && i.modifiers.is_none());
-        if pressed(Key::Delete) || pressed(Key::Backspace) {
+        if (pressed(Key::Delete) || pressed(Key::Backspace)) && !self.node_mode() {
             self.delete_selection();
         }
-        if pressed(Key::Escape) {
+        if pressed(Key::Escape) && !self.node_mode() {
             if !self.ix.pts.is_empty() || self.ix.measure.is_some() {
                 self.ix.pts.clear();
                 self.ix.measure = None;
@@ -1086,6 +1090,7 @@ impl App {
             (Key::E, Tool::Ellipse),
             (Key::T, Tool::Text),
             (Key::M, Tool::Measure),
+            (Key::N, Tool::Points),
         ];
         for (k, t) in tools {
             if pressed(k) {
@@ -1127,6 +1132,12 @@ impl App {
     }
 
     pub fn set_tool(&mut self, t: Tool) {
+        if t == Tool::Points && self.node.target.is_none() {
+            self.node.target = self.sel.first().copied();
+        }
+        if t != Tool::Points && self.sketch_edit.is_none() {
+            self.node.sel.clear();
+        }
         self.tool = t;
         self.ix.pts.clear();
         self.ix.measure = None;
@@ -1179,6 +1190,7 @@ impl App {
                 Ribbon::Draw => {
                     let tools = [
                         (Tool::Select, Icon::Select, "Select", "Select & move (V)"),
+                        (Tool::Points, Icon::Polyline, "Points", "Edit points on any shape: drag, bend, add, delete (N)"),
                         (Tool::Pan, Icon::Pan, "Pan", "Pan view (H, or middle/right drag)"),
                         (Tool::Line, Icon::Line, "Line", "Line (L)"),
                         (Tool::Polyline, Icon::Polyline, "Polyline", "Polyline (P)"),
@@ -1201,6 +1213,15 @@ impl App {
                         }
                     }
                     group_sep(ui);
+                    if icons::big_button(ui, Icon::Measure, "Sketch", self.sketch_edit.is_some(), "New constraint sketch (dimensions, tangent, horizontal…)").clicked() {
+                        if self.sketch_edit.is_some() {
+                            self.exit_sketch();
+                        } else if !self.sel.is_empty() {
+                            self.convert_selection_to_sketch();
+                        } else {
+                            self.new_sketch();
+                        }
+                    }
                     if icons::big_button(ui, Icon::Image, "Trace", false, "Trace an image into cut paths").clicked()
                         && let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_file()
                     {
@@ -1714,7 +1735,16 @@ impl eframe::App for App {
         egui::Panel::top("ribbon").frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(8, 6))).show(ui, |ui| {
             self.ribbon_ui(ui);
         });
-        if !matches!(self.tool, Tool::Select | Tool::Pan) {
+        if self.sketch_edit.is_some() {
+            if self.sketch_edit.and_then(|id| self.doc.entity(id)).is_none() {
+                self.sketch_edit = None;
+            } else {
+                egui::Panel::top("sketchbar").frame(egui::Frame::new().fill(theme::hex(0x2a3a4a)).inner_margin(egui::Margin::symmetric(10, 5))).show(ui, |ui| {
+                    self.sketch_bar(ui);
+                });
+            }
+        }
+        if !matches!(self.tool, Tool::Select | Tool::Pan | Tool::Points) {
             egui::Panel::top("toolopts").frame(egui::Frame::new().fill(theme::PANEL_HI).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
                 self.tool_options_ui(ui);
             });

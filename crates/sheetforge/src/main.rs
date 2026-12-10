@@ -6,6 +6,7 @@ mod control;
 mod dialogs;
 mod icons;
 mod panels;
+mod sketch_ui;
 mod theme;
 
 use std::path::PathBuf;

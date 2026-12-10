@@ -318,6 +318,10 @@ impl PanelSnap {
 
 pub fn right_panel(app: &mut App, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if app.sketch_edit.is_some() || app.tool == crate::canvas::Tool::Points {
+            app.node_panel(ui);
+            return;
+        }
         let snap = PanelSnap::take(app);
         let n_before = app.doc.entities.len();
         let key = if app.left_tab == LeftTab::Operations
@@ -581,6 +585,10 @@ fn point_edit(ui: &mut egui::Ui, label: &str, p: &mut V2, u: Units) {
 fn prim_editor(ui: &mut egui::Ui, p: &mut Prim, u: Units, fonts: Option<&sheetforge_core::text::FontLib>) {
     egui::Grid::new("prim").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
         match p {
+            Prim::Sketch(_) => {
+                ui.label("Double-click the sketch (or use Points) to edit it.");
+                ui.end_row();
+            }
             Prim::Line { a, b } => {
                 point_edit(ui, "Start", a, u);
                 ui.end_row();

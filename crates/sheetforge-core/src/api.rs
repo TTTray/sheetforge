@@ -92,6 +92,10 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "list_parts", description: "List the user's saved parts library (name, size).", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "insert_part", description: "Insert a saved library part by name at x,y (doc units). Returns ids.", schema: || obj(json!({"name": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}}), &["name"]) },
         CommandInfo { name: "save_part", description: "Save shapes (ids) to the user's parts library under name.", schema: || obj(json!({"ids": {"type": "array"}, "name": {"type": "string"}}), &["ids", "name"]) },
+        CommandInfo { name: "sketch_from_shapes", description: "Convert shapes into one constraint sketch (points shared by lines/arcs, H/V and tangent constraints added). Returns the sketch id and its info.", schema: || obj(json!({"ids": {"type": "array"}}), &["ids"]) },
+        CommandInfo { name: "sketch_info", description: "A sketch's points [x,y], curves (line a b / arc c a b / circle c r), constraints with index and value, and degrees of freedom.", schema: || obj(json!({"id": {"type": "integer"}}), &["id"]) },
+        CommandInfo { name: "sketch_constrain", description: "Add a constraint to sketch id. kind: horizontal|vertical (curve) · parallel|perpendicular|equal|tangent (curves a,b) · coincident (points a,b) · point_on_curve (point, curve) · midpoint (point, curve) · distance|hdistance|vdistance (points a,b, value) · length|radius (curve, value) · angle (curves a,b, value degrees) · fix (point). Lengths in doc units. Fails (and is not added) if it conflicts.", schema: || obj(json!({"id": {"type": "integer"}, "kind": {"type": "string"}, "a": {"type": "integer"}, "b": {"type": "integer"}, "point": {"type": "integer"}, "curve": {"type": "integer"}, "value": {"type": "number"}}), &["id", "kind"]) },
+        CommandInfo { name: "sketch_set_dimension", description: "Change dimension number `index` of sketch id to value (doc units or degrees) and re-solve.", schema: || obj(json!({"id": {"type": "integer"}, "index": {"type": "integer"}, "value": {"type": "number"}}), &["id", "index", "value"]) },
         CommandInfo { name: "toolpath", description: "Generate toolpaths; returns cuts, pierces, lengths, time estimate and warnings.", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "post_gcode", description: "Post-process to G-code for the current machine. path = where to write the file (optional). dry_run=true disables the torch and THC (motion test). Returns the first lines and stats.", schema: || obj(json!({"path": {"type": "string"}, "max_lines": {"type": "integer"}, "dry_run": {"type": "boolean"}}), &[]) },
         CommandInfo { name: "design_check", description: "Check for open paths, sub-kerf features, tiny holes, duplicates, off-sheet shapes.", schema: || obj(json!({}), &[]) },
@@ -746,6 +750,88 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             let path = crate::library::save_part(dir, &part)?;
             Ok(json!({"saved": path}))
         }
+        "sketch_from_shapes" => {
+            let ids = ids(doc, p);
+            let ents: Vec<_> = doc.entities.iter().filter(|e| ids.contains(&e.id)).cloned().collect();
+            if ents.is_empty() {
+                return Err("no shapes".into());
+            }
+            let cs: Vec<Contour> = ents.iter().flat_map(|e| e.contours.clone()).collect();
+            let mut sk = crate::sketch::Sketch::from_contours(&cs);
+            sk.solve(None);
+            doc.remove_entities(&ids);
+            let contours = sk.contours();
+            let id = doc.add_entity(ents[0].layer, contours, Some(Prim::Sketch(sk)));
+            let info = sketch_info(doc, id, u)?;
+            Ok(json!({"id": id, "sketch": info}))
+        }
+        "sketch_info" => {
+            let id = p.get("id").and_then(|v| v.as_u64()).ok_or("missing id")?;
+            sketch_info(doc, id, u)
+        }
+        "sketch_constrain" | "sketch_set_dimension" => {
+            use crate::sketch::Constraint as K;
+            let id = p.get("id").and_then(|v| v.as_u64()).ok_or("missing id")?;
+            let e = doc.entity_mut(id).ok_or("no such shape")?;
+            let Some(Prim::Sketch(sk)) = &mut e.prim else { return Err("not a sketch (use sketch_from_shapes)".into()) };
+            let before = sk.clone();
+            let gi = |k: &str| p.get(k).and_then(|v| v.as_u64()).map(|v| v as usize);
+            let val = num(p, "value");
+            if method == "sketch_set_dimension" {
+                let idx = gi("index").ok_or("missing index")?;
+                let k = sk.constraints.get_mut(idx).ok_or("no such constraint")?;
+                let v = val.ok_or("missing value")?;
+                k.set_value(if k.is_angle() { v } else { mm(v) });
+            } else {
+                let kind = s(p, "kind").ok_or("missing kind")?;
+                let (a, b) = (gi("a").or(gi("point")).or(gi("curve")), gi("b").or(gi("curve")));
+                let need = |o: Option<usize>| o.ok_or_else(|| format!("{kind} needs more arguments"));
+                let lenv = || val.map(mm).ok_or("missing value");
+                let k = match kind {
+                    "horizontal" => K::Horizontal(need(a)?),
+                    "vertical" => K::Vertical(need(a)?),
+                    "parallel" => K::Parallel(need(a)?, need(b)?),
+                    "perpendicular" => K::Perpendicular(need(a)?, need(b)?),
+                    "equal" => K::Equal(need(a)?, need(b)?),
+                    "tangent" => K::Tangent(need(a)?, need(b)?),
+                    "coincident" => K::Coincident(need(a)?, need(b)?),
+                    "point_on_curve" => K::PointOnCurve(need(gi("point"))?, need(gi("curve"))?),
+                    "midpoint" => K::Midpoint(need(gi("point"))?, need(gi("curve"))?),
+                    "distance" => K::Distance(need(a)?, need(b)?, lenv()?),
+                    "hdistance" => K::HDistance(need(a)?, need(b)?, lenv()?),
+                    "vdistance" => K::VDistance(need(a)?, need(b)?, lenv()?),
+                    "length" => K::Length(need(a)?, lenv()?),
+                    "radius" => K::Radius(need(a)?, lenv()?),
+                    "angle" => K::Angle(need(a)?, need(b)?, val.ok_or("missing value")?),
+                    "fix" => {
+                        let pi = need(a)?;
+                        sk.points.get_mut(pi).ok_or("no such point")?.fixed = true;
+                        let r = sk.solve(None);
+                        e.contours = sk.contours();
+                        return Ok(json!({"dof": r.dof}));
+                    }
+                    other => return Err(format!("unknown constraint kind '{other}'")),
+                };
+                let np = sk.points.len();
+                let nc = sk.curves.len();
+                let ok_idx = match k {
+                    K::Coincident(x, y) | K::Distance(x, y, _) | K::HDistance(x, y, _) | K::VDistance(x, y, _) => x < np && y < np,
+                    K::PointOnCurve(x, y) | K::Midpoint(x, y) => x < np && y < nc,
+                    _ => k.curves().iter().all(|&c| c < nc),
+                };
+                if !ok_idx {
+                    return Err("point/curve index out of range (see sketch_info)".into());
+                }
+                sk.constraints.push(k);
+            }
+            let r = sk.solve(None);
+            if !r.converged {
+                *sk = before;
+                return Err("conflicts with the existing constraints — not applied".into());
+            }
+            e.contours = sk.contours();
+            Ok(json!({"dof": r.dof, "fully_constrained": r.dof == 0}))
+        }
         "toolpath" => {
             let tp = cam::generate(doc);
             let m = machine_of(doc, ctx).ok_or("no machine")?;
@@ -890,6 +976,22 @@ pub fn design_check(doc: &Document, ctx: &ApiCtx) -> Vec<String> {
         out.push("No problems found".into());
     }
     out
+}
+
+fn sketch_info(doc: &Document, id: Id, u: Units) -> Result<Value, String> {
+    let e = doc.entity(id).ok_or("no such shape")?;
+    let Some(Prim::Sketch(sk)) = &e.prim else { return Err("not a sketch".into()) };
+    let r = |v: f64| round(u.from_mm(v));
+    Ok(json!({
+        "points": sk.points.iter().enumerate().map(|(i, p)| json!({"i": i, "x": r(p.p.x), "y": r(p.p.y), "fixed": p.fixed})).collect::<Vec<_>>(),
+        "curves": sk.curves.iter().enumerate().map(|(i, c)| match *c {
+            crate::sketch::Curve::Line { a, b } => json!({"i": i, "type": "line", "a": a, "b": b, "length": r(sk.points[a].p.dist(sk.points[b].p))}),
+            crate::sketch::Curve::Arc { c, a, b } => json!({"i": i, "type": "arc", "center": c, "a": a, "b": b, "radius": r(sk.points[a].p.dist(sk.points[c].p))}),
+            crate::sketch::Curve::Circle { c, r: rad } => json!({"i": i, "type": "circle", "center": c, "radius": r(rad)}),
+        }).collect::<Vec<_>>(),
+        "constraints": sk.constraints.iter().enumerate().map(|(i, k)| json!({"index": i, "kind": k.label(), "value": k.value().map(|v| if k.is_angle() { v } else { r(v) })})).collect::<Vec<_>>(),
+        "dof": sk.dof(),
+    }))
 }
 
 /// Printable HTML job sheet.
