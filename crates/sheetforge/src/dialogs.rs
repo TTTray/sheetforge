@@ -92,6 +92,11 @@ pub struct Dialogs {
     pub plate_layer: bool,
     pub pattern_open: bool,
     pub pattern: generators::PatternOpts,
+    pub script_open: bool,
+    pub script_src: String,
+    pub script_msg: String,
+    pub script_replace: bool,
+    pub script_last_group: Option<Id>,
 }
 
 impl Default for Dialogs {
@@ -150,6 +155,11 @@ impl Default for Dialogs {
             plate_layer: true,
             pattern_open: false,
             pattern: Default::default(),
+            script_open: false,
+            script_src: sheetforge_core::script::EXAMPLES[0].1.to_string(),
+            script_msg: String::new(),
+            script_replace: true,
+            script_last_group: None,
         }
     }
 }
@@ -181,6 +191,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     corner_window(app, ctx);
     plate_window(app, ctx);
     pattern_window(app, ctx);
+    script_window(app, ctx);
     kerf_window(app, ctx);
 }
 
@@ -219,6 +230,75 @@ fn corner_window(app: &mut App, ctx: &egui::Context) {
         Some("chamfer") => app.fillet_selection(app.dialogs.corner_r, true),
         Some("simplify") => app.simplify_selection(app.dialogs.simplify_tol),
         _ => {}
+    }
+}
+
+fn script_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.script_open;
+    let mut run = false;
+    egui::Window::new("Script (generative art)").open(&mut open).default_size([560.0, 520.0]).show(ctx, |ui| {
+        let d = &mut app.dialogs;
+        ui.horizontal(|ui| {
+            ui.label("Examples");
+            egui::ComboBox::from_id_salt("script_ex").selected_text("Load…").show_ui(ui, |ui| {
+                for (name, src) in sheetforge_core::script::EXAMPLES {
+                    if ui.button(*name).clicked() {
+                        d.script_src = src.to_string();
+                    }
+                }
+            });
+            ui.checkbox(&mut d.script_replace, "Replace last run");
+            if ui.add(egui::Button::new(RichText::new("▶ Run").strong())).on_hover_text("Ctrl+Enter").clicked() {
+                run = true;
+            }
+        });
+        ui.label(
+            RichText::new("circle(x,y,d) rect(x,y,w,h) rrect(x,y,w,h,r) line(x1,y1,x2,y2) polygon(x,y,r,n) star(x,y,r,n,ratio) slot(x1,y1,x2,y2,w) ellipse(x,y,rx,ry) arc(x,y,r,start°,sweep°) poly([[x,y],..],closed) text(\"..\",x,y,size) text_arc(\"..\",cx,cy,size,r) · sin cos sqrt abs pow rad deg rand() seed(n) print(..)")
+                .small()
+                .color(theme::TEXT_DIM),
+        );
+        if !d.script_msg.is_empty() {
+            ui.label(RichText::new(&d.script_msg).color(if d.script_msg.starts_with("Error") { theme::ERR } else { theme::OK }));
+        }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            let r = ui.add(egui::TextEdit::multiline(&mut d.script_src).code_editor().desired_width(f32::INFINITY).desired_rows(24));
+            if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && i.modifiers.command) {
+                run = true;
+            }
+        });
+    });
+    app.dialogs.script_open = open;
+    if run {
+        app.ensure_fonts();
+        let res = sheetforge_core::script::run(&app.dialogs.script_src, app.doc.units, app.fonts.as_deref());
+        match res {
+            Ok(out) => {
+                app.checkpoint();
+                if app.dialogs.script_replace
+                    && let Some(g) = app.dialogs.script_last_group
+                {
+                    let old: Vec<Id> = app.doc.entities.iter().filter(|e| e.group == Some(g)).map(|e| e.id).collect();
+                    app.doc.remove_entities(&old);
+                }
+                let layer = app.active_layer();
+                let g = app.doc.add_group("Script");
+                let mut ids = vec![];
+                let n = out.contours.len();
+                for c in out.contours {
+                    let id = app.doc.add_entity(layer, vec![c], None);
+                    app.doc.entity_mut(id).unwrap().group = Some(g);
+                    ids.push(id);
+                }
+                app.dialogs.script_last_group = Some(g);
+                app.sel = ids;
+                let mut msg = format!("Made {n} shapes");
+                if !out.log.is_empty() {
+                    msg.push_str(&format!(" · {}", out.log.join(" | ")));
+                }
+                app.dialogs.script_msg = msg;
+            }
+            Err(e) => app.dialogs.script_msg = format!("Error: {e}"),
+        }
     }
 }
 

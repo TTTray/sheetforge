@@ -13,6 +13,10 @@
 - **Make:** parametric generators for flanges, gussets, brackets, involute gears, sprockets, signs with borders, mandala art, bolt circles, and kerf test coupons.
 - **CAM:** auto inside/outside detection by nesting depth, kerf compensation that keeps true arcs, arc and line leads that never pierce into a neighboring part, overcut, inside-first ordering (islands before the holes that free them), optimized (2-opt) cut order, small-hole slowdown with THC-off and centre pierce, drill marks or skip for holes too small to cut, **micro-joint tabs**, and etch/mark operations.
 - **Shop tools:** a design check (open paths, sub-kerf features, holes smaller than the thickness, pieces that will drop out, off-bed shapes), a kerf calibration wizard, and a printable HTML job sheet.
+- **Scripting:** a built-in Rhai console for generative art (sunflower spirals, sunbursts, halftones, rose curves, text rings) with examples. Agents can run scripts over MCP too.
+- **Pattern fill:** fill any shape with circles, hexagons, squares, diamonds or slots, keeping a web from the edges and existing holes. Speaker grilles in one click.
+- **Weld:** merge overlapping script letters or layered art into clean outlines.
+- **Start points:** click where each part's cut should start (pierce).
 - **Nesting:** true-shape raster nesting with rotations; small parts drop into the holes of big ones.
 - **Simulation:** animated torch with time estimates, pierce count, and cut length.
 - **Post-processors:** editable TOML templates. Ships with:

@@ -1244,6 +1244,9 @@ impl App {
                     }
                 }
                 Ribbon::Make => {
+                    if icons::big_button(ui, Icon::Gcode, "Script", self.dialogs.script_open, "Generative art with a few lines of script (spirals, halftones, rose curves…)").clicked() {
+                        self.dialogs.script_open = true;
+                    }
                     if icons::big_button(ui, Icon::Array, "Pattern fill", self.dialogs.pattern_open, "Fill the selected shape with a grid of holes (grilles, lightening, decoration)").clicked() {
                         self.dialogs.pattern_open = true;
                     }

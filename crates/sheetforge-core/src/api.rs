@@ -66,6 +66,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "offset", description: "Offset outlines by distance (doc units, positive = grow). keep=true keeps originals.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}, "keep": {"type": "boolean"}}), &["ids", "distance"]) },
         CommandInfo { name: "fillet", description: "Round (or chamfer=true) sharp line-line corners of shapes. radius in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "radius": {"type": "number"}, "chamfer": {"type": "boolean"}}), &["radius"]) },
         CommandInfo { name: "simplify", description: "Re-fit dense paths (traced/downloaded art) into fewer lines and arcs within tolerance (doc units). Returns vertex counts.", schema: || obj(json!({"ids": {"type": "array"}, "tolerance": {"type": "number"}}), &[]) },
+        CommandInfo { name: "run_script", description: "Run a Rhai script that draws shapes (doc units): circle(x,y,d) rect(x,y,w,h) rrect(x,y,w,h,r) line(x1,y1,x2,y2) polygon(x,y,r,n) star(x,y,r,n,ratio) slot(x1,y1,x2,y2,w) ellipse(x,y,rx,ry) arc(x,y,r,start_deg,sweep_deg) poly([[x,y],..],closed) text(s,x,y,size) text_arc(s,cx,cy,size,r); math: sin cos sqrt abs pow rad deg rand() seed(n). Loops/variables are normal Rhai. Result is added as one group.", schema: || obj(json!({"code": {"type": "string"}}), &["code"]) },
         CommandInfo { name: "pattern_fill", description: "Fill a closed shape (id) with a grid of holes — speaker grilles, lightening, decoration. kind: circle/hexagon/square/diamond/slot; size, pitch, margin in doc units; stagger (honeycomb); angle degrees. Avoids existing holes inside the shape.", schema: || obj(json!({"id": {"type": "integer"}, "kind": {"type": "string"}, "size": {"type": "number"}, "pitch": {"type": "number"}, "margin": {"type": "number"}, "stagger": {"type": "boolean"}, "angle": {"type": "number"}}), &["id"]) },
         CommandInfo { name: "weld", description: "Merge overlapping shapes (script text, layered art) into one clean outline set so overlaps aren't cut through.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
         CommandInfo { name: "backing_plate", description: "Make a solid plate around art: offsets the selected shapes' outlines by distance (doc units) and merges them. Great for turning letters or silhouettes into one connected piece.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}}), &["distance"]) },
@@ -425,6 +426,19 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 }
             }
             Ok(json!({"vertices_before": before, "vertices_after": after}))
+        }
+        "run_script" => {
+            let code = s(p, "code").ok_or("missing code")?;
+            let out = crate::script::run(code, u, ctx.fonts)?;
+            let layer = layer_for(doc, p);
+            let g = doc.add_group("Script");
+            let mut ids = vec![];
+            for c in out.contours {
+                let id = doc.add_entity(layer, vec![c], None);
+                doc.entity_mut(id).unwrap().group = Some(g);
+                ids.push(id);
+            }
+            Ok(json!({"ids": ids, "count": ids.len(), "log": out.log, "bbox": bbox_json(u, &doc.bbox_of(&ids))}))
         }
         "pattern_fill" => {
             let id = p.get("id").and_then(|v| v.as_u64()).ok_or("missing id")?;

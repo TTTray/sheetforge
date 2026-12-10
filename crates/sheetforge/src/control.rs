@@ -104,6 +104,43 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
                 Err(e) => Err(e),
             }
         }
+        "show_window" => {
+            let name = p.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let d = &mut app.dialogs;
+            let flag: Option<&mut bool> = match name {
+                "script" => Some(&mut d.script_open),
+                "nest" => Some(&mut d.nest_open),
+                "pattern" => Some(&mut d.pattern_open),
+                "generator" => Some(&mut d.generator_open),
+                "machine" => Some(&mut d.machine_open),
+                "posts" => Some(&mut d.post_open),
+                "cut_chart" => Some(&mut d.tools_open),
+                "kerf" => Some(&mut d.kerf_open),
+                "array" => Some(&mut d.array_open),
+                "offset" => Some(&mut d.offset_open),
+                "bridges" => Some(&mut d.bridge_open),
+                "plate" => Some(&mut d.plate_open),
+                "corners" => Some(&mut d.corner_open),
+                "check" => Some(&mut d.check_open),
+                "gcode" => Some(&mut d.gcode_open),
+                "help" => Some(&mut d.help_open),
+                _ => None,
+            };
+            match flag {
+                Some(f) => {
+                    *f = p.get("open").and_then(|v| v.as_bool()).unwrap_or(true);
+                    if name == "check" {
+                        app.dialogs.check_results = crate::dialogs::design_check(app);
+                    }
+                    if name == "gcode" {
+                        app.dialogs.gcode_gen = 0;
+                        app.dialogs.gcode_external = false;
+                    }
+                    Ok(json!({"ok": true}))
+                }
+                None => Err("unknown window; try script, nest, pattern, generator, machine, posts, cut_chart, kerf, array, offset, bridges, plate, corners, check, gcode, help".into()),
+            }
+        }
         "zoom_fit" => {
             app.zoom_extents();
             Ok(json!({"ok": true}))
@@ -139,7 +176,7 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             Err(e) => Err(e),
         },
         method => {
-            if method == "add_shape" || method == "transform" || method == "open_project" {
+            if matches!(method, "add_shape" | "transform" | "open_project" | "run_script") {
                 app.ensure_fonts();
             }
             let before = app.doc.clone();
