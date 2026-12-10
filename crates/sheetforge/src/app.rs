@@ -1097,6 +1097,11 @@ impl App {
         if pressed(Key::F) {
             self.zoom_extents();
         }
+        let zoom_key = ctx.input(|i| i.key_pressed(Key::Plus) || i.key_pressed(Key::Equals)) as i32 - ctx.input(|i| i.key_pressed(Key::Minus)) as i32;
+        if zoom_key != 0 {
+            let c = self.view.rect.center();
+            self.view.zoom_at(c, if zoom_key > 0 { 1.25 } else { 0.8 });
+        }
         if pressed(Key::Space) && self.sim.active {
             self.sim.playing = !self.sim.playing;
         }
@@ -1605,12 +1610,19 @@ pub fn feed_edit(ui: &mut egui::Ui, mm_min: &mut f64, u: Units) -> egui::Respons
 }
 
 pub fn font_combo(ui: &mut egui::Ui, id: &str, family: &mut String, fonts: &FontLib) {
-    egui::ComboBox::from_id_salt(id).width(150.0).selected_text(family.as_str()).height(400.0).show_ui(ui, |ui| {
-        for f in ["Sans", "Serif", "Mono"] {
-            ui.selectable_value(family, f.to_string(), f);
+    let fid = egui::Id::new(("font_filter", id));
+    egui::ComboBox::from_id_salt(id).width(150.0).selected_text(family.as_str()).height(420.0).show_ui(ui, |ui| {
+        let mut filter: String = ui.ctx().data_mut(|d| d.get_temp::<String>(fid)).unwrap_or_default();
+        ui.add(egui::TextEdit::singleline(&mut filter).hint_text("Search fonts…").desired_width(180.0));
+        ui.ctx().data_mut(|d| d.insert_temp(fid, filter.clone()));
+        let f_lc = filter.to_lowercase();
+        if f_lc.is_empty() {
+            for f in ["Sans", "Serif", "Mono"] {
+                ui.selectable_value(family, f.to_string(), f);
+            }
+            ui.separator();
         }
-        ui.separator();
-        for f in fonts.families() {
+        for f in fonts.families().iter().filter(|f| f_lc.is_empty() || f.to_lowercase().contains(&f_lc)).take(400) {
             ui.selectable_value(family, f.clone(), f);
         }
     });

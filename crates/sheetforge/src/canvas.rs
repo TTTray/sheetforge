@@ -975,6 +975,21 @@ impl App {
             for p in &self.ix.pts {
                 consider(*p, SnapKind::End, &mut best);
             }
+            // Sheet corners, edge midpoints and centre.
+            let (sw, sh) = (self.doc.sheet.w, self.doc.sheet.h);
+            for (x, y, k) in [
+                (0.0, 0.0, SnapKind::End),
+                (sw, 0.0, SnapKind::End),
+                (sw, sh, SnapKind::End),
+                (0.0, sh, SnapKind::End),
+                (sw / 2.0, 0.0, SnapKind::Mid),
+                (sw, sh / 2.0, SnapKind::Mid),
+                (sw / 2.0, sh, SnapKind::Mid),
+                (0.0, sh / 2.0, SnapKind::Mid),
+                (sw / 2.0, sh / 2.0, SnapKind::Center),
+            ] {
+                consider(v2(x, y), k, &mut best);
+            }
             if let Some((p, k, _)) = best {
                 return Some((p, k));
             }
