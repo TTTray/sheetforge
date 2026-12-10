@@ -1169,6 +1169,10 @@ impl App {
                     if icons::big_button(ui, Icon::Save, "Save .nc", false, "Write the G-code file for your table").clicked() {
                         self.save_gcode_dialog();
                     }
+                    if icons::big_button(ui, Icon::Line, "Start pt", self.tool == Tool::StartPoint, "Pick where each cut starts (pierce location)").clicked() {
+                        self.set_tool(if self.tool == Tool::StartPoint { Tool::Select } else { Tool::StartPoint });
+                        self.show_toolpath = true;
+                    }
                     group_sep(ui);
                     if icons::big_button(ui, Icon::Nest, "Nest", self.dialogs.nest_open, "Nest parts on the sheet").clicked() {
                         self.dialogs.nest_open = true;

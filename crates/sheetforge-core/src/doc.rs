@@ -201,6 +201,9 @@ pub struct Entity {
     pub contours: Vec<Contour>,
     #[serde(default)]
     pub prim: Option<Prim>,
+    /// User-picked cut start points (the CAM starts the nearest contour there).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub start_hints: Vec<V2>,
 }
 
 impl Entity {
@@ -220,6 +223,9 @@ impl Entity {
         }
     }
     pub fn transform(&mut self, xf: &Xform, fonts: Option<&crate::text::FontLib>) {
+        for h in &mut self.start_hints {
+            *h = xf.apply(*h);
+        }
         if let Some(p) = &mut self.prim {
             if p.transform(xf) {
                 let built = p.build(fonts);
@@ -342,7 +348,7 @@ impl Document {
     }
     pub fn add_entity(&mut self, layer: Id, contours: Vec<Contour>, prim: Option<Prim>) -> Id {
         let id = self.new_id();
-        self.entities.push(Entity { id, layer, group: None, contours, prim });
+        self.entities.push(Entity { id, layer, group: None, contours, prim, start_hints: vec![] });
         id
     }
     pub fn add_group(&mut self, name: &str) -> Id {

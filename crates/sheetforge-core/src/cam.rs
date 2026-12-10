@@ -320,6 +320,7 @@ struct Item {
     parent: Option<usize>,
     depth: usize,
     children: Vec<usize>,
+    hint: Option<V2>,
 }
 
 /// Generate the full toolpath for every enabled operation.
@@ -362,7 +363,8 @@ fn generate_op(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, tp: &
             if area < 1e-6 {
                 continue;
             }
-            items.push(Item { entity: e.id, contour: c, poly, bbox, area, parent: None, depth: 0, children: vec![] });
+            let hint = e.start_hints.iter().map(|h| (*h, c.distance(*h))).filter(|(_, d)| *d < 6.0).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|x| x.0);
+            items.push(Item { entity: e.id, contour: c, poly, bbox, area, parent: None, depth: 0, children: vec![], hint });
         }
     }
 
@@ -633,7 +635,14 @@ impl Ctx<'_> {
             CutKind::Open => vec![item.contour.clone()],
         };
         if comp.is_empty() {
-            tp.warnings.push(format!("A {} ({:.2} mm across) is smaller than the kerf and was skipped", if kind == CutKind::Hole { "hole" } else { "shape" }, item.bbox.w().max(item.bbox.h())));
+            tp.warnings.push(format!(
+                "A {} too narrow for the kerf was skipped ({:.2} × {:.2} mm near {:.1}, {:.1})",
+                if kind == CutKind::Hole { "hole/sliver" } else { "shape" },
+                item.bbox.w(),
+                item.bbox.h(),
+                item.bbox.center().x,
+                item.bbox.center().y
+            ));
             return;
         }
         let size = item.bbox.w().max(item.bbox.h());
@@ -659,9 +668,15 @@ impl Ctx<'_> {
             if path.is_ccw() != want_ccw {
                 path.reverse();
             }
-            self.choose_start(&mut path, *cursor);
             let round = is_round(&path);
-            if kind == CutKind::Hole && !(small && round && op.hole.center_pierce) && op.lead_in.kind != LeadKind::None {
+            if let Some(h) = item.hint {
+                if let Some((sg, t, _)) = path.closest(h) {
+                    path.set_start(sg, t);
+                }
+            } else {
+                self.choose_start(&mut path, *cursor);
+            }
+            if item.hint.is_none() && kind == CutKind::Hole && !(small && round && op.hole.center_pierce) && op.lead_in.kind != LeadKind::None {
                 self.fit_hole_start(&mut path, item, *cursor);
             }
             let cut = self.build_closed(item.entity, kind, path, item, small, round);
@@ -1016,6 +1031,16 @@ mod tests {
         let segs = o.segs();
         let area: f64 = segs[o.profile_start..o.profile_end].iter().map(|s| s.start().cross(s.end()) * 0.5).sum();
         assert!(area > 0.0);
+    }
+
+    #[test]
+    fn start_hint_respected() {
+        let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 50.0))]);
+        d.entities[0].start_hints.push(v2(60.0, 50.0));
+        let tp = generate(&d);
+        let c = &tp.cuts[0];
+        let start = c.moves[c.profile_start - 1].to();
+        assert!(start.dist(v2(60.0, 50.0)) < 2.0, "{start:?}");
     }
 
     #[test]

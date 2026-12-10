@@ -70,6 +70,7 @@ pub enum Tool {
     Ellipse,
     Text,
     Measure,
+    StartPoint,
 }
 
 impl Tool {
@@ -88,6 +89,7 @@ impl Tool {
             Tool::Ellipse => "Ellipse",
             Tool::Text => "Text",
             Tool::Measure => "Measure",
+            Tool::StartPoint => "Start point",
         }
     }
     pub fn hint(self) -> &'static str {
@@ -105,6 +107,7 @@ impl Tool {
             Tool::Ellipse => "Click centre, then a corner of its bounding box",
             Tool::Text => "Click to place text, then edit it in Properties",
             Tool::Measure => "Click two points to measure",
+            Tool::StartPoint => "Click on a shape's edge to start (pierce) its cut there · right-click a shape to clear",
         }
     }
 }
@@ -334,6 +337,14 @@ impl App {
                 painter.add(Shape::dashed_line(&pts, Stroke::new(1.0, col), 5.0, 3.0));
             } else {
                 painter.rect_stroke(r, 0.0, Stroke::new(1.0, col), egui::StrokeKind::Middle);
+            }
+        }
+        if self.show_toolpath || self.tool == Tool::StartPoint {
+            for e in &self.doc.entities {
+                for h in &e.start_hints {
+                    let q = view.w2s(*h);
+                    painter.add(Shape::convex_polygon(vec![q + vec2(0.0, -7.0), q + vec2(5.0, 0.0), q + vec2(0.0, 7.0), q + vec2(-5.0, 0.0)], theme::OK.gamma_multiply(0.85), Stroke::NONE));
+                }
             }
         }
         if let Some((kind_pos, kind)) = self.ix.snap {
@@ -1136,6 +1147,32 @@ impl App {
         let clicked = resp.clicked_by(egui::PointerButton::Primary);
         let cur_c = if let Some(a) = self.ix.pts.first() { self.constrain(*a, cur) } else { cur };
         match self.tool {
+            Tool::StartPoint => {
+                let pointer = ui.input(|i| i.pointer.hover_pos());
+                if (clicked || right)
+                    && let Some(p) = pointer
+                    && let Some(id) = self.pick(p, 9.0)
+                {
+                    let w = self.view.s2w(p);
+                    self.checkpoint();
+                    if let Some(e) = self.doc.entity_mut(id) {
+                        if right {
+                            e.start_hints.clear();
+                        } else {
+                            // One hint per contour: replace a hint on the same contour.
+                            let ci = e.contours.iter().enumerate().map(|(i, c)| (i, c.distance(w))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|x| x.0);
+                            if let Some(ci) = ci {
+                                let c = e.contours[ci].clone();
+                                e.start_hints.retain(|h| c.distance(*h) > 6.0);
+                                if let Some((sg, t, _)) = c.closest(w) {
+                                    e.start_hints.push(c.seg(sg).at(t));
+                                }
+                            }
+                        }
+                    }
+                    self.show_toolpath = true;
+                }
+            }
             Tool::Measure => {
                 if clicked {
                     if self.ix.pts.is_empty() {
