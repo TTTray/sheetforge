@@ -1,0 +1,12 @@
+[package]
+name = "sheetforge-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "MCP server for SheetForge: lets AI agents draw, nest and post plasma G-code"
+
+[dependencies]
+sheetforge-core.workspace = true
+serde_json.workspace = true
+resvg = { version = "0.51", default-features = false, features = ["text", "system-fonts"] }
+base64 = "0.23"

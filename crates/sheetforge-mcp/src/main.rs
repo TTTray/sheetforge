@@ -1,0 +1,289 @@
+//! SheetForge MCP server (stdio, JSON-RPC 2.0).
+//!
+//! When the SheetForge app is running it listens on 127.0.0.1:27879 and every tool call is
+//! forwarded there, so you watch the agent work in the live window. Otherwise the server keeps
+//! its own document and works headless (renders previews with resvg).
+
+use base64::Engine;
+use serde_json::{Value, json};
+use sheetforge_core::api::{self, ApiCtx};
+use sheetforge_core::doc::Document;
+use sheetforge_core::library::{self, Machine};
+use sheetforge_core::post::Post;
+use sheetforge_core::text::FontLib;
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpStream;
+use std::path::PathBuf;
+use std::time::Duration;
+
+const PORT: u16 = 27879;
+
+fn port() -> u16 {
+    std::env::var("SHEETFORGE_CONTROL_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT)
+}
+
+fn config_dir() -> PathBuf {
+    if let Ok(x) = std::env::var("SHEETFORGE_CONFIG") {
+        return PathBuf::from(x);
+    }
+    #[cfg(windows)]
+    if let Ok(a) = std::env::var("APPDATA") {
+        return PathBuf::from(a).join("SheetForge");
+    }
+    if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
+        return PathBuf::from(x).join("sheetforge");
+    }
+    std::env::var("HOME").map(|h| PathBuf::from(h).join(".config/sheetforge")).unwrap_or_else(|_| PathBuf::from("."))
+}
+
+struct Headless {
+    doc: Document,
+    machines: Vec<Machine>,
+    posts: Vec<Post>,
+    tools: Vec<sheetforge_core::cam::Tool>,
+    fonts: Option<FontLib>,
+}
+
+impl Headless {
+    fn new() -> Headless {
+        let dir = config_dir();
+        let mut posts = sheetforge_core::post::builtin_posts();
+        if let Ok(rd) = std::fs::read_dir(dir.join("posts")) {
+            for e in rd.flatten() {
+                if let Ok(s) = std::fs::read_to_string(e.path())
+                    && let Ok(p) = Post::from_toml(&s)
+                {
+                    posts.retain(|q| q.name != p.name);
+                    posts.push(p);
+                }
+            }
+        }
+        let machines = std::fs::read_to_string(dir.join("machines.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(library::builtin_machines);
+        let tools = std::fs::read_to_string(dir.join("tools.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(library::builtin_tools);
+        let mut doc = Document::default();
+        if let Some(m) = machines.first() {
+            doc.machine = m.name.clone();
+            doc.sheet.w = m.bed_w;
+            doc.sheet.h = m.bed_h;
+        }
+        doc.operations.push(Default::default());
+        Headless { doc, machines, posts, tools, fonts: None }
+    }
+
+    fn exec(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        if method == "add_shape" && params.get("type").and_then(|t| t.as_str()) == Some("text") && self.fonts.is_none() {
+            self.fonts = Some(FontLib::load());
+        }
+        let ctx = ApiCtx { fonts: self.fonts.as_ref(), machines: &self.machines, posts: &self.posts, tools: &self.tools };
+        api::execute(&mut self.doc, &ctx, method, params)
+    }
+
+    fn render_png(&self, width: u32) -> Result<Vec<u8>, String> {
+        let svg = api::preview_svg(&self.doc, true);
+        let opt = resvg::usvg::Options::default();
+        let tree = resvg::usvg::Tree::from_data(svg.as_bytes(), &opt, &Default::default()).map_err(|e| e.to_string())?;
+        let size = tree.size();
+        let scale = width as f32 / size.width();
+        let h = (size.height() * scale).ceil() as u32;
+        let mut pm = resvg::tiny_skia::Pixmap::new(width, h.max(1)).ok_or("bad size")?;
+        pm.fill(resvg::tiny_skia::Color::from_rgba8(29, 33, 41, 255));
+        resvg::render(&tree, resvg::tiny_skia::Transform::from_scale(scale, scale), &mut pm.as_mut());
+        pm.encode_png().map_err(|e| e.to_string())
+    }
+}
+
+/// Live connection to the running app.
+struct Live {
+    w: TcpStream,
+    r: BufReader<TcpStream>,
+    next: u64,
+}
+
+impl Live {
+    fn connect() -> Option<Live> {
+        let addr = ("127.0.0.1", port());
+        let s = std::net::ToSocketAddrs::to_socket_addrs(&addr).ok()?.next()?;
+        let w = TcpStream::connect_timeout(&s, Duration::from_millis(300)).ok()?;
+        w.set_read_timeout(Some(Duration::from_secs(150))).ok()?;
+        let r = BufReader::new(w.try_clone().ok()?);
+        Some(Live { w, r, next: 1 })
+    }
+    fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        self.next += 1;
+        let msg = json!({"id": self.next, "method": method, "params": params});
+        writeln!(self.w, "{msg}").map_err(|e| e.to_string())?;
+        let mut line = String::new();
+        self.r.read_line(&mut line).map_err(|e| e.to_string())?;
+        if line.is_empty() {
+            return Err("app closed the connection".into());
+        }
+        let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+        if let Some(e) = v.get("error") {
+            return Err(e.as_str().map(|s| s.to_string()).unwrap_or_else(|| e.to_string()));
+        }
+        Ok(v.get("result").cloned().unwrap_or(Value::Null))
+    }
+}
+
+struct Server {
+    headless: Headless,
+    live: Option<Live>,
+}
+
+const APP_ONLY: &[(&str, &str)] = &[
+    ("zoom_fit", "Zoom the app's view to fit the drawing."),
+    ("select", "Select shapes in the app by id (ids: [..])."),
+    ("get_selection", "Ids the user has selected in the app — use this when they say 'this' or 'the selected'."),
+    ("undo", "Undo the last change in the app."),
+    ("redo", "Redo in the app."),
+    ("simulate", "Start the cut simulation in the app (play: bool, t: seconds)."),
+    ("show_gcode", "Post and open the G-code window in the app."),
+];
+
+impl Server {
+    fn live(&mut self) -> Option<&mut Live> {
+        if self.live.is_none() {
+            self.live = Live::connect();
+        }
+        self.live.as_mut()
+    }
+
+    fn tools(&self) -> Vec<Value> {
+        let mut v: Vec<Value> = api::commands().into_iter().map(|c| json!({"name": c.name, "description": c.description, "inputSchema": (c.schema)()})).collect();
+        v.push(json!({"name": "screenshot", "description": "See the design: a PNG of the live app window, or a headless render of the drawing and toolpath when the app isn't running.", "inputSchema": {"type": "object", "properties": {"width": {"type": "integer"}}}}));
+        v.push(json!({"name": "app_status", "description": "Is the SheetForge app running (live mode) or is this server headless? Also the open file and selection.", "inputSchema": {"type": "object", "properties": {}}}));
+        v.push(json!({"name": "launch_app", "description": "Start the SheetForge desktop app so the user can watch; later calls then act on the live window. Pass open=path to open a file.", "inputSchema": {"type": "object", "properties": {"open": {"type": "string"}}}}));
+        for (n, d) in APP_ONLY {
+            v.push(json!({"name": n, "description": format!("{d} (needs the app running)"), "inputSchema": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "integer"}}, "play": {"type": "boolean"}, "t": {"type": "number"}}}}));
+        }
+        v
+    }
+
+    fn call(&mut self, name: &str, args: &Value) -> Result<Vec<Value>, String> {
+        let text = |v: Value| vec![json!({"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default()})];
+        match name {
+            "app_status" => {
+                let r = match self.live() {
+                    Some(l) => l.call("app_status", &json!({})).map(|mut v| {
+                        v["mode"] = json!("live");
+                        v
+                    }),
+                    None => Ok(json!({"mode": "headless", "shapes": self.headless.doc.entities.len(), "hint": "call launch_app to open the window"})),
+                };
+                r.map(text)
+            }
+            "launch_app" => {
+                if self.live().is_some() {
+                    return Ok(text(json!({"ok": true, "already_running": true})));
+                }
+                let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+                let app = exe.with_file_name(if cfg!(windows) { "sheetforge.exe" } else { "sheetforge" });
+                let mut cmd = std::process::Command::new(&app);
+                cmd.arg("--control").arg(port().to_string());
+                if let Some(o) = args.get("open").and_then(|v| v.as_str()) {
+                    cmd.arg(o);
+                }
+                cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
+                cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.display()))?;
+                for _ in 0..50 {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if self.live().is_some() {
+                        // Hand the headless document over so nothing is lost.
+                        if !self.headless.doc.entities.is_empty() {
+                            let tmp = std::env::temp_dir().join("sheetforge-mcp-handoff.sfg");
+                            let _ = std::fs::write(&tmp, self.headless.doc.save_json());
+                            if let Some(l) = self.live() {
+                                let _ = l.call("open_project", &json!({"path": tmp}));
+                                let _ = l.call("zoom_fit", &json!({}));
+                            }
+                        }
+                        return Ok(text(json!({"ok": true})));
+                    }
+                }
+                Err("the app started but its control port didn't answer".into())
+            }
+            "screenshot" => {
+                if let Some(l) = self.live() {
+                    let path = std::env::temp_dir().join(format!("sheetforge-shot-{}.png", std::process::id()));
+                    l.call("screenshot", &json!({"path": path}))?;
+                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+                    let _ = std::fs::remove_file(&path);
+                    return Ok(vec![json!({"type": "image", "mimeType": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(bytes)})]);
+                }
+                let w = args.get("width").and_then(|v| v.as_u64()).unwrap_or(1000).clamp(200, 3000) as u32;
+                let png = self.headless.render_png(w)?;
+                Ok(vec![
+                    json!({"type": "image", "mimeType": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(png)}),
+                    json!({"type": "text", "text": "Headless render: sheet (grey), shapes, cut paths (orange = outside, yellow = holes), rapids (dashed), pierces (red)."}),
+                ])
+            }
+            n if APP_ONLY.iter().any(|(a, _)| *a == n) => match self.live() {
+                Some(l) => l.call(n, args).map(text),
+                None => Err("this needs the SheetForge app running — call launch_app first".into()),
+            },
+            n => {
+                if let Some(l) = self.live() {
+                    match l.call(n, args) {
+                        Ok(v) => return Ok(text(v)),
+                        Err(e) if e.contains("closed") || e.contains("Broken pipe") => {
+                            self.live = None;
+                        }
+                        Err(e) => return Err(e),
+                    }
+                }
+                self.headless.exec(n, args).map(text)
+            }
+        }
+    }
+}
+
+fn main() {
+    let mut server = Server { headless: Headless::new(), live: None };
+    let stdin = std::io::stdin();
+    let mut out = std::io::stdout();
+    for line in stdin.lock().lines() {
+        let Ok(line) = line else { break };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}));
+            continue;
+        };
+        let Some(id) = msg.get("id").cloned() else { continue }; // notification
+        let method = msg.get("method").and_then(|m| m.as_str()).unwrap_or("");
+        let params = msg.get("params").cloned().unwrap_or(json!({}));
+        let result: Result<Value, (i64, String)> = match method {
+            "initialize" => {
+                let want = params.get("protocolVersion").and_then(|v| v.as_str()).unwrap_or("2025-06-18");
+                let known = ["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+                let ver = if known.contains(&want) { want } else { "2025-06-18" };
+                Ok(json!({
+                    "protocolVersion": ver,
+                    "capabilities": {"tools": {"listChanged": false}},
+                    "serverInfo": {"name": "sheetforge", "version": env!("CARGO_PKG_VERSION")},
+                    "instructions": "SheetForge is a 2D CAD/CAM app for CNC plasma tables. Lengths are in the document's units (inches by default; see summary). Typical flow: summary → add_shape / import_file / generate_part / trace_image → transform or nest → set_operation (pick a cut chart with list_library) → toolpath → design_check → post_gcode(path). Use screenshot to look at the result. If the app is running, everything happens live in its window; launch_app opens it. Never claim a program is safe to cut: tell the user to test on scrap."
+                }))
+            }
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": server.tools()})),
+            "tools/call" => {
+                let name = params.get("name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let args = params.get("arguments").cloned().unwrap_or(json!({}));
+                match server.call(&name, &args) {
+                    Ok(content) => Ok(json!({"content": content, "isError": false})),
+                    Err(e) => Ok(json!({"content": [{"type": "text", "text": e}], "isError": true})),
+                }
+            }
+            "resources/list" => Ok(json!({"resources": []})),
+            "prompts/list" => Ok(json!({"prompts": []})),
+            other => Err((-32601, format!("method not found: {other}"))),
+        };
+        let resp = match result {
+            Ok(r) => json!({"jsonrpc": "2.0", "id": id, "result": r}),
+            Err((code, m)) => json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": m}}),
+        };
+        let _ = writeln!(out, "{resp}");
+        let _ = out.flush();
+    }
+}

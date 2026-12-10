@@ -126,6 +126,9 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             Err(e) => Err(e),
         },
         method => {
+            if method == "add_shape" || method == "transform" || method == "open_project" {
+                app.ensure_fonts();
+            }
             let before = app.doc.clone();
             let fonts = app.fonts.clone();
             let api = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), machines: &app.lib.machines, posts: &app.lib.posts, tools: &app.lib.tools };
@@ -146,7 +149,7 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
                     app.sel = vec![id];
                 }
                 app.sel.retain(|id| app.doc.entity(*id).is_some());
-                app.status(format!("🤖 {method}"));
+                app.status(format!("MCP: {method}"));
             }
             r
         }

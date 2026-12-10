@@ -443,6 +443,9 @@ impl Ctx<'_> {
             }
             self.choose_start(&mut path, *cursor);
             let round = is_round(&path);
+            if kind == CutKind::Hole && !(small && round && op.hole.center_pierce) && op.lead_in.kind != LeadKind::None {
+                self.fit_hole_start(&mut path, item, *cursor);
+            }
             let cut = self.build_closed(item.entity, kind, path, item, small, round);
             *cursor = cut.end();
             tp.cuts.push(cut);
@@ -502,6 +505,46 @@ impl Ctx<'_> {
                 if best.1 > 0.0 {
                     path.set_start(best.0, 0.5);
                 }
+            }
+        }
+    }
+
+    /// Inside narrow holes (letter strokes, slots) the lead-in must not pierce near the edge:
+    /// move the start to where a full-length lead fits, preferring spots near the cursor.
+    fn fit_hole_start(&self, path: &mut Contour, item: &Item, cursor: V2) {
+        let lead = self.op.lead_in;
+        let min_clear = self.op.tool.kerf.max(lead.length * 0.5);
+        let fits = |p: &Contour, len: f64| -> bool {
+            let s = p.start();
+            let t = p.seg(0).tangent(0.0);
+            let (pierce, _) = lead_in_geom(lead.kind, len, lead.angle, s, t);
+            item.contour.contains(pierce) && p.distance(pierce) >= min_clear.min(len * 0.9)
+        };
+        if fits(path, lead.length) {
+            return;
+        }
+        let n = path.seg_count();
+        for frac in [1.0, 0.75, 0.5] {
+            let len = lead.length * frac;
+            let mut best: Option<(Contour, f64)> = None;
+            for i in 0..n {
+                let seg_len = path.seg(i).length();
+                let steps = ((seg_len / (lead.length * 0.5).max(0.5)).ceil() as usize).clamp(1, 12);
+                for k in 0..steps {
+                    let t = (k as f64 + 0.5) / steps as f64;
+                    let mut c = path.clone();
+                    c.set_start(i, t);
+                    if fits(&c, len) {
+                        let d = c.start().dist(cursor);
+                        if best.as_ref().is_none_or(|b| d < b.1) {
+                            best = Some((c, d));
+                        }
+                    }
+                }
+            }
+            if let Some((c, _)) = best {
+                *path = c;
+                return;
             }
         }
     }

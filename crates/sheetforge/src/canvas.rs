@@ -953,6 +953,7 @@ impl App {
             }
             Tool::Text => {
                 if clicked {
+                    self.ensure_fonts();
                     let mut spec = self.tool_opts.text.clone();
                     spec.pos = cur;
                     let prim = Prim::Text(spec);

@@ -227,42 +227,24 @@ fn sign(p: &Params) -> Vec<Contour> {
     let b = p.get("border");
     let bw = p.get("border width");
     if b > 0.0 && bw > 0.0 {
-        // Border ring cut as a thin slot band with 4 bridges so the centre stays attached.
+        // Border band cut as 4 pieces: outer border minus (inner border ∪ bridge strips), so the
+        // centre of the sign stays attached through the bridges.
         let outer = Contour::rounded_rect(v2(b, b), v2(w - b, h - b), (r - b).max(0.0));
         let inner = Contour::rounded_rect(v2(b + bw, b + bw), v2(w - b - bw, h - b - bw), (r - b - bw).max(0.0));
         let gap = bw * 1.5;
         let bridges = [
-            Contour::rect(v2(w / 2.0 - gap / 2.0, 0.0), v2(w / 2.0 + gap / 2.0, h)),
-            Contour::rect(v2(0.0, h / 2.0 - gap / 2.0), v2(w, h / 2.0 + gap / 2.0)),
+            Contour::rect(v2(w / 2.0 - gap / 2.0, -1.0), v2(w / 2.0 + gap / 2.0, h + 1.0)),
+            Contour::rect(v2(-1.0, h / 2.0 - gap / 2.0), v2(w + 1.0, h / 2.0 + gap / 2.0)),
         ];
-        let mut pieces = vec![outer];
-        let _ = &inner;
-        // ring = outer - inner, then minus bridges: do it piecewise.
-        let mut ring_pieces = vec![];
-        for o in pieces.drain(..) {
-            let (pos, _neg) = boolean(&o, &inner, BoolOp::Subtract);
-            ring_pieces.extend(pos);
-        }
-        // If the subtraction produced a single loop with a hole (cavalier returns the outer
-        // only), fall back to cutting the bridges out of both loops.
-        let mut loops = vec![];
-        let ring_ok = ring_pieces.len() == 1 && (ring_pieces[0].area().abs() - (Contour::rounded_rect(v2(b, b), v2(w - b, h - b), (r - b).max(0.0)).area().abs() - inner.area().abs())).abs() < 1.0;
-        if !ring_ok {
-            loops = ring_pieces;
-        } else {
-            // Split the ring band with bridges: ring - bridges = (outer - (inner ∪ bridges)).
-            let mut k = inner.clone();
-            for br in &bridges {
-                let (u, _) = boolean(&k, br, BoolOp::Union);
-                if let Some(x) = u.into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) {
-                    k = x;
-                }
+        let mut k = inner;
+        for br in &bridges {
+            let (u, _) = boolean(&k, br, BoolOp::Union);
+            if let Some(x) = u.into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) {
+                k = x;
             }
-            let outer = Contour::rounded_rect(v2(b, b), v2(w - b, h - b), (r - b).max(0.0));
-            let (pos, _) = boolean(&outer, &k, BoolOp::Subtract);
-            loops.extend(pos);
         }
-        v.extend(loops);
+        let (pos, _) = boolean(&outer, &k, BoolOp::Subtract);
+        v.extend(pos);
     }
     let hd = p.get("hole diameter");
     if hd > 0.0 {
@@ -417,6 +399,13 @@ mod tests {
                 assert!(c.closed && c.area().abs() > 0.0, "{k}");
             }
         }
+    }
+
+    #[test]
+    fn sign_border_has_four_pieces() {
+        let cs = generate("Sign", &defaults("Sign"), V2::ZERO);
+        // plate + 4 border pieces + 2 mounting holes
+        assert_eq!(cs.len(), 7, "{}", cs.len());
     }
 
     #[test]

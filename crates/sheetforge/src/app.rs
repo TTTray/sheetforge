@@ -246,6 +246,18 @@ impl App {
         app
     }
 
+    /// Block until the background font scan is done (needed before building text).
+    pub fn ensure_fonts(&mut self) {
+        if self.fonts.is_none()
+            && let Some(rx) = self.font_rx.take()
+        {
+            match rx.recv_timeout(std::time::Duration::from_secs(20)) {
+                Ok(f) => self.fonts = Some(Arc::new(f)),
+                Err(_) => self.font_rx = Some(rx),
+            }
+        }
+    }
+
     pub fn machine(&self) -> Machine {
         self.lib.machines.iter().find(|m| m.name == self.doc.machine).or(self.lib.machines.first()).cloned().unwrap_or_else(|| library::builtin_machines().remove(0))
     }
