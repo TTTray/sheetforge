@@ -307,6 +307,7 @@ impl App {
         painter.rect_filled(rect, 0.0, theme::CANVAS);
         self.draw_grid(&painter);
         self.draw_sheet(&painter);
+        self.draw_underlay(ui, &painter);
 
         // ---------------------------------------------------------------- input
         let pointer = ui.input(|i| i.pointer.hover_pos());
@@ -591,6 +592,29 @@ impl App {
         p.line_segment([o, o + vec2(40.0, 0.0)], Stroke::new(2.0, theme::ERR));
         p.line_segment([o, o + vec2(0.0, -40.0)], Stroke::new(2.0, theme::OK));
         p.circle_filled(o, 3.0, theme::TEXT);
+    }
+
+    fn draw_underlay(&mut self, ui: &egui::Ui, p: &egui::Painter) {
+        let Some(u) = self.doc.underlay.clone() else { return };
+        if !u.visible {
+            return;
+        }
+        if self.underlay_tex.as_ref().is_none_or(|t| t.0 != u.path) {
+            self.underlay_tex = None;
+            if let Ok(img) = image::open(&u.path) {
+                let img = img.to_rgba8();
+                let size = [img.width() as usize, img.height() as usize];
+                let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                let tex = ui.ctx().load_texture("underlay", ci, egui::TextureOptions::LINEAR);
+                self.underlay_tex = Some((u.path.clone(), tex, size));
+            }
+        }
+        let Some((_, tex, size)) = &self.underlay_tex else { return };
+        let h = u.width * size[1] as f64 / size[0].max(1) as f64;
+        let r = Rect::from_two_pos(self.view.w2s(u.pos), self.view.w2s(u.pos + v2(u.width, h)));
+        let alpha = (u.opacity.clamp(0.05, 1.0) * 255.0) as u8;
+        p.image(tex.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::from_white_alpha(alpha));
+        p.rect_stroke(r, 0.0, Stroke::new(1.0, theme::BLUE.gamma_multiply(0.5)), egui::StrokeKind::Middle);
     }
 
     fn draw_sheet(&self, p: &egui::Painter) {

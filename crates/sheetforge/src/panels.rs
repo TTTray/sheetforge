@@ -406,6 +406,37 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     });
+    if let Some(mut ul) = app.doc.underlay.clone() {
+        ui.add_space(8.0);
+        section_label(ui, "Reference image");
+        ui.label(RichText::new(std::path::Path::new(&ul.path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).small().color(theme::TEXT_DIM));
+        egui::Grid::new("underlay").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Show");
+            ui.checkbox(&mut ul.visible, "");
+            ui.end_row();
+            ui.label("Width");
+            len_edit(ui, "", &mut ul.width, u);
+            ui.end_row();
+            ui.label("X / Y");
+            ui.horizontal(|ui| {
+                len_edit(ui, "", &mut ul.pos.x, u);
+                len_edit(ui, "", &mut ul.pos.y, u);
+            });
+            ui.end_row();
+            ui.label("Opacity");
+            ui.add(egui::Slider::new(&mut ul.opacity, 0.05..=1.0));
+            ui.end_row();
+        });
+        let mut remove = false;
+        ui.horizontal(|ui| {
+            if ui.button("Trace it…").on_hover_text("Open the image-to-paths tools on this picture").clicked() {
+                app.dialogs.open_trace(std::path::Path::new(&ul.path));
+            }
+            remove = ui.button("Remove").clicked();
+        });
+        ui.label(RichText::new("Trace by hand with Points, Polyline or a Sketch; the picture is never cut or exported.").small().color(theme::TEXT_DIM));
+        app.doc.underlay = if remove { None } else { Some(ul) };
+    }
     // Weight & cost estimate.
     let area_mm2: f64 = app.doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| c.closed).map(|c| c.area()).sum::<f64>().abs();
     let density = match app.doc.sheet.material.as_str() {

@@ -6,7 +6,7 @@ use crate::theme;
 use egui::RichText;
 use sheetforge_core::generators::{self, Params};
 use sheetforge_core::geom::{Contour, V2, Xform, v2};
-use sheetforge_core::import::{self, TraceOpts};
+use sheetforge_core::import;
 use sheetforge_core::nest::{self, NestOpts};
 use sheetforge_core::{Id, Units};
 use std::path::{Path, PathBuf};
@@ -15,12 +15,14 @@ pub struct TraceState {
     pub halftone: bool,
     pub ht: import::HalftoneOpts,
     pub path: PathBuf,
-    pub image: Option<image::RgbaImage>,
+    pub image: Option<std::sync::Arc<image::RgbaImage>>,
     pub texture: Option<egui::TextureHandle>,
-    pub opts: TraceOpts,
+    pub ro: sheetforge_core::raster::RasterOpts,
     pub result: Option<import::Imported>,
     pub error: Option<String>,
     pub dirty: bool,
+    /// Background trace in progress: (receiver, started at, the options it runs with).
+    pub job: Option<(std::sync::mpsc::Receiver<Result<import::Imported, String>>, std::time::Instant, sheetforge_core::raster::RasterOpts)>,
 }
 
 pub struct GeneratorState {
@@ -177,9 +179,9 @@ impl Default for Dialogs {
 
 impl Dialogs {
     pub fn open_trace(&mut self, p: &Path) {
-        let mut st = TraceState { halftone: false, ht: Default::default(), path: p.to_path_buf(), image: None, texture: None, opts: TraceOpts::default(), result: None, error: None, dirty: true };
+        let mut st = TraceState { halftone: false, ht: Default::default(), path: p.to_path_buf(), image: None, texture: None, ro: Default::default(), result: None, error: None, dirty: true, job: None };
         match import::load_image(p) {
-            Ok(img) => st.image = Some(img),
+            Ok(img) => st.image = Some(std::sync::Arc::new(img)),
             Err(e) => st.error = Some(e),
         }
         self.trace = Some(st);
@@ -615,36 +617,74 @@ fn gcode_window(app: &mut App, ctx: &egui::Context) {
 }
 
 fn trace_window(app: &mut App, ctx: &egui::Context) {
+    use sheetforge_core::raster::{TraceMode, TraceQuality};
     let Some(st) = &mut app.dialogs.trace else { return };
     let mut open = true;
     let mut add: Option<import::Imported> = None;
+    let mut underlay = false;
     let u = app.doc.units;
-    egui::Window::new("Trace image").open(&mut open).default_size([560.0, 520.0]).show(ctx, |ui| {
+    // Collect a finished background trace.
+    if let Some((rx, _, ro)) = &st.job
+        && let Ok(r) = rx.try_recv()
+    {
+        match r {
+            Ok(imp) => {
+                st.result = Some(imp);
+                st.error = None;
+            }
+            Err(e) => st.error = Some(e),
+        }
+        st.dirty = st.ro != *ro;
+        st.job = None;
+    }
+    if st.job.is_some() {
+        ctx.request_repaint_after(std::time::Duration::from_millis(100));
+    }
+    egui::Window::new("Image to paths").open(&mut open).default_size([640.0, 560.0]).show(ctx, |ui| {
         ui.label(RichText::new(st.path.display().to_string()).small().color(theme::TEXT_DIM));
         if let Some(e) = &st.error {
             ui.label(RichText::new(e).color(theme::ERR));
         }
-        let Some(img) = &st.image else { return };
+        let Some(img) = st.image.clone() else { return };
         if st.texture.is_none() {
             let size = [img.width() as usize, img.height() as usize];
             let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
             st.texture = Some(ui.ctx().load_texture("trace", ci, egui::TextureOptions::LINEAR));
         }
-        ui.horizontal(|ui| {
-            if ui.selectable_label(!st.halftone, "Outline trace").clicked() {
-                st.halftone = false;
-                st.dirty = true;
-                st.result = None;
-            }
-            if ui.selectable_label(st.halftone, "Halftone (dots)").on_hover_text("Holes sized by darkness — portraits, photos, gradients").clicked() {
-                st.halftone = true;
-                st.dirty = true;
-                st.result = None;
+        // Mode picker.
+        ui.horizontal_wrapped(|ui| {
+            let modes = [
+                (Some(TraceMode::Outline), "Outline", "Filled shapes (what plasma cuts out)"),
+                (Some(TraceMode::Posterize), "Posterize", "Several darkness levels, one layer each — stacked multi-layer art"),
+                (Some(TraceMode::Centerline), "Centerline", "Single lines down the middle of strokes — etching line art"),
+                (Some(TraceMode::Edges), "Edges", "Outlines of what's in a photo (edge detection)"),
+                (None, "Halftone", "Round holes sized by darkness — photos"),
+            ];
+            for (m, label, tip) in modes {
+                let sel = match m {
+                    Some(m) => !st.halftone && st.ro.mode == m,
+                    None => st.halftone,
+                };
+                if ui.selectable_label(sel, label).on_hover_text(tip).clicked() && !sel {
+                    match m {
+                        Some(m) => {
+                            st.halftone = false;
+                            st.ro.mode = m;
+                            if m == TraceMode::Centerline || m == TraceMode::Edges {
+                                st.ro.smooth = st.ro.smooth.max(0.15);
+                            }
+                        }
+                        None => st.halftone = true,
+                    }
+                    st.result = None;
+                    st.dirty = true;
+                }
             }
         });
+        ui.separator();
         ui.horizontal(|ui| {
             ui.vertical(|ui| {
-                ui.set_width(230.0);
+                ui.set_width(250.0);
                 let mut changed = false;
                 if st.halftone {
                     let o = &mut st.ht;
@@ -674,56 +714,100 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
                         ui.label(RichText::new("Max hole leaves almost no web between dots.").color(theme::WARN).small());
                     }
                     if changed || st.result.is_none() {
-                        st.result = Some(import::halftone(img, &st.ht));
+                        st.result = Some(import::halftone(&img, &st.ht));
                         st.dirty = false;
                     }
-                    if let Some(r) = &st.result {
-                        ui.label(format!("{} holes", r.layers.first().map(|l| l.1.len()).unwrap_or(0)));
-                        if ui.add(egui::Button::new(RichText::new("Add to drawing").strong())).clicked() {
-                            add = st.result.take();
+                } else {
+                    let o = &mut st.ro;
+                    ui.horizontal(|ui| {
+                        ui.label("Quality");
+                        for (q, n, tip) in [
+                            (TraceQuality::Fast, "Fast", "As is — quick look"),
+                            (TraceQuality::Fine, "Fine", "2× upscale + smoothing (slower, smoother)"),
+                            (TraceQuality::Max, "Max", "3× upscale + more smoothing (slowest, smoothest curves)"),
+                        ] {
+                            changed |= ui.selectable_value(&mut o.quality, q, n).on_hover_text(tip).changed();
                         }
-                    }
-                    return;
-                }
-                ui.label("Threshold");
-                changed |= ui.add(egui::Slider::new(&mut st.opts.threshold, 1..=254)).changed();
-                changed |= ui.checkbox(&mut st.opts.adaptive, "Adaptive (uneven lighting)").changed();
-                changed |= ui.checkbox(&mut st.opts.invert, "Invert (cut the light parts)").changed();
-                ui.label("Remove specks smaller than");
-                changed |= ui.add(egui::Slider::new(&mut st.opts.speckle, 1..=100).suffix(" px")).changed();
-                ui.label("Smoothness");
-                changed |= ui.add(egui::Slider::new(&mut st.opts.corner, 10..=180).suffix("°")).changed();
-                ui.horizontal(|ui| {
-                    ui.label("Width");
-                    changed |= len_edit(ui, "", &mut st.opts.width_mm, u).changed();
-                });
-                let h = st.opts.width_mm * img.height() as f64 / img.width() as f64;
-                ui.label(RichText::new(format!("Height {} {}", u.fmt(h), u.suffix())).color(theme::TEXT_DIM));
-                if changed {
-                    st.dirty = true;
-                }
-                if ui.button("Trace").clicked() || (st.dirty && st.result.is_none()) {
-                    match import::trace_image(img, &st.opts) {
-                        Ok(r) => {
-                            st.result = Some(r);
-                            st.error = None;
+                    });
+                    egui::Grid::new("tr").num_columns(2).show(ui, |ui| {
+                        if o.mode == TraceMode::Edges {
+                            ui.label("Edge sensitivity");
+                            changed |= ui.add(egui::Slider::new(&mut o.edge, 1..=100)).changed();
+                            ui.end_row();
+                        } else if o.mode == TraceMode::Posterize {
+                            ui.label("Levels");
+                            changed |= ui.add(egui::Slider::new(&mut o.levels, 2..=6)).changed();
+                            ui.end_row();
+                        } else {
+                            ui.label("Threshold");
+                            changed |= ui.add(egui::Slider::new(&mut o.threshold, 1..=254)).changed();
+                            ui.end_row();
                         }
-                        Err(e) => st.error = Some(e),
+                        ui.label("Ignore specks under");
+                        changed |= ui.add(egui::Slider::new(&mut o.speckle, 1..=100).suffix(" px")).changed();
+                        ui.end_row();
+                        if matches!(o.mode, TraceMode::Outline | TraceMode::Posterize) {
+                            ui.label("Corner smoothness");
+                            changed |= ui.add(egui::Slider::new(&mut o.corner, 10..=180).suffix("°")).changed();
+                            ui.end_row();
+                        }
+                        ui.label("Path smoothing");
+                        changed |= len_edit(ui, "", &mut o.smooth, u).on_hover_text("Re-fit tolerance: bigger = smoother paths and shorter G-code").changed();
+                        ui.end_row();
+                        ui.label("Width");
+                        changed |= len_edit(ui, "", &mut o.width_mm, u).changed();
+                        ui.end_row();
+                    });
+                    if o.mode == TraceMode::Outline {
+                        changed |= ui.checkbox(&mut o.adaptive, "Adaptive (uneven lighting)").changed();
                     }
-                    st.dirty = false;
+                    changed |= ui.checkbox(&mut o.invert, "Invert (light parts are metal)").changed();
+                    let h = o.width_mm * img.height() as f64 / img.width() as f64;
+                    ui.label(RichText::new(format!("Height {} {}", u.fmt(h), u.suffix())).color(theme::TEXT_DIM));
+                    if changed {
+                        st.dirty = true;
+                    }
+                    // Fast quality re-traces as you move sliders; Fine/Max wait for the button.
+                    let auto = o.quality == TraceQuality::Fast && st.dirty;
+                    let busy = st.job.is_some();
+                    ui.horizontal(|ui| {
+                        let go = ui.add_enabled(!busy, egui::Button::new(RichText::new(if st.result.is_none() { "Trace" } else { "Re-trace" }).strong())).clicked();
+                        if (go || auto || st.result.is_none()) && !busy && (st.dirty || go) {
+                            let (tx, rx) = std::sync::mpsc::channel();
+                            let ro = st.ro;
+                            let im = img.clone();
+                            let c = ui.ctx().clone();
+                            std::thread::spawn(move || {
+                                let _ = tx.send(sheetforge_core::raster::trace(&im, &ro));
+                                c.request_repaint();
+                            });
+                            st.job = Some((rx, std::time::Instant::now(), ro));
+                            st.dirty = false;
+                        }
+                        if let Some((_, t0, _)) = &st.job {
+                            ui.spinner();
+                            ui.label(format!("Tracing… {:.1}s", t0.elapsed().as_secs_f32()));
+                        }
+                    });
+                    if st.dirty && st.result.is_some() && st.job.is_none() {
+                        ui.label(RichText::new("Settings changed — press Re-trace").color(theme::WARN).small());
+                    }
                 }
                 if let Some(r) = &st.result {
-                    ui.label(format!("{} shapes", r.count()));
-                    if st.dirty {
-                        ui.label(RichText::new("Settings changed — press Trace").color(theme::WARN).small());
-                    }
-                    if ui.add(egui::Button::new(RichText::new("Add to drawing").strong())).clicked() {
+                    let n = r.count();
+                    let layers = r.layers.len();
+                    ui.label(format!("{n} paths{}", if layers > 1 { format!(" on {layers} layers") } else { String::new() }));
+                    if ui.add_enabled(st.job.is_none(), egui::Button::new(RichText::new("Add to drawing").strong())).clicked() {
                         add = st.result.take();
                     }
                 }
+                ui.separator();
+                if ui.button("Use as reference image").on_hover_text("Put the picture behind the drawing (no tracing) and trace it by hand with Points, Polyline or Sketch").clicked() {
+                    underlay = true;
+                }
             });
             ui.vertical(|ui| {
-                let avail = egui::vec2(300.0, 300.0);
+                let avail = egui::vec2(340.0, 340.0);
                 let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
                 ui.painter().rect_filled(rect, 4.0, egui::Color32::WHITE);
                 let aspect = img.height() as f32 / img.width() as f32;
@@ -733,25 +817,34 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
                     ui.painter().image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::from_white_alpha(70));
                 }
                 if let Some(res) = &st.result {
-                    let bb = res.bbox();
-                    let wmm = if st.halftone { st.ht.width_mm } else { st.opts.width_mm };
+                    let wmm = if st.halftone { st.ht.width_mm } else { st.ro.width_mm };
                     let full_h = wmm * aspect as f64;
                     let sx = w as f64 / wmm;
-                    let _ = bb;
-                    for (_, cs) in &res.layers {
+                    let colors = [theme::ORANGE, theme::BLUE, theme::OK, theme::PURPLE, theme::WARN, theme::ERR];
+                    for (li, (_, cs)) in res.layers.iter().enumerate() {
                         for c in cs {
-                            let pts: Vec<egui::Pos2> = c.flatten(0.5).iter().map(|p| egui::pos2(r.min.x + (p.x * sx) as f32, r.min.y + ((full_h - p.y) * sx) as f32)).collect();
-                            ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.2, theme::ORANGE)));
+                            let pts: Vec<egui::Pos2> = c.flatten(0.3).iter().map(|p| egui::pos2(r.min.x + (p.x * sx) as f32, r.min.y + ((full_h - p.y) * sx) as f32)).collect();
+                            ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.2, colors[li % colors.len()])));
                         }
                     }
                 }
             });
         });
     });
+    if underlay {
+        let wmm = app.dialogs.trace.as_ref().map(|t| if t.halftone { t.ht.width_mm } else { t.ro.width_mm }).unwrap_or(300.0);
+        let path = app.dialogs.trace.as_ref().map(|t| t.path.display().to_string()).unwrap_or_default();
+        app.checkpoint();
+        app.doc.underlay = Some(sheetforge_core::doc::Underlay { path, pos: v2(12.7, 12.7), width: wmm, opacity: 0.5, visible: true });
+        app.dialogs.trace = None;
+        app.status("Reference image placed — trace over it with Points, Polyline or Sketch (set it up under Sheet & machine)".into());
+        app.zoom_extents();
+        return;
+    }
     if let Some(imp) = add {
         let name = app.dialogs.trace.as_ref().and_then(|t| t.path.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
         let n = app.add_imported(imp, &name, true);
-        app.status(format!("Traced {n} shapes"));
+        app.status(format!("Added {n} traced paths"));
         app.dialogs.trace = None;
         return;
     }

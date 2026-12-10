@@ -12,6 +12,7 @@ pub mod import;
 pub mod library;
 pub mod nest;
 pub mod post;
+pub mod raster;
 pub mod script;
 pub mod sketch;
 pub mod text;

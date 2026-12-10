@@ -289,6 +289,18 @@ impl Default for Sheet {
     }
 }
 
+/// A picture shown behind the drawing to trace over by hand (not cut, not exported).
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Underlay {
+    pub path: String,
+    /// Bottom-left corner, mm.
+    pub pos: V2,
+    /// Width, mm (height follows the picture).
+    pub width: f64,
+    pub opacity: f32,
+    pub visible: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Group {
     pub id: Id,
@@ -309,6 +321,8 @@ pub struct Document {
     #[serde(default)]
     pub machine: String,
     pub next_id: Id,
+    #[serde(default)]
+    pub underlay: Option<Underlay>,
 }
 
 pub const LAYER_COLORS: [[u8; 3]; 10] = [
@@ -336,6 +350,7 @@ impl Default for Document {
             operations: vec![],
             machine: String::new(),
             next_id: 1,
+            underlay: None,
         };
         d.add_layer("Cut");
         d

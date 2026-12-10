@@ -121,6 +121,7 @@ pub struct App {
     pub recent: Vec<String>,
     pub node: crate::sketch_ui::NodeState,
     pub inbox: Option<PathBuf>,
+    pub underlay_tex: Option<(String, egui::TextureHandle, [usize; 2])>,
     inbox_seen: std::collections::HashMap<PathBuf, u64>,
     last_inbox_poll: f64,
     pub sketch_edit: Option<Id>,
@@ -294,6 +295,7 @@ impl App {
             recent: vec![],
             node: Default::default(),
             inbox: Some(default_inbox()),
+            underlay_tex: None,
             inbox_seen: Default::default(),
             last_inbox_poll: 0.0,
             sketch_edit: None,
@@ -1607,6 +1609,14 @@ impl App {
                 }
                 if ui.button("Save as… (Ctrl+Shift+S)").clicked() {
                     self.save(true);
+                }
+                ui.separator();
+                if ui.button("Place reference image…").on_hover_text("A picture behind the drawing to trace over by hand").clicked()
+                    && let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_file()
+                {
+                    self.checkpoint();
+                    self.doc.underlay = Some(sheetforge_core::doc::Underlay { path: p.display().to_string(), pos: v2(12.7, 12.7), width: 12.0 * 25.4, opacity: 0.5, visible: true });
+                    self.zoom_extents();
                 }
                 ui.separator();
                 if ui.button("Export DXF…").clicked() {
