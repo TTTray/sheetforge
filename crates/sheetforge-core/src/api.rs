@@ -63,6 +63,7 @@ pub fn commands() -> Vec<CommandInfo> {
             schema: || obj(json!({"ids": {"type": "array", "items": {"type": "integer"}}, "translate": {"type": "array"}, "rotate": {"type": "number"}, "scale": {"type": "number"}, "mirror": {"type": "string"}, "move_to": {"type": "array"}}), &[]),
         },
         CommandInfo { name: "delete", description: "Delete shapes by id (ids omitted = everything).", schema: || obj(json!({"ids": {"type": "array", "items": {"type": "integer"}}}), &[]) },
+        CommandInfo { name: "remove_duplicates", description: "Delete shapes stacked exactly on top of others (common in downloaded DXFs; they'd be cut twice). ids omitted = all.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
         CommandInfo { name: "duplicate", description: "Copy shapes, offset by [dx,dy] in doc units. Returns new ids.", schema: || obj(json!({"ids": {"type": "array"}, "offset": {"type": "array"}}), &["ids"]) },
         CommandInfo { name: "boolean", description: "Union / subtract / intersect closed shapes (first id is the base).", schema: || obj(json!({"ids": {"type": "array"}, "op": {"type": "string", "enum": ["union", "subtract", "intersect"]}}), &["ids", "op"]) },
         CommandInfo { name: "offset", description: "Offset outlines by distance (doc units, positive = grow). keep=true keeps originals.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}, "keep": {"type": "boolean"}}), &["ids", "distance"]) },
@@ -349,6 +350,10 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             let ids = ids(doc, p);
             doc.remove_entities(&ids);
             Ok(json!({"deleted": ids.len()}))
+        }
+        "remove_duplicates" => {
+            let ids = ids(doc, p);
+            Ok(json!({"removed": doc.remove_duplicates(&ids)}))
         }
         "duplicate" => {
             let ids = ids(doc, p);

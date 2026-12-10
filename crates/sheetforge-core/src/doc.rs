@@ -409,6 +409,30 @@ impl Document {
             .map(|e| e.id)
             .collect()
     }
+    /// Remove entities that duplicate an earlier one (same contours within 0.01 mm). Returns how
+    /// many were removed. Downloaded DXFs often contain stacked copies that would be cut twice.
+    pub fn remove_duplicates(&mut self, ids: &[Id]) -> usize {
+        let key = |e: &Entity| -> Vec<i64> {
+            let mut k = vec![];
+            for c in &e.contours {
+                let b = c.bbox();
+                for v in [b.min.x, b.min.y, b.max.x, b.max.y, c.length(), c.area().abs()] {
+                    k.push((v * 100.0).round() as i64);
+                }
+            }
+            k
+        };
+        let mut seen = std::collections::HashSet::new();
+        let mut drop = vec![];
+        for e in self.entities.iter().filter(|e| ids.contains(&e.id)) {
+            if !seen.insert(key(e)) {
+                drop.push(e.id);
+            }
+        }
+        self.remove_entities(&drop);
+        drop.len()
+    }
+
     pub fn save_json(&self) -> String {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }

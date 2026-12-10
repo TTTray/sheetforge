@@ -1250,6 +1250,13 @@ impl App {
                         if icons::big_button(ui, Icon::Explode, "Explode", false, "Split into separate shapes").clicked() {
                             self.explode_selection();
                         }
+                        if icons::big_button(ui, Icon::Check, "Dedupe", false, "Remove shapes stacked on top of identical ones (they'd be cut twice)").clicked() {
+                            let ids = self.sel.clone();
+                            self.checkpoint();
+                            let n = self.doc.remove_duplicates(&ids);
+                            self.sel.retain(|id| self.doc.entity(*id).is_some());
+                            self.status(format!("Removed {n} duplicate shape(s)"));
+                        }
                         if icons::big_button(ui, Icon::Offset, "Plate", false, "Backing plate: one solid outline around the selected art").clicked() {
                             self.dialogs.plate_open = true;
                         }

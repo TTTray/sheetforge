@@ -702,8 +702,11 @@ impl Ctx<'_> {
                 let next = path.seg(i);
                 let t0 = prev.tangent(1.0);
                 let t1 = next.tangent(0.0);
-                let turn = t0.cross(t1).atan2(t0.dot(t1)).abs();
-                if turn > 0.5 {
+                let signed = t0.cross(t1).atan2(t0.dot(t1));
+                let turn = signed.abs();
+                // Only corners that open into the scrap (turning away from the scrap side):
+                // there the lead has room. Inside corners would pinch it.
+                if turn > 0.5 && signed * self.side() < 0.0 {
                     let score = path.verts[i].p.dist(cursor) - turn * 1.0;
                     if best.is_none_or(|b| score < b.1) {
                         best = Some((i, score));
@@ -745,6 +748,26 @@ impl Ctx<'_> {
         }
     }
 
+    /// Does a lead move stay in scrap? Samples it (excluding the end that touches the profile).
+    fn lead_clear(&self, seg: &Seg, kind: CutKind, item: &Item) -> bool {
+        let half = self.op.tool.kerf * 0.5;
+        for k in 1..8 {
+            let t = k as f64 / 8.0;
+            let q = seg.at(t);
+            // Points right next to the profile are fine (that's where the lead joins it).
+            let near_edge = item.contour.distance(q) < half * 1.2;
+            let ok = match kind {
+                CutKind::Hole => point_in_poly(&item.poly, q) || near_edge,
+                CutKind::Outer => (!point_in_poly(&item.poly, q) || near_edge) && !self.inside_other(item, q),
+                CutKind::Open => true,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Would this point land on another part's material (a neighbour nested close by)?
     fn inside_other(&self, me: &Item, p: V2) -> bool {
         // Depth parity says what's material: inside an even-depth loop and not inside its holes.
@@ -770,8 +793,8 @@ impl Ctx<'_> {
         let fits = |p: &Contour, len: f64| -> bool {
             let s = p.start();
             let t = p.seg(0).tangent(0.0);
-            let (pierce, _) = lead_in_geom(lead.kind, len, lead.angle, s, t, self.side());
-            item.contour.contains(pierce) && p.distance(pierce) >= min_clear.min(len * 0.9)
+            let (pierce, m) = lead_in_geom(lead.kind, len, lead.angle, s, t, self.side());
+            point_in_poly(&item.poly, pierce) && p.distance(pierce) >= min_clear.min(len * 0.9) && self.lead_clear(&m.seg(pierce), CutKind::Hole, item)
         };
         if fits(path, lead.length) {
             return;
@@ -816,7 +839,7 @@ impl Ctx<'_> {
         let lead_in = op.lead_in;
         let centre = item.contour.centroid();
         let mut done = false;
-        if kind == CutKind::Hole && small && round && op.hole.center_pierce && item.contour.contains(centre) {
+        if kind == CutKind::Hole && small && round && op.hole.center_pierce && point_in_poly(&item.poly, centre) {
             pierce = centre;
             moves.push(Move::Line { to: s });
             done = true;
@@ -825,11 +848,13 @@ impl Ctx<'_> {
             let mut len = lead_in.length;
             for _ in 0..6 {
                 let (p, m) = lead_in_geom(lead_in.kind, len, lead_in.angle, s, t_in, self.side());
-                let ok = match kind {
-                    CutKind::Hole => item.contour.contains(p) && path.distance(p) > len * 0.3,
-                    CutKind::Outer => !item.contour.contains(p) && !self.inside_other(item, p),
-                    CutKind::Open => true,
-                };
+                let lead_clear = self.lead_clear(&m.seg(p), kind, item);
+                let ok = lead_clear
+                    && match kind {
+                        CutKind::Hole => point_in_poly(&item.poly, p) && path.distance(p) > len * 0.3,
+                        CutKind::Outer => !point_in_poly(&item.poly, p) && !self.inside_other(item, p),
+                        CutKind::Open => true,
+                    };
                 if ok {
                     pierce = p;
                     moves.push(m);
@@ -838,7 +863,7 @@ impl Ctx<'_> {
                 }
                 len *= 0.5;
             }
-            if !done && kind == CutKind::Hole && item.contour.contains(centre) {
+            if !done && kind == CutKind::Hole && point_in_poly(&item.poly, centre) {
                 pierce = centre;
                 moves.push(Move::Line { to: s });
             }
@@ -880,10 +905,11 @@ impl Ctx<'_> {
             let mut len = lo.length;
             for _ in 0..4 {
                 let (q, m) = lead_out_geom(lo.kind, len, lo.angle, end, t_out, self.side());
-                let ok = match kind {
-                    CutKind::Hole => item.contour.contains(q),
-                    _ => !item.contour.contains(q),
-                };
+                let ok = self.lead_clear(&m.seg(end), kind, item)
+                    && match kind {
+                        CutKind::Hole => point_in_poly(&item.poly, q),
+                        _ => !point_in_poly(&item.poly, q),
+                    };
                 if ok {
                     moves.push(m);
                     break;
@@ -1041,6 +1067,22 @@ mod tests {
         let c = &tp.cuts[0];
         let start = c.moves[c.profile_start - 1].to();
         assert!(start.dist(v2(60.0, 50.0)) < 2.0, "{start:?}");
+    }
+
+    #[test]
+    fn leads_avoid_inside_corners() {
+        // An L-shaped plate: leads must stay entirely outside it.
+        let l = Contour::polyline(&[v2(0.0, 0.0), v2(100.0, 0.0), v2(100.0, 30.0), v2(30.0, 30.0), v2(30.0, 100.0), v2(0.0, 100.0)], true);
+        let d = doc_with(vec![l.clone()]);
+        let tp = generate(&d);
+        let c = &tp.cuts[0];
+        let segs = c.segs();
+        for s in segs[..c.profile_start].iter().chain(segs[c.profile_end..].iter()) {
+            for k in 0..=10 {
+                let q = s.at(k as f64 / 10.0);
+                assert!(!l.contains(q) || l.distance(q) < 1.0, "lead point {q:?} inside the part");
+            }
+        }
     }
 
     #[test]
