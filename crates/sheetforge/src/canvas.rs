@@ -109,6 +109,13 @@ impl Tool {
     }
 }
 
+/// Selection transform handles: 0..8 = corners/edges going round from bottom-left, Rotate = knob.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Handle {
+    Scale(u8),
+    Rotate,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SnapKind {
     Grid,
@@ -121,6 +128,8 @@ pub enum SnapKind {
 pub struct Interaction {
     pub pts: Vec<V2>,
     pub drag_move: Option<(V2, V2)>,
+    /// Active handle drag: (handle, bbox at start, current transform).
+    pub handle: Option<(Handle, BBox, Xform)>,
     pub box_start: Option<Pos2>,
     pub measure: Option<(V2, V2)>,
     pub hover: Option<Id>,
@@ -269,7 +278,7 @@ impl App {
 
         // Hover pick.
         self.ix.hover = None;
-        if hovering && !panning && self.ix.box_start.is_none() && self.ix.drag_move.is_none() {
+        if hovering && !panning && self.ix.box_start.is_none() && self.ix.drag_move.is_none() && self.ix.handle.is_none() {
             if let Some(p) = pointer {
                 self.ix.hover = self.pick(p, 7.0);
             }
@@ -285,6 +294,19 @@ impl App {
             }
             resp.context_menu(|ui| self.context_menu(ui));
         }
+        if self.tool == Tool::Select
+            && let Some(p) = pointer
+            && let Some((h, _)) = self.ix.handle.map(|h| (h.0, ())).or_else(|| self.handle_at(p).map(|x| (x.0, ())))
+        {
+            let icon = match h {
+                Handle::Rotate => egui::CursorIcon::Alias,
+                Handle::Scale(0 | 4) => egui::CursorIcon::ResizeNeSw,
+                Handle::Scale(2 | 6) => egui::CursorIcon::ResizeNwSe,
+                Handle::Scale(1 | 5) => egui::CursorIcon::ResizeVertical,
+                Handle::Scale(_) => egui::CursorIcon::ResizeHorizontal,
+            };
+            ui.ctx().set_cursor_icon(icon);
+        }
         if !panning {
             match self.tool {
                 Tool::Select => self.select_input(&resp, pointer),
@@ -294,7 +316,7 @@ impl App {
         }
 
         // ---------------------------------------------------------------- render
-        let moving = self.ix.drag_move.map(|(a, b)| Xform::translate(b - a));
+        let moving = self.ix.drag_move.map(|(a, b)| Xform::translate(b - a)).or(self.ix.handle.map(|h| h.2));
         self.draw_entities(&painter, moving.as_ref());
         if self.show_toolpath {
             self.draw_toolpath(&painter);
@@ -546,7 +568,28 @@ impl App {
         if !self.sel.is_empty() {
             let mut bb = self.doc.bbox_of(&self.sel);
             if let Some(x) = moving {
-                bb = BBox::from_pts(x.apply(bb.min), x.apply(bb.max));
+                let mut nb = BBox::EMPTY;
+                for c in [bb.min, bb.max, v2(bb.min.x, bb.max.y), v2(bb.max.x, bb.min.y)] {
+                    nb.add(x.apply(c));
+                }
+                bb = nb;
+            }
+            if !bb.is_empty() && self.tool == Tool::Select {
+                for (h, pos) in self.handle_positions(&bb) {
+                    match h {
+                        Handle::Rotate => {
+                            let top = v.w2s(v2(bb.center().x, bb.max.y)) - vec2(0.0, 4.0);
+                            p.line_segment([top, pos], Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.6)));
+                            p.circle_filled(pos, 5.0, theme::PANEL);
+                            p.circle_stroke(pos, 5.0, Stroke::new(1.5, theme::ACCENT));
+                        }
+                        Handle::Scale(_) => {
+                            let r = Rect::from_center_size(pos, vec2(8.0, 8.0));
+                            p.rect_filled(r, 1.0, theme::PANEL);
+                            p.rect_stroke(r, 1.0, Stroke::new(1.5, theme::ACCENT), egui::StrokeKind::Middle);
+                        }
+                    }
+                }
             }
             if !bb.is_empty() {
                 let r = Rect::from_two_pos(v.w2s(bb.min), v.w2s(bb.max)).expand(4.0);
@@ -554,8 +597,8 @@ impl App {
                 p.add(Shape::dashed_line(&pts, Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)), 4.0, 3.0));
                 let u = self.doc.units;
                 p.text(
-                    r.center_top() - vec2(0.0, 3.0),
-                    egui::Align2::CENTER_BOTTOM,
+                    r.center_bottom() + vec2(0.0, 8.0),
+                    egui::Align2::CENTER_TOP,
                     format!("{} × {} {}", u.fmt(bb.w()), u.fmt(bb.h()), u.suffix()),
                     egui::FontId::proportional(11.0),
                     theme::ACCENT,
@@ -885,6 +928,12 @@ impl App {
         let mods = resp.ctx.input(|i| i.modifiers);
         if resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(origin) = resp.ctx.input(|i| i.pointer.press_origin())
+            && let Some((h, bb)) = self.handle_at(origin)
+        {
+            self.ix.handle = Some((h, bb, Xform::IDENTITY));
+            self.ix.box_start = None;
+        } else if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(origin) = resp.ctx.input(|i| i.pointer.press_origin())
         {
             let hit = self.pick(origin, 7.0);
             match hit {
@@ -915,6 +964,22 @@ impl App {
             });
             let target = if mods.shift { self.constrain_axis(a, target) } else { target };
             self.ix.drag_move = Some((a, target));
+        }
+        if let Some((h, bb, _)) = self.ix.handle
+            && resp.dragged_by(egui::PointerButton::Primary)
+            && let Some(origin) = resp.ctx.input(|i| i.pointer.press_origin())
+        {
+            let start = self.view.s2w(origin);
+            let xf = self.handle_xform(h, &bb, start, self.ix.cursor);
+            self.ix.handle = Some((h, bb, xf));
+        }
+        if resp.drag_stopped()
+            && let Some((h, _, xf)) = self.ix.handle.take()
+        {
+            let ids = self.sel.clone();
+            self.checkpoint();
+            self.doc.transform_entities(&ids, &xf, self.fonts.as_deref());
+            self.status(if h == Handle::Rotate { "Rotated".into() } else { "Scaled".into() });
         }
         if resp.drag_stopped() {
             if let Some((a, b)) = self.ix.drag_move.take()
@@ -981,6 +1046,81 @@ impl App {
         }
         if resp.double_clicked() && self.sel.len() == 1 {
             self.right_tab_focus = true;
+        }
+    }
+
+    /// Screen positions of the selection handles for a world bbox.
+    pub fn handle_positions(&self, bb: &BBox) -> Vec<(Handle, Pos2)> {
+        let v = &self.view;
+        let r = Rect::from_two_pos(v.w2s(bb.min), v.w2s(bb.max)).expand(4.0);
+        let mut out = vec![
+            (Handle::Scale(0), r.left_bottom()),
+            (Handle::Scale(1), r.center_bottom()),
+            (Handle::Scale(2), r.right_bottom()),
+            (Handle::Scale(3), r.right_center()),
+            (Handle::Scale(4), r.right_top()),
+            (Handle::Scale(5), r.center_top()),
+            (Handle::Scale(6), r.left_top()),
+            (Handle::Scale(7), r.left_center()),
+        ];
+        out.push((Handle::Rotate, r.center_top() - vec2(0.0, 26.0)));
+        out
+    }
+
+    fn handle_at(&self, p: Pos2) -> Option<(Handle, BBox)> {
+        if self.sel.is_empty() {
+            return None;
+        }
+        let bb = self.doc.bbox_of(&self.sel);
+        if bb.is_empty() {
+            return None;
+        }
+        self.handle_positions(&bb).into_iter().find(|(_, q)| q.distance(p) <= 7.0).map(|(h, _)| (h, bb))
+    }
+
+    /// Transform for dragging handle `h` of `bb` to world point `cur`.
+    fn handle_xform(&self, h: Handle, bb: &BBox, start: V2, cur: V2) -> Xform {
+        match h {
+            Handle::Rotate => {
+                let c = bb.center();
+                let mut a = (cur - c).angle() - (start - c).angle();
+                if self.ctx_shift {
+                    let step = 15f64.to_radians();
+                    a = (a / step).round() * step;
+                }
+                Xform::about(c, Xform::rotate(a))
+            }
+            Handle::Scale(i) => {
+                // Anchor = the opposite handle.
+                let pick = |k: u8| match k % 8 {
+                    0 => bb.min,
+                    1 => v2(bb.center().x, bb.min.y),
+                    2 => v2(bb.max.x, bb.min.y),
+                    3 => v2(bb.max.x, bb.center().y),
+                    4 => bb.max,
+                    5 => v2(bb.center().x, bb.max.y),
+                    6 => v2(bb.min.x, bb.max.y),
+                    _ => v2(bb.min.x, bb.center().y),
+                };
+                let anchor = pick(i + 4);
+                let from = pick(i);
+                let corner = i % 2 == 0;
+                let sx = if (from.x - anchor.x).abs() > 1e-9 { (cur.x - anchor.x) / (from.x - anchor.x) } else { 1.0 };
+                let sy = if (from.y - anchor.y).abs() > 1e-9 { (cur.y - anchor.y) / (from.y - anchor.y) } else { 1.0 };
+                let (sx, sy) = if corner {
+                    if self.ctx_shift { (sx, sy) } else {
+                        let s = if sx.abs() > sy.abs() { sx } else { sy };
+                        (s, s)
+                    }
+                } else if i == 1 || i == 5 {
+                    (1.0, sy)
+                } else {
+                    (sx, 1.0)
+                };
+                let sx = if sx.abs() < 1e-3 { 1e-3 } else { sx };
+                let sy = if sy.abs() < 1e-3 { 1e-3 } else { sy };
+                Xform::about(anchor, Xform::scale(sx, sy))
+            }
         }
     }
 
