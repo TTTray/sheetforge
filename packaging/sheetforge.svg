@@ -1,15 +1,44 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
-      <stop offset="0" stop-color="#3b4252"/><stop offset="1" stop-color="#232831"/>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2f3a4a"/><stop offset="1" stop-color="#151a22"/>
     </linearGradient>
-    <linearGradient id="fl" x1="0" y1="1" x2="0" y2="0">
-      <stop offset="0" stop-color="#d08770"/><stop offset="0.6" stop-color="#ebcb8b"/><stop offset="1" stop-color="#fff4d6"/>
+    <linearGradient id="plate" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#c9d3df"/><stop offset="0.5" stop-color="#8e9aab"/><stop offset="1" stop-color="#5d687a"/>
     </linearGradient>
+    <linearGradient id="torch" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#5b6575"/><stop offset="0.45" stop-color="#dfe6ee"/><stop offset="1" stop-color="#4a5361"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.5" r="0.5">
+      <stop offset="0" stop-color="#ffffff"/><stop offset="0.25" stop-color="#bfe9ff"/><stop offset="0.6" stop-color="#ff9a3c" stop-opacity="0.75"/><stop offset="1" stop-color="#ff6a00" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%"><feGaussianBlur stdDeviation="3"/></filter>
   </defs>
-  <rect x="8" y="8" width="240" height="240" rx="48" fill="url(#bg)"/>
-  <path d="M40 178 L128 206 L216 178 L128 150 Z" fill="#4c566a" stroke="#88c0d0" stroke-width="6" stroke-linejoin="round"/>
-  <path d="M74 178 L128 195 L182 178" fill="none" stroke="#d08770" stroke-width="6" stroke-linecap="round" stroke-dasharray="2 12"/>
-  <path d="M128 40 C150 72 168 92 160 124 C156 142 142 152 128 154 C112 152 98 140 96 122 C94 104 106 92 112 80 C114 96 120 104 128 106 C126 86 124 62 128 40 Z" fill="url(#fl)"/>
-  <rect x="120" y="150" width="16" height="10" rx="3" fill="#88c0d0"/>
+  <rect x="8" y="8" width="240" height="240" rx="52" fill="url(#bg)"/>
+  <rect x="8.5" y="8.5" width="239" height="239" rx="51.5" fill="none" stroke="#ffffff" stroke-opacity="0.08"/>
+  <!-- steel plate with a part being cut out of it -->
+  <rect x="34" y="96" width="188" height="128" rx="14" fill="url(#plate)"/>
+  <!-- finished kerf (dark) and the hot fresh kerf (glowing) forming a gear-like part -->
+  <path d="M62 196 L62 140 Q62 124 78 124 L118 124" fill="none" stroke="#1b2029" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M118 124 L146 124" fill="none" stroke="#ff8a2a" stroke-width="7" stroke-linecap="round" filter="url(#soft)"/>
+  <path d="M118 124 L146 124" fill="none" stroke="#ffd08a" stroke-width="4" stroke-linecap="round"/>
+  <path d="M62 196 L194 196 L194 160" fill="none" stroke="#1b2029" stroke-width="7" stroke-linecap="round" stroke-linejoin="round" stroke-dasharray="1 0"/>
+  <circle cx="100" cy="164" r="13" fill="#1b2029"/>
+  <circle cx="150" cy="168" r="8" fill="#1b2029"/>
+  <!-- arc glow at the cut head -->
+  <circle cx="150" cy="124" r="34" fill="url(#glow)"/>
+  <!-- sparks -->
+  <g stroke-linecap="round" stroke-width="3.2">
+    <line x1="156" y1="130" x2="184" y2="150" stroke="#ffb347"/>
+    <line x1="158" y1="128" x2="196" y2="136" stroke="#ffd27a"/>
+    <line x1="152" y1="132" x2="168" y2="164" stroke="#ff8a2a"/>
+    <line x1="160" y1="126" x2="190" y2="120" stroke="#ffe3a8"/>
+    <line x1="146" y1="133" x2="140" y2="158" stroke="#ff9a3c"/>
+  </g>
+  <!-- torch -->
+  <path d="M132 30 L168 30 L166 82 L134 82 Z" fill="url(#torch)"/>
+  <rect x="128" y="24" width="44" height="12" rx="4" fill="#88c0d0"/>
+  <path d="M136 82 L164 82 L155 108 L145 108 Z" fill="#c08a52"/>
+  <path d="M145 108 L155 108 L152 114 L148 114 Z" fill="#7a5532"/>
+  <path d="M146 114 L154 114 L151 122 L149 122 Z" fill="#e6f7ff"/>
 </svg>

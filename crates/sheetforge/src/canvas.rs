@@ -555,7 +555,12 @@ impl App {
     }
 
     pub fn zoom_extents(&mut self) {
-        let bb = self.doc.bbox();
+        let mut bb = self.doc.bbox();
+        if self.doc.sheet_count > 1 && !bb.is_empty() {
+            // Show every sheet of a multi-sheet job.
+            let n = self.doc.sheet_count - 1;
+            bb = bb.union(&BBox::from_pts(V2::ZERO, self.doc.sheet_origin(n) + v2(self.doc.sheet.w, self.doc.sheet.h)));
+        }
         if bb.is_empty() {
             self.zoom_sheet();
         } else {

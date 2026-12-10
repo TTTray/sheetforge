@@ -22,6 +22,12 @@ package() {
   install -Dm755 target/release/sheetforge-mcp "$pkgdir/usr/bin/sheetforge-mcp"
   install -Dm644 packaging/sheetforge.desktop "$pkgdir/usr/share/applications/sheetforge.desktop"
   install -Dm644 packaging/sheetforge.svg "$pkgdir/usr/share/icons/hicolor/scalable/apps/sheetforge.svg"
+  install -Dm644 packaging/icons/16.png "$pkgdir/usr/share/icons/hicolor/16x16/apps/sheetforge.png"
+  install -Dm644 packaging/icons/32.png "$pkgdir/usr/share/icons/hicolor/32x32/apps/sheetforge.png"
+  install -Dm644 packaging/icons/48.png "$pkgdir/usr/share/icons/hicolor/48x48/apps/sheetforge.png"
+  install -Dm644 packaging/icons/64.png "$pkgdir/usr/share/icons/hicolor/64x64/apps/sheetforge.png"
+  install -Dm644 packaging/icons/128.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/sheetforge.png"
+  install -Dm644 packaging/icons/512.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/sheetforge.png"
   install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
   install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
 }

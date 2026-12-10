@@ -1,49 +1,106 @@
-# SheetForge
+<p align="center">
+  <img src="docs/images/icon-128.png" width="112" alt="SheetForge icon">
+</p>
 
-**Free, open-source 2D CAD/CAM for CNC plasma tables.** Draw or import your art, set up the cut, simulate it, and post G-code for your table. Think SheetCAM, but free, fast, and friendly.
+<h1 align="center">SheetForge</h1>
 
-> ⚠️ Early development. Always test new programs on scrap before cutting real parts.
+<p align="center">
+  <b>Free, open-source 2D CAD/CAM for CNC plasma tables.</b><br>
+  Draw it, trace it, nest it, simulate it, and cut it. Think SheetCAM, but free, fast and friendly.
+</p>
 
-![A nested job: traced sign, mandala, gears, flanges, brackets and gussets on a 48 × 30 sheet](docs/images/job.png)
+<p align="center">
+  <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-b7410e?logo=rust">
+  <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-4c566a">
+  <img alt="Posts" src="https://img.shields.io/badge/posts-FireControl%20%7C%20LinuxCNC%20%7C%20GRBL-d08770">
+  <img alt="MCP" src="https://img.shields.io/badge/AI-MCP%20server-88c0d0">
+  <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-a3be8c">
+</p>
 
-| Metal preview | Simulation |
-|---|---|
-| ![Metal preview](docs/images/metal-preview.png) | ![Simulation](docs/images/simulation.png) |
+![A full job: a traced sign, a mandala, gears, flanges, brackets and gussets nested on a 48 × 30 sheet with toolpaths](docs/images/job.png)
 
-![FireControl G-code](docs/images/gcode.png)
+> ⚠️ **Early development.** Air-cut new programs (**Save dry run**) and test on scrap before cutting real parts.
+
+## Why SheetForge
+
+- **One small native app.** No cloud, no account, no subscription. It opens in about a second and runs fine on an old shop PC.
+- **Made for plasma.** Kerf compensation, lead-ins that stay in the scrap, inside-first cut order, small-hole handling and THC control are automatic, not afterthoughts.
+- **From any picture.** Turn a photo or drawing into clean cut paths, then fix it with real CAD tools.
+- **Not locked to one table.** Ships with a Langmuir FireControl post that follows Langmuir's guide, and editable templates for LinuxCNC, GRBL or a home-built table.
 
 ## How it works
 
-1. **Get art in:** import DXF/SVG, trace a PNG/JPG photo, draw it, or generate a part.
-2. **Make it cuttable:** join, weld, bridge, and run the design check.
-3. **Set up the cut:** pick a cut chart entry; kerf compensation, leads, hole size groups and cut order are automatic.
-4. **Nest and simulate:** pack parts onto one or more sheets and watch the torch path.
-5. **Post:** save `.nc` for your table (Langmuir FireControl, LinuxCNC, GRBL, or your own template).
+| | Step | What happens |
+|---|---|---|
+| 1 | **Get art in** | Import DXF or SVG, trace a PNG/JPG, draw with CAD tools, or generate a part (gear, flange, sign…). Fusion and SolidCraft can send parts with one click. |
+| 2 | **Make it cuttable** | Join open paths, weld overlapping letters, add bridges to letter centres, or wrap art in a backing plate. **Check** flags anything that won't cut well. |
+| 3 | **Set up the cut** | Pick a cut chart entry (e.g. *CUT60 · 16 ga mild steel*). Kerf offset, leads, cut side and order are worked out for you. |
+| 4 | **Nest & simulate** | Pack parts onto one or more sheets, preview the finished metal, and watch the torch run with a time estimate. |
+| 5 | **Post & cut** | Save `.nc` for your controller. Multi-sheet jobs give one program per sheet. |
+
+## Screenshots
+
+| Pictures to paths | Constraint sketches |
+|---|---|
+| ![Image to paths window tracing a mountain sign](docs/images/image-to-paths.png) | ![A sketch with fillets, dimensions and constraints](docs/images/sketch.png) |
+| **Multi-sheet nesting** | **Small holes, never silently dropped** |
+| ![Forty gussets interlocked in pairs across two sheets](docs/images/multi-sheet-nesting.png) | ![The adjusted-cuts report listing drill marks and hole size groups](docs/images/small-holes.png) |
+| **Metal preview** | **Simulation** |
+| ![Parts shown as solid steel](docs/images/metal-preview.png) | ![Torch simulation mid-run](docs/images/simulation.png) |
+
+![FireControl G-code with IHS probing, THC on/off and the program-speed line](docs/images/gcode.png)
 
 ## Features
 
-- **Import:** DXF (lines, arcs, polylines with bulges, splines, ellipses, blocks; repairs sloppy files), SVG (with text), raster images (PNG/JPG to paths: outline, posterize into layers, centerline for line art, edge detection or halftone, with Fast/Fine/Max quality; or place one as a reference image to trace over), and existing G-code for preview.
-- **Draw:** line, polyline, rectangle (rounded), circle, arc, polygon, star, slot, ellipse, and text from any system font. Snapping (end/mid/centre/grid) and exact-size entry.
-- **Points and sketches:** Torchmate-style node editing on any shape (drag points, bend segments into arcs, add or delete points, exact X/Y, per-corner fillet and chamfer), CAD-style trim, plus Fusion-style constraint sketches: horizontal, vertical, parallel, perpendicular, tangent, equal, coincident, midpoint and fix constraints, and length, radius, distance and angle dimensions, with a live degrees-of-freedom count. Sketch fillet, mirror (symmetric copies) and offset; near-level lines snap to H/V as you draw.
-- **Edit:** drag handles to scale and rotate, plus move, mirror, grid and circular arrays, offset, booleans (union/subtract/intersect), fillet and chamfer corners, simplify dense art, join open paths, explode, group, a right-click menu, stencil bridges for floating letter centres, and **backing plates** (wrap art in one solid outline).
-- **Text:** any system font, multi-line, and **bent around an arc** (over or under) for round signs and seals.
-- **Make:** parametric generators for flanges, gussets, brackets, involute gears, sprockets, signs with borders, mandala art, bolt circles, and kerf test coupons.
-- **CAM:** auto inside/outside detection by nesting depth, kerf compensation that keeps true arcs, arc and line leads that never pierce into a neighboring part, overcut, inside-first ordering (islands before the holes that free them), optimized (2-opt) cut order, small-hole slowdown with THC-off and centre pierce, drill marks or skip for holes too small to cut, **micro-joint tabs**, **common-line cutting** (shared edges cut once), and etch/mark operations.
-- **Shop tools:** a design check (open paths, sub-kerf features, holes smaller than the thickness, pieces that will drop out, off-bed shapes), a kerf calibration wizard, and a printable HTML job sheet.
-- **Scripting:** a built-in Rhai console for generative art (sunflower spirals, sunbursts, halftones, rose curves, text rings) with examples. Agents can run scripts over MCP too.
-- **Pattern fill:** fill any shape with circles, hexagons, squares, diamonds or slots, keeping a web from the edges and existing holes. Speaker grilles in one click.
-- **Weld:** merge overlapping script letters or layered art into clean outlines.
-- **Start points:** click where each part's cut should start (pierce).
-- **Nesting:** true-shape raster nesting with rotations; small parts drop into the holes of big ones; several part orders tried and the best kept; awkward identical parts interlocked in pairs; nests around parts already placed; quantities and fill; **multi-sheet jobs** (overflow onto sheet 2, 3, …, one program per sheet); **remnant library** (save the leftover strip or a stepped outline, then cut the next job from it).
-- **Simulation:** animated torch with time estimates, pierce count, and cut length.
-- **Post-processors:** editable TOML templates. Ships with:
-  - **Langmuir FireControl** (CrossFire / PRO / XR): IHS probing, H0/H1 THC control, `(PS…)` program-speed line, half-circle splitting, 4-decimal rounding, all per Langmuir's post guide.
-  - LinuxCNC QtPlasmaC, GRBL (no Z), and a generic Z + G31 template for home-built tables.
-- **Machine profiles and cut charts:** PrimeWeld CUT60 and generic 45 A starter charts, all editable.
-- **CAD integrations:** a **SolidCraft plugin** (flat patterns, sketches, top views) and a **Fusion add-in** (sketches, flat patterns, planar faces) send parts with one click. There's also an inbox folder SheetForge watches, and `sheetforge send file.dxf` for scripts. See [integrations/README.md](integrations/README.md).
-- **MCP server:** lets Claude or any MCP client drive SheetForge, either headless or live in the running app. Agents can draw, import, trace, nest, set up cuts, post G-code, take screenshots, and even click through the UI.
+### Get your design in
+- **DXF**: lines, arcs, bulge polylines, splines, ellipses and blocks. Sloppy files are repaired, and hidden or `Defpoints` layers are skipped.
+- **SVG** (text converted to outlines) and existing **G-code** for preview.
+- **Pictures to paths**: *Outline* (silhouettes), *Posterize* (2–6 tone layers for stacked art), *Centerline* (pen drawings to single etch lines), *Edges* (photos) and *Halftone* (hole grids). Fast/Fine/Max quality, adaptive threshold, and **Main piece only** to drop wall texture and fall-out bits from photos of metal art. Or place a picture underneath as a reference to trace by hand.
+- **CAD hand-off**: a **SolidCraft plugin** (flat patterns, sketches, top views), a **Fusion add-in**, a watched inbox folder, and `sheetforge send part.dxf`. See [integrations](integrations/README.md).
 
-## Build
+### Draw and edit
+- Line, polyline, rectangle, circle, arc, polygon, star, slot, ellipse, and **text in any system font**, including text bent around an arc.
+- **Points mode** (Torchmate-style): drag points, bend segments into arcs, add or delete points, and fillet or chamfer single corners.
+- **Constraint sketches** (Fusion-style): H/V, parallel, perpendicular, tangent, equal, coincident, midpoint, symmetric and fix constraints, plus driving dimensions you can type as `1-1/2` or `25mm`. Sketches also do **fillet**, **mirror** and **offset**, and show a live degrees-of-freedom count.
+- Trim, join, booleans, offset, weld, arrays, **pattern fill** (grilles), **bridges**, **backing plates** and simplify.
+- **Make**: parametric flanges, gussets, brackets, involute gears, sprockets, signs, mandalas, bolt circles and kerf test coupons.
+- **Scripting**: a built-in Rhai console for generative art.
+
+### CAM that knows plasma
+- Inside/outside detection, true-arc kerf compensation, and arc or line leads that stay in scrap and never pierce a neighboring part.
+- Inside-first ordering (islands before the holes that free them) and an optimized cut order.
+- **Hole size groups**: each size range gets its own action (normal, best effort, on the line, drill mark or skip), feed %, THC off and centre pierce. Every adjusted detail is listed and ringed on the drawing.
+- **Narrow gaps** (mouth narrower than the kerf) are cut as pockets instead of gouging the part.
+- **Micro-joint tabs**, **common-line cutting** (shared edges cut once), start-point picking, and etch/mark operations.
+- A design check, a kerf calibration wizard, and a printable job sheet.
+
+### Nesting and sheets
+- True-shape nesting with rotations, parts inside the holes of other parts, and nesting around parts already placed.
+- It tries several part orders and keeps the best, and **interlocks awkward identical parts in pairs** (triangles, L-brackets).
+- Quantities, **fill the sheet**, and **multi-sheet jobs** where overflow goes to sheet 2, 3… and each sheet gets its own program.
+- **Remnant library**: save a sheet's leftover as a clean strip or a stepped outline, then nest the next job inside it.
+
+### Machines and posts
+- **Langmuir FireControl** (CrossFire, PRO, XR): IHS probing, `H0`/`H1` THC control, `(PS…)` program speed, split circles and 4-decimal output, per Langmuir's post guide.
+- LinuxCNC QtPlasmaC, GRBL, and a generic Z + `G31` template. Every post is an editable TOML template.
+- Machine profiles (bed size, probing, rapids) and cut charts, including PrimeWeld CUT60 starter values.
+
+### AI built in
+- An **MCP server** lets Claude or any MCP client drive SheetForge, either headless or live in the running app. Agents can draw, trace, sketch, nest, set up cuts, post G-code and take screenshots.
+
+## Install
+
+**Linux** (installs to `~/.local`, with menu entry and icon):
+
+```bash
+./scripts/install.sh
+```
+
+Arch users can use `packaging/PKGBUILD`.
+
+**Windows**: build on Windows with `cargo build --release`, or cross-compile from Linux with `scripts/build-windows.sh`. Either way gives `sheetforge.exe` and `sheetforge-mcp.exe`.
+
+**From source** (Rust stable):
 
 ```bash
 cargo build --release
@@ -51,30 +108,36 @@ cargo build --release
 ./target/release/sheetforge-mcp        # MCP server (stdio)
 ```
 
-Linux needs the usual X11/Wayland dev libs. Windows builds with the same commands.
+Linux needs the usual X11/Wayland development libraries.
 
-## MCP
-
-Add to your MCP client config (e.g. Claude Code):
+## AI / MCP
 
 ```bash
 claude mcp add sheetforge -- /path/to/sheetforge-mcp
 ```
 
-If the SheetForge app is running (it listens on `127.0.0.1:27879`), tools act on the open document live and you can see it happen. If the app isn't running, the MCP server works headless on its own document, and `launch_app` opens the window and hands the drawing over.
+When the app is running (it listens on `127.0.0.1:27879`, localhost only), tools act on the open document and you watch it happen. When it isn't, the server works headless, and `launch_app` opens the window with the drawing. Start the app with `--no-control` to turn the port off.
 
-The control port only listens on localhost. Start the app with `--no-control` to turn it off.
+Try asking:
+- "Trace `eagle.jpg` 24 inches wide, main piece only, and nest it on the sheet."
+- "Make 40 gussets, nest them on as many 24 × 24 sheets as needed, and save the G-code."
+- "Sketch a 6 × 3 bracket with 1/2-inch corner fillets and two 3/8 holes 1 inch from each end."
 
 ## Documentation
 
-See [docs/USER_GUIDE.md](docs/USER_GUIDE.md).
+- [User guide](docs/USER_GUIDE.md): the whole workflow, every tool, shortcuts and scripting.
+- [CAD integrations](integrations/README.md): SolidCraft plugin, Fusion add-in, inbox folder.
 
-## Layout
+## Project layout
 
-- `crates/sheetforge-core`: geometry, import/export, CAM, nesting, posts, the command API (no UI).
-- `crates/sheetforge`: the egui desktop app.
-- `crates/sheetforge-mcp`: the MCP server.
+| Path | What's there |
+|---|---|
+| `crates/sheetforge-core` | Geometry, import/export, tracing, sketch solver, CAM, nesting, posts, the command API (no UI) |
+| `crates/sheetforge` | The egui desktop app |
+| `crates/sheetforge-mcp` | The MCP server |
+| `integrations/` | SolidCraft plugin and Fusion add-in |
+| `packaging/` | Icons, desktop entry, PKGBUILD, CI workflow |
 
 ## License
 
-MIT OR Apache-2.0
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
