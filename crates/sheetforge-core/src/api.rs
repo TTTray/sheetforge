@@ -71,7 +71,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "weld", description: "Merge overlapping shapes (script text, layered art) into one clean outline set so overlaps aren't cut through.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
         CommandInfo { name: "backing_plate", description: "Make a solid plate around art: offsets the selected shapes' outlines by distance (doc units) and merges them. Great for turning letters or silhouettes into one connected piece.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}}), &["distance"]) },
         CommandInfo { name: "add_bridges", description: "Stencil bridges so islands (letter centres) stay attached. width in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "width": {"type": "number"}, "vertical": {"type": "boolean"}}), &["ids"]) },
-        CommandInfo { name: "nest", description: "True-shape nest shapes onto the sheet. spacing/margin in doc units, rotation_step degrees (0 = none).", schema: || obj(json!({"ids": {"type": "array"}, "spacing": {"type": "number"}, "margin": {"type": "number"}, "rotation_step": {"type": "number"}}), &[]) },
+        CommandInfo { name: "nest", description: "True-shape nest shapes onto the sheet. spacing/margin in doc units, rotation_step degrees (0 = none). copies = total quantity of the given shapes; fill=true adds as many copies as fit.", schema: || obj(json!({"ids": {"type": "array"}, "spacing": {"type": "number"}, "margin": {"type": "number"}, "rotation_step": {"type": "number"}, "copies": {"type": "integer"}, "fill": {"type": "boolean"}}), &[]) },
         CommandInfo { name: "list_operations", description: "List cut operations with their settings (doc units).", schema: || obj(json!({}), &[]) },
         CommandInfo {
             name: "set_operation",
@@ -532,6 +532,12 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 o.rotation_step = x;
             }
             let kerf = doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+            let copies = p.get("copies").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
+            let fill = p.get("fill").and_then(|v| v.as_bool()).unwrap_or(false);
+            if copies > 1 || fill {
+                let (r, all) = crate::nest::nest_copies(doc, &ids, kerf, &o, copies, fill);
+                return Ok(json!({"placed": r.placed.len(), "unplaced": r.unplaced.len(), "utilisation_pct": (r.utilisation * 1000.0).round() / 10.0, "ids": all}));
+            }
             let r = crate::nest::nest(doc, &ids, kerf, &o);
             for (ents, xf) in &r.placed {
                 doc.transform_entities(ents, xf, ctx.fonts);

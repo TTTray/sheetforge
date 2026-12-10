@@ -319,9 +319,73 @@ pub fn nest(doc: &Document, ids: &[Id], kerf: f64, opts: &NestOpts) -> NestResul
     res
 }
 
+/// Make `copies` of the given entities (total, including the originals) and nest them all. With
+/// `fill`, keep adding copies until the sheet is full. Returns the result and every placed id.
+pub fn nest_copies(doc: &mut Document, ids: &[Id], kerf: f64, opts: &NestOpts, copies: usize, fill: bool) -> (NestResult, Vec<Id>) {
+    let mut all: Vec<Id> = ids.to_vec();
+    let base: Vec<Id> = ids.to_vec();
+    let bb = doc.bbox_of(&base);
+    if bb.is_empty() {
+        return (NestResult::default(), all);
+    }
+    // Upper bound from area so "fill" can't run away.
+    let cap = ((doc.sheet.w * doc.sheet.h) / (bb.w() * bb.h()).max(1.0)).ceil() as usize + 1;
+    let want = if fill { cap.min(2000) } else { copies.max(1).min(5000) };
+    let mut made = 1;
+    // Add copies in batches; when filling, stop once something no longer fits.
+    let mut batch = if fill { 4 } else { want - 1 };
+    loop {
+        if made >= want {
+            break;
+        }
+        let n = batch.min(want - made);
+        for k in 0..n {
+            // Spread copies out (off the sheet) so they never overlap before nesting —
+            // stacked copies would look like one nested part.
+            let off = v2(doc.sheet.w + 50.0 + (made + k) as f64 * (bb.w() + 20.0), 0.0);
+            let new = doc.duplicate(&base, off);
+            all.extend(new);
+        }
+        made += n;
+        if !fill {
+            break;
+        }
+        let r = nest(doc, &all, kerf, opts);
+        if !r.unplaced.is_empty() || made >= want {
+            // Drop the copies that didn't fit and stop.
+            let drop: Vec<Id> = r.unplaced.concat();
+            doc.remove_entities(&drop);
+            all.retain(|i| !drop.contains(i));
+            break;
+        }
+        batch = (batch * 2).min(64);
+    }
+    let r = nest(doc, &all, kerf, opts);
+    for (ents, xf) in &r.placed {
+        doc.transform_entities(ents, xf, None);
+    }
+    (r, all)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_sheet_with_copies() {
+        let mut d = Document::default();
+        d.sheet.w = 200.0;
+        d.sheet.h = 120.0;
+        let l = d.default_layer();
+        let id = d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(40.0, 40.0))], None);
+        let (r, all) = nest_copies(&mut d, &[id], 1.5, &NestOpts { spacing: 5.0, margin: 5.0, rotation_step: 0.0, ..Default::default() }, 1, true);
+        assert!(r.unplaced.is_empty());
+        // Two rows of ~3-4 parts fit (each part needs ~47 mm with spacing, kerf and raster slack).
+        assert!(all.len() >= 6, "{}", all.len());
+        assert_eq!(d.entities.len(), all.len());
+        let (r2, all2) = nest_copies(&mut d, &[id], 1.5, &NestOpts::default(), 1, false);
+        assert!(r2.placed.len() >= 1 && !all2.is_empty());
+    }
 
     #[test]
     fn nests_squares_without_overlap() {

@@ -48,6 +48,8 @@ pub struct Dialogs {
     pub nest_open: bool,
     pub nest_opts: NestOpts,
     pub nest_report: String,
+    pub nest_copies: usize,
+    pub nest_fill: bool,
     pub check_open: bool,
     pub check_results: Vec<(bool, String, Vec<Id>)>,
     pub machine_open: bool,
@@ -111,6 +113,8 @@ impl Default for Dialogs {
             nest_open: false,
             nest_opts: NestOpts::default(),
             nest_report: String::new(),
+            nest_copies: 1,
+            nest_fill: false,
             check_open: false,
             check_results: vec![],
             machine_open: false,
@@ -658,17 +662,30 @@ fn nest_window(app: &mut App, ctx: &egui::Context) {
             ui.label("Holes");
             ui.checkbox(&mut o.fill_holes, "Place small parts inside holes");
             ui.end_row();
+            ui.label("Quantity");
+            ui.horizontal(|ui| {
+                ui.add_enabled(!app.dialogs.nest_fill, egui::DragValue::new(&mut app.dialogs.nest_copies).range(1..=500).suffix(" ×"));
+                ui.checkbox(&mut app.dialogs.nest_fill, "Fill the sheet");
+            });
+            ui.end_row();
         });
         ui.label(RichText::new("Nests the selection (or everything if nothing is selected) onto the sheet. Each outer outline plus everything inside it moves as one part.").small().color(theme::TEXT_DIM));
         if ui.add(egui::Button::new(RichText::new("Nest now").strong())).clicked() {
             let ids: Vec<Id> = if app.sel.is_empty() { app.doc.entities.iter().map(|e| e.id).collect() } else { app.sel.clone() };
             let kerf = app.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
             let t = std::time::Instant::now();
-            let res = nest::nest(&app.doc, &ids, kerf, &app.dialogs.nest_opts);
             app.checkpoint();
-            for (ents, xf) in &res.placed {
-                app.doc.transform_entities(ents, xf, app.fonts.as_deref());
-            }
+            let opts = app.dialogs.nest_opts;
+            let (res, all) = if app.dialogs.nest_copies > 1 || app.dialogs.nest_fill {
+                nest::nest_copies(&mut app.doc, &ids, kerf, &opts, app.dialogs.nest_copies, app.dialogs.nest_fill)
+            } else {
+                let r = nest::nest(&app.doc, &ids, kerf, &opts);
+                for (ents, xf) in &r.placed {
+                    app.doc.transform_entities(ents, xf, app.fonts.as_deref());
+                }
+                (r, ids.clone())
+            };
+            app.sel = all;
             app.dialogs.nest_report = format!(
                 "Placed {} part(s), {} didn't fit · {:.0}% of sheet used · {:.2}s",
                 res.placed.len(),

@@ -42,6 +42,9 @@ fn main() -> eframe::Result<()> {
             .with_inner_size([1440.0, 900.0])
             .with_min_inner_size([900.0, 560.0])
             .with_drag_and_drop(true),
+        // SHEETFORGE_CONFIG keeps everything (settings, autosave, libraries) in one folder —
+        // used for portable installs and to keep test runs away from the real profile.
+        persistence_path: std::env::var("SHEETFORGE_CONFIG").ok().map(|d| PathBuf::from(d).join("app.ron")),
         ..Default::default()
     };
     eframe::run_native("SheetForge", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, control, open)))))
