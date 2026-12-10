@@ -33,6 +33,10 @@ pub struct TextSpec {
     pub line_spacing: f64,
     #[serde(default)]
     pub align: Align,
+    /// Bend the text around a circle of this radius (mm). Positive = text over the top reading
+    /// clockwise, negative = under the bottom. 0 = straight. When bent, `pos` is the circle centre.
+    #[serde(default)]
+    pub arc_radius: f64,
 }
 
 fn one() -> f64 {
@@ -52,6 +56,7 @@ impl Default for TextSpec {
             spacing: 0.0,
             line_spacing: 1.0,
             align: Align::Left,
+            arc_radius: 0.0,
         }
     }
 }
@@ -202,8 +207,40 @@ impl FontLib {
                     Align::Right => -width,
                 };
                 let dy = -(li as f64) * line_h;
+                let r = spec.arc_radius;
+                // Densify so bent straight edges become smooth curves.
+                let bend = |poly: Vec<V2>| -> Vec<V2> {
+                    if r.abs() < 1e-9 {
+                        return poly;
+                    }
+                    let step = (r.abs() * 0.02).max(tol * 4.0);
+                    let mut out = Vec::with_capacity(poly.len() * 2);
+                    for i in 0..poly.len() {
+                        let a = poly[i];
+                        let b = poly[(i + 1) % poly.len()];
+                        let n = ((a.dist(b) / step).ceil() as usize).clamp(1, 64);
+                        for k in 0..n {
+                            out.push(a.lerp(b, k as f64 / n as f64));
+                        }
+                    }
+                    out
+                };
                 for poly in glyphs {
-                    let pts: Vec<V2> = poly.into_iter().map(|p| spec.pos + rot.apply_vec(v2(p.x + dx, p.y + dy))).collect();
+                    let pts: Vec<V2> = bend(poly)
+                        .into_iter()
+                        .map(|p| {
+                            let (x, y) = (p.x + dx, p.y + dy);
+                            if r.abs() < 1e-9 {
+                                return spec.pos + rot.apply_vec(v2(x, y));
+                            }
+                            let (theta, rho) = if r > 0.0 {
+                                (std::f64::consts::FRAC_PI_2 - x / r, r + y)
+                            } else {
+                                (-std::f64::consts::FRAC_PI_2 + x / r.abs(), r.abs() + spec.size - y)
+                            };
+                            spec.pos + rot.apply_vec(V2::from_angle(theta) * rho)
+                        })
+                        .collect();
                     let c = fit_arcs(&pts, true, tol);
                     if c.verts.len() >= 2 {
                         result.push(c);

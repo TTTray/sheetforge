@@ -41,7 +41,7 @@ pub fn commands() -> Vec<CommandInfo> {
         },
         CommandInfo {
             name: "add_shape",
-            description: "Draw a shape. type: rect{x,y,w,h,radius?} | circle{x,y,d} | line{x1,y1,x2,y2} | polygon{x,y,r,sides,rotation?} | star{x,y,r,inner_ratio?,points?} | slot{x1,y1,x2,y2,width} | ellipse{x,y,rx,ry} | arc{x,y,r,start,sweep} (degrees) | polyline{points:[[x,y],..],closed} | text{text,x,y,size(cap height),font?,bold?,align?}. Coordinates in doc units. Returns the new id.",
+            description: "Draw a shape. type: rect{x,y,w,h,radius?} | circle{x,y,d} | line{x1,y1,x2,y2} | polygon{x,y,r,sides,rotation?} | star{x,y,r,inner_ratio?,points?} | slot{x1,y1,x2,y2,width} | ellipse{x,y,rx,ry} | arc{x,y,r,start,sweep} (degrees) | polyline{points:[[x,y],..],closed} | text{text,x,y,size(cap height),font?,bold?,align?,arc_radius? (bend around a circle centred at x,y; negative = under)}. Coordinates in doc units. Returns the new id.",
             schema: || obj(json!({"type": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number"}, "h": {"type": "number"}, "d": {"type": "number"}, "r": {"type": "number"}, "text": {"type": "string"}, "points": {"type": "array"}, "layer": {"type": "string"}}), &["type"]),
         },
         CommandInfo { name: "import_file", description: "Import a DXF or SVG file (absolute path). Shapes are grouped and placed at the sheet corner unless place=false.", schema: || obj(json!({"path": {"type": "string"}, "place": {"type": "boolean"}}), &["path"]) },
@@ -210,7 +210,12 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                     if let Some(b) = p.get("bold").and_then(|v| v.as_bool()) {
                         t.bold = b;
                     }
+                    if let Some(r) = num(p, "arc_radius") {
+                        t.arc_radius = mm(r);
+                        t.align = crate::text::Align::Center;
+                    }
                     t.align = match s(p, "align") {
+                        None if t.arc_radius != 0.0 => crate::text::Align::Center,
                         Some("center") => crate::text::Align::Center,
                         Some("right") => crate::text::Align::Right,
                         _ => crate::text::Align::Left,

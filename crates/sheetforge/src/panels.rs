@@ -603,7 +603,18 @@ fn prim_editor(ui: &mut egui::Ui, p: &mut Prim, u: Units, fonts: Option<&sheetfo
                     ui.selectable_value(&mut t.align, Align::Right, "Right");
                 });
                 ui.end_row();
-                point_edit(ui, "Position", &mut t.pos, u);
+                ui.label("Bend on arc");
+                ui.horizontal(|ui| {
+                    let mut on = t.arc_radius != 0.0;
+                    if ui.checkbox(&mut on, "").changed() {
+                        t.arc_radius = if on { t.size * 4.0 } else { 0.0 };
+                    }
+                    if on {
+                        len_edit(ui, "R", &mut t.arc_radius, u).on_hover_text("Negative radius puts the text under the arc");
+                    }
+                });
+                ui.end_row();
+                point_edit(ui, if t.arc_radius != 0.0 { "Arc centre" } else { "Position" }, &mut t.pos, u);
                 ui.end_row();
                 angle_edit(ui, "Rotation", &mut t.rotation);
                 ui.end_row();
