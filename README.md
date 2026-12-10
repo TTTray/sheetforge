@@ -4,6 +4,22 @@
 
 > ⚠️ Early development. Always test new programs on scrap before cutting real parts.
 
+![A nested job: traced sign, mandala, gears, flanges, brackets and gussets on a 48 × 30 sheet](docs/images/job.png)
+
+| Metal preview | Simulation |
+|---|---|
+| ![Metal preview](docs/images/metal-preview.png) | ![Simulation](docs/images/simulation.png) |
+
+![FireControl G-code](docs/images/gcode.png)
+
+## How it works
+
+1. **Get art in:** import DXF/SVG, trace a PNG/JPG photo, draw it, or generate a part.
+2. **Make it cuttable:** join, weld, bridge, and run the design check.
+3. **Set up the cut:** pick a cut chart entry; kerf compensation, leads, hole size groups and cut order are automatic.
+4. **Nest and simulate:** pack parts onto one or more sheets and watch the torch path.
+5. **Post:** save `.nc` for your table (Langmuir FireControl, LinuxCNC, GRBL, or your own template).
+
 ## Features
 
 - **Import:** DXF (lines, arcs, polylines with bulges, splines, ellipses, blocks; repairs sloppy files), SVG (with text), raster images (PNG/JPG to paths: outline, posterize into layers, centerline for line art, edge detection or halftone, with Fast/Fine/Max quality; or place one as a reference image to trace over), and existing G-code for preview.

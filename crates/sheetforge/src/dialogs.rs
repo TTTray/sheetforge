@@ -643,7 +643,7 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
         ctx.request_repaint_after(std::time::Duration::from_millis(100));
     }
     egui::Window::new("Image to paths").open(&mut open).default_size([640.0, 560.0]).show(ctx, |ui| {
-        ui.label(RichText::new(st.path.display().to_string()).small().color(theme::TEXT_DIM));
+        ui.label(RichText::new(st.path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()).small().color(theme::TEXT_DIM));
         if let Some(e) = &st.error {
             ui.label(RichText::new(e).color(theme::ERR));
         }
@@ -1518,8 +1518,11 @@ fn generator_window(app: &mut App, ctx: &egui::Context) {
     app.dialogs.generator_open = open;
     if place {
         let g = &app.dialogs.generator;
-        let at = v2(0.5 * 25.4, 0.5 * 25.4);
-        let cs = generators::generate(&g.kind, &g.params, at);
+        // Beside what's already on the sheet, never on top of it.
+        let cs0 = generators::generate(&g.kind, &g.params, V2::ZERO);
+        let bb = cs0.iter().fold(sheetforge_core::geom::BBox::EMPTY, |b, c| b.union(&c.bbox()));
+        let at = sheetforge_core::api::placement_for(&app.doc, bb.size());
+        let cs: Vec<_> = cs0.iter().map(|c| c.transformed(&Xform::translate(at - bb.min))).collect();
         let name = g.kind.clone();
         app.checkpoint();
         let layer = app.active_layer();

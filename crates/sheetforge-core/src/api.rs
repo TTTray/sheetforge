@@ -82,7 +82,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "weld", description: "Merge overlapping shapes (script text, layered art) into one clean outline set so overlaps aren't cut through.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
         CommandInfo { name: "backing_plate", description: "Make a solid plate around art: offsets the selected shapes' outlines by distance (doc units) and merges them. Great for turning letters or silhouettes into one connected piece.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}}), &["distance"]) },
         CommandInfo { name: "add_bridges", description: "Stencil bridges so islands (letter centres) stay attached. width in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "width": {"type": "number"}, "vertical": {"type": "boolean"}}), &["ids"]) },
-        CommandInfo { name: "nest", description: "True-shape nest shapes onto the sheet, around anything already on it. spacing/margin in doc units, rotation_step degrees (0 = none). copies = total quantity of the given shapes; fill=true adds as many copies as fit on one sheet. sheets = how many sheets it may use (overflow goes onto sheet 2, 3, …). gravity 'left' (leftover is a strip on the right, default) or 'bottom'. thorough=false tries only one part order.", schema: || obj(json!({"ids": {"type": "array"}, "spacing": {"type": "number"}, "margin": {"type": "number"}, "rotation_step": {"type": "number"}, "copies": {"type": "integer"}, "fill": {"type": "boolean"}, "sheets": {"type": "integer"}, "gravity": {"type": "string", "enum": ["left", "bottom"]}, "thorough": {"type": "boolean"}}), &[]) },
+        CommandInfo { name: "nest", description: "True-shape nest shapes onto the sheet, around anything already on it. spacing/margin in doc units, rotation_step degrees (0 = none). copies = total quantity of the given shapes; fill=true adds as many copies as fit on one sheet. sheets = how many sheets it may use (overflow goes onto sheet 2, 3, …). gravity 'left' (leftover is a strip on the right, default) or 'bottom'. thorough=false tries only one part order. fill_holes=false keeps parts out of other parts' holes.", schema: || obj(json!({"fill_holes": {"type": "boolean"}, "ids": {"type": "array"}, "spacing": {"type": "number"}, "margin": {"type": "number"}, "rotation_step": {"type": "number"}, "copies": {"type": "integer"}, "fill": {"type": "boolean"}, "sheets": {"type": "integer"}, "gravity": {"type": "string", "enum": ["left", "bottom"]}, "thorough": {"type": "boolean"}}), &[]) },
         CommandInfo { name: "leftover", description: "Measure the usable leftover of a sheet (1-based) after its parts are cut: strip=true gives the biggest clean rectangle on the right or top, otherwise an outline that hugs the parts. save=name stores it in the remnant library.", schema: || obj(json!({"sheet": {"type": "integer"}, "strip": {"type": "boolean"}, "save": {"type": "string"}}), &[]) },
         CommandInfo { name: "list_remnants", description: "List saved remnants (leftover sheet pieces).", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "use_remnant", description: "Make a saved remnant the sheet (by name or index). delete=true removes it from the library instead.", schema: || obj(json!({"name": {"type": "string"}, "index": {"type": "integer"}, "delete": {"type": "boolean"}}), &[]) },
@@ -396,8 +396,17 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                     }
                 }
             }
-            let at = v2(num(p, "x").map(mm).unwrap_or(12.7), num(p, "y").map(mm).unwrap_or(12.7));
-            let cs = crate::generators::generate(name, &params, at);
+            let cs = match (num(p, "x"), num(p, "y")) {
+                (Some(x), Some(y)) => crate::generators::generate(name, &params, v2(mm(x), mm(y))),
+                _ => {
+                    // No position given: beside what's already there, never on top of it.
+                    let cs = crate::generators::generate(name, &params, v2(0.0, 0.0));
+                    let bb = cs.iter().fold(crate::geom::BBox::EMPTY, |b, c| b.union(&c.bbox()));
+                    let at = placement_for(doc, v2(bb.w(), bb.h()));
+                    let xf = crate::geom::Xform::translate(at - bb.min);
+                    cs.iter().map(|c| c.transformed(&xf)).collect()
+                }
+            };
             let layer = layer_for(doc, p);
             let g = doc.add_group(name);
             let mut ids = vec![];
@@ -720,6 +729,9 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             }
             if let Some(t) = p.get("thorough").and_then(|v| v.as_bool()) {
                 o.thorough = t;
+            }
+            if let Some(t) = p.get("fill_holes").and_then(|v| v.as_bool()) {
+                o.fill_holes = t;
             }
             let kerf = doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
             let copies = p.get("copies").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
