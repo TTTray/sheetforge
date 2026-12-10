@@ -233,6 +233,11 @@ pub struct Operation {
     pub tab_width: f64,
     #[serde(default)]
     pub order: CutOrder,
+    /// Common-line cutting: where a part's outline runs along an edge that an earlier part
+    /// already cut (parts spaced exactly one kerf apart), that stretch is skipped and the rest
+    /// is cut as pieces that start in the existing kerf.
+    #[serde(default)]
+    pub common_line: bool,
 }
 
 fn default_tab_width() -> f64 {
@@ -267,6 +272,7 @@ impl Default for Operation {
             tabs: 0,
             tab_width: default_tab_width(),
             order: CutOrder::Optimized,
+            common_line: false,
         }
     }
 }
@@ -337,6 +343,9 @@ pub struct Cut {
     /// The next cut is a restart of this part (pause the torch, don't retract).
     #[serde(default)]
     pub pause_after: bool,
+    /// Starts in an existing kerf (common-line piece): no pierce delay needed.
+    #[serde(default)]
+    pub edge_start: bool,
 }
 
 impl Cut {
@@ -367,6 +376,9 @@ pub struct Toolpath {
     /// How many holes each size group handled: (group name, action, feed %, count).
     #[serde(default)]
     pub groups: Vec<(String, HoleAction, f64, usize)>,
+    /// Good-to-know information (not problems).
+    #[serde(default)]
+    pub notes: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -415,6 +427,48 @@ pub struct Stats {
 }
 
 impl Toolpath {
+    /// Which sheet a cut belongs to (by its shape's centre).
+    pub fn sheet_of(doc: &Document, c: &Cut) -> usize {
+        let centre = doc.entity(c.entity).map(|e| e.bbox().center()).unwrap_or(c.pierce);
+        doc.sheet_at(centre).unwrap_or(0).min(doc.sheet_count.max(1) - 1)
+    }
+
+    /// Keep all cuts of one sheet together (sheet 1 first), without changing the order within a
+    /// sheet. Tab restarts stay with their part because they're the same shape.
+    pub fn group_by_sheet(&mut self, doc: &Document) {
+        if doc.sheet_count > 1 {
+            self.cuts.sort_by_key(|c| Toolpath::sheet_of(doc, c));
+        }
+    }
+
+    /// One toolpath per sheet, moved to that sheet's own origin (each becomes its own program).
+    pub fn split_sheets(&self, doc: &Document) -> Vec<Toolpath> {
+        let n = doc.sheet_count.max(1);
+        let mut out: Vec<Toolpath> = (0..n).map(|_| Toolpath { warnings: self.warnings.clone(), groups: self.groups.clone(), notes: self.notes.clone(), ..Default::default() }).collect();
+        for c in &self.cuts {
+            let k = Toolpath::sheet_of(doc, c);
+            let d = -doc.sheet_origin(k);
+            let mut c = c.clone();
+            c.pierce = c.pierce + d;
+            for m in &mut c.moves {
+                *m = match *m {
+                    Move::Line { to } => Move::Line { to: to + d },
+                    Move::Arc { to, c, ccw } => Move::Arc { to: to + d, c: c + d, ccw },
+                };
+            }
+            out[k].cuts.push(c);
+        }
+        for a in &self.adjusted {
+            let k = doc.sheet_at(a.at).unwrap_or(0).min(n - 1);
+            let d = -doc.sheet_origin(k);
+            let mut a = a.clone();
+            a.at = a.at + d;
+            a.bbox = BBox { min: a.bbox.min + d, max: a.bbox.max + d };
+            out[k].adjusted.push(a);
+        }
+        out
+    }
+
     pub fn stats(&self, doc: &Document, rapid_mm_min: f64, ihs_seconds: f64) -> Stats {
         let mut s = Stats::default();
         let mut pos = V2::ZERO;
@@ -428,7 +482,7 @@ impl Toolpath {
             if let Some(op) = doc.operations.get(c.op)
                 && !c.restart
             {
-                s.seconds += if c.mark { op.hole.mark_delay } else { op.tool.pierce_delay } + op.tool.end_delay;
+                s.seconds += if c.mark { op.hole.mark_delay } else if c.edge_start { 0.0 } else { op.tool.pierce_delay } + op.tool.end_delay;
                 if op.tool.ihs {
                     s.seconds += ihs_seconds;
                 }
@@ -464,10 +518,159 @@ pub fn generate(doc: &Document) -> Toolpath {
         }
         generate_op(doc, oi, op, &mut cursor, &mut tp);
     }
+    tp.group_by_sheet(doc);
     tp
 }
 
 fn generate_op(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, tp: &mut Toolpath) {
+    let first = tp.cuts.len();
+    generate_op_cuts(doc, oi, op, cursor, tp);
+    if op.common_line && op.tabs == 0 {
+        let (spans, saved) = common_line(&mut tp.cuts, first, op.tool.kerf);
+        if spans > 0 {
+            let u = doc.units;
+            tp.notes.push(format!("{}: common-line cut {spans} shared edge(s) once, {} {} less cutting", op.name, u.fmt(saved), u.suffix()));
+        }
+    }
+}
+
+/// Remove outline stretches that an earlier cut already ran along (both directions count).
+/// Returns (shared stretches removed, length saved).
+fn common_line(cuts: &mut Vec<Cut>, from: usize, kerf: f64) -> (usize, f64) {
+    let tol = (kerf * 0.05).clamp(0.01, 0.1);
+    let min_piece = (kerf * 2.0).max(1.0);
+    let mut done: Vec<(V2, V2)> = vec![];
+    let mut out: Vec<Cut> = cuts.drain(from..).collect();
+    let mut result: Vec<Cut> = vec![];
+    let (mut spans, mut saved) = (0usize, 0.0);
+    for cut in out.drain(..) {
+        if cut.kind != CutKind::Outer || cut.mark || cut.restart || cut.pause_after {
+            result.push(cut);
+            continue;
+        }
+        let segs = cut.segs();
+        let profile: Vec<Seg> = segs[cut.profile_start..cut.profile_end.min(segs.len())].to_vec();
+        // Covered parameter ranges per profile segment.
+        let mut covered: Vec<Vec<(f64, f64)>> = vec![vec![]; profile.len()];
+        let mut any = false;
+        for (i, sg) in profile.iter().enumerate() {
+            let Seg::Line { a, b } = *sg else { continue };
+            let d = b - a;
+            let len = d.len();
+            if len < tol {
+                continue;
+            }
+            let dir = d * (1.0 / len);
+            for &(p, q) in &done {
+                let e = q - p;
+                let el = e.len();
+                if el < tol || (dir.cross(e) / el).abs() > 1e-3 {
+                    continue;
+                }
+                if dir.cross(p - a).abs() > tol || dir.cross(q - a).abs() > tol {
+                    continue;
+                }
+                let tp_ = dir.dot(p - a) / len;
+                let tq = dir.dot(q - a) / len;
+                let (t0, t1) = (tp_.min(tq).max(0.0), tp_.max(tq).min(1.0));
+                if (t1 - t0) * len > tol * 4.0 {
+                    covered[i].push((t0, t1));
+                    any = true;
+                }
+            }
+        }
+        for sg in &profile {
+            if let Seg::Line { a, b } = *sg {
+                done.push((a, b));
+            }
+        }
+        // Merge overlapping ranges (an edge can be covered by more than one earlier line).
+        for cov in covered.iter_mut() {
+            cov.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+            let mut merged: Vec<(f64, f64)> = vec![];
+            for &(a0, a1) in cov.iter() {
+                match merged.last_mut() {
+                    Some(m) if a0 <= m.1 + 1e-9 => m.1 = m.1.max(a1),
+                    _ => merged.push((a0, a1)),
+                }
+            }
+            *cov = merged;
+        }
+        if !any {
+            result.push(cut);
+            continue;
+        }
+        // Walk the outline collecting the uncovered stretches.
+        let mut pieces: Vec<Vec<Seg>> = vec![];
+        let mut cur: Vec<Seg> = vec![];
+        let mut starts_open = true; // does the first piece start at the outline's start?
+        let mut in_cov = false;
+        for (i, sg) in profile.iter().enumerate() {
+            let cov = std::mem::take(&mut covered[i]);
+            if cov.is_empty() {
+                cur.push(*sg);
+                in_cov = false;
+                continue;
+            }
+            let Seg::Line { a, b } = *sg else { unreachable!() };
+            let at = |t: f64| a + (b - a) * t;
+            let mut t = 0.0;
+            for (c0, c1) in cov {
+                if c0 > t + 1e-9 {
+                    cur.push(Seg::Line { a: at(t), b: at(c0) });
+                    in_cov = false;
+                }
+                if !cur.is_empty() {
+                    pieces.push(std::mem::take(&mut cur));
+                } else if pieces.is_empty() {
+                    starts_open = false;
+                }
+                if !in_cov {
+                    spans += 1;
+                }
+                in_cov = true;
+                saved += (c1 - c0.max(t)) * (b - a).len();
+                t = c1;
+            }
+            if t < 1.0 - 1e-9 {
+                cur.push(Seg::Line { a: at(t), b });
+                in_cov = false;
+            }
+        }
+        if in_cov && !starts_open {
+            // The outline began part-way along a shared edge: that's one edge, not two.
+            spans -= 1;
+        }
+        if !cur.is_empty() {
+            // The outline is a loop: the tail joins the first piece if that one began at the start.
+            if starts_open && !pieces.is_empty() {
+                let mut head = pieces.remove(0);
+                cur.append(&mut head);
+            }
+            pieces.push(cur);
+        }
+        for piece in pieces {
+            let len: f64 = piece.iter().map(|s| s.length()).sum();
+            if len < min_piece {
+                saved += len;
+                continue;
+            }
+            let moves: Vec<Move> = piece
+                .iter()
+                .map(|s| match *s {
+                    Seg::Line { b, .. } => Move::Line { to: b },
+                    Seg::Arc { b, c, sweep, .. } => Move::Arc { to: b, c, ccw: sweep > 0.0 },
+                })
+                .collect();
+            let n = moves.len();
+            result.push(Cut { pierce: piece[0].start(), moves, profile_start: 0, profile_end: n, edge_start: true, ..cut.clone() });
+        }
+    }
+    cuts.extend(result);
+    (spans, saved)
+}
+
+fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, tp: &mut Toolpath) {
     let mut items: Vec<Item> = vec![];
     let mut opens: Vec<(Id, Contour)> = vec![];
     for e in &doc.entities {
@@ -839,7 +1042,7 @@ impl Ctx<'_> {
             HoleAction::Mark => {
                 let c = item.contour.centroid();
                 let c = if point_in_poly(&item.poly, c) { c } else { item.bbox.center() };
-                tp.cuts.push(Cut { op: self.oi, entity: item.entity, kind, pierce: c, moves: vec![], profile_start: 0, profile_end: 0, feed: op.tool.feed, thc: false, small_hole: true, mark: true, restart: false, pause_after: false });
+                tp.cuts.push(Cut { op: self.oi, entity: item.entity, kind, pierce: c, moves: vec![], profile_start: 0, profile_end: 0, feed: op.tool.feed, thc: false, small_hole: true, mark: true, restart: false, pause_after: false, edge_start: false });
                 adjust(tp, AdjustKind::Marked, &treat.group);
                 *cursor = c;
                 return;
@@ -1155,7 +1358,7 @@ impl Ctx<'_> {
                 len *= 0.5;
             }
         }
-        Cut { op: self.oi, entity, kind, pierce, moves, profile_start, profile_end, feed, thc, small_hole: small, mark: false, restart: false, pause_after: false }
+        Cut { op: self.oi, entity, kind, pierce, moves, profile_start, profile_end, feed, thc, small_hole: small, mark: false, restart: false, pause_after: false, edge_start: false }
     }
 
     fn open_cut(&self, entity: Id, c: Contour, _cursor: &mut V2) -> Option<Cut> {
@@ -1169,7 +1372,7 @@ impl Ctx<'_> {
             moves.push(seg_move(&seg));
         }
         let n = moves.len();
-        Some(Cut { op: self.oi, entity, kind: CutKind::Open, pierce, moves, profile_start: 0, profile_end: n, feed: op.tool.feed, thc: op.tool.thc, small_hole: false, mark: false, restart: false, pause_after: false })
+        Some(Cut { op: self.oi, entity, kind: CutKind::Open, pierce, moves, profile_start: 0, profile_end: n, feed: op.tool.feed, thc: op.tool.thc, small_hole: false, mark: false, restart: false, pause_after: false, edge_start: false })
     }
 }
 
@@ -1436,5 +1639,39 @@ mod tests {
         let tp = generate(&d);
         let kinds: Vec<CutKind> = tp.cuts.iter().map(|c| c.kind).collect();
         assert_eq!(kinds, vec![CutKind::Outer, CutKind::Hole, CutKind::Outer]);
+    }
+
+    #[test]
+    fn common_line_cuts_shared_edges_once() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        let mut op = Operation::default();
+        let k = op.tool.kerf;
+        // 2×2 grid of 50 mm squares, exactly one kerf apart.
+        for (cx, cy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+            let x = cx as f64 * (50.0 + k);
+            let y = cy as f64 * (50.0 + k);
+            d.add_entity(l, vec![Contour::rect(V2 { x, y }, V2 { x: x + 50.0, y: y + 50.0 })], None);
+        }
+        d.operations.push(op.clone());
+        let plain = generate(&d);
+        op.common_line = true;
+        d.operations[0] = op;
+        let cl = generate(&d);
+        let len = |t: &Toolpath| t.cuts.iter().map(|c| c.length()).sum::<f64>();
+        // Four shared edges of 50 mm each: about 200 mm less cutting (minus lead-ins dropped).
+        let saved = len(&plain) - len(&cl);
+        assert!(saved > 180.0 && saved < 260.0, "saved {saved}");
+
+        assert!(cl.notes.iter().any(|w| w.contains("4 shared edge")), "{:?}", cl.notes);
+        assert!(cl.cuts.iter().filter(|c| c.edge_start).count() >= 3);
+        // The first part is still cut whole, with its lead-in.
+        assert!(!cl.cuts[0].edge_start && cl.cuts[0].profile_start > 0);
+        // Every edge piece starts on a line an earlier cut ran along.
+        for c in cl.cuts.iter().filter(|c| c.edge_start) {
+            let start = c.pierce;
+            let on_earlier = cl.cuts.iter().take_while(|o| !std::ptr::eq(*o, c)).any(|o| o.segs().iter().any(|s| s.closest(start).1 < 0.05));
+            assert!(on_earlier, "piece at {start:?} doesn't start in a kerf");
+        }
     }
 }

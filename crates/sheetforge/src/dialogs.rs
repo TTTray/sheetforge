@@ -54,6 +54,7 @@ pub struct Dialogs {
     pub nest_report: String,
     pub nest_copies: usize,
     pub nest_fill: bool,
+    pub nest_sheets: usize,
     pub check_open: bool,
     pub check_results: Vec<(bool, String, Vec<Id>)>,
     pub machine_open: bool,
@@ -122,6 +123,7 @@ impl Default for Dialogs {
             nest_report: String::new(),
             nest_copies: 1,
             nest_fill: false,
+            nest_sheets: 1,
             check_open: false,
             check_results: vec![],
             machine_open: false,
@@ -887,39 +889,57 @@ fn nest_window(app: &mut App, ctx: &egui::Context) {
             ui.label("Holes");
             ui.checkbox(&mut o.fill_holes, "Place small parts inside holes");
             ui.end_row();
+            ui.label("Pack toward");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut o.gravity, nest::Gravity::Left, "Left").on_hover_text("Leftover is a clean strip on the right");
+                ui.selectable_value(&mut o.gravity, nest::Gravity::Bottom, "Bottom").on_hover_text("Leftover is a clean strip along the top");
+            });
+            ui.end_row();
+            ui.label("Effort");
+            ui.checkbox(&mut o.thorough, "Try several part orders, keep the best");
+            ui.end_row();
             ui.label("Quantity");
             ui.horizontal(|ui| {
                 ui.add_enabled(!app.dialogs.nest_fill, egui::DragValue::new(&mut app.dialogs.nest_copies).range(1..=500).suffix(" ×"));
                 ui.checkbox(&mut app.dialogs.nest_fill, "Fill the sheet");
             });
             ui.end_row();
+            ui.label("Sheets");
+            ui.add_enabled(!app.dialogs.nest_fill, egui::DragValue::new(&mut app.dialogs.nest_sheets).range(1..=50).prefix("up to ")).on_hover_text("What doesn't fit goes onto the next sheet. Each sheet gets its own G-code file.");
+            ui.end_row();
         });
-        ui.label(RichText::new("Nests the selection (or everything if nothing is selected) onto the sheet. Each outer outline plus everything inside it moves as one part.").small().color(theme::TEXT_DIM));
+        ui.label(RichText::new("Nests the selection (or everything if nothing is selected). Each outer outline plus everything inside it moves as one part. Shapes you didn't select stay put and are nested around.").small().color(theme::TEXT_DIM));
         if ui.add(egui::Button::new(RichText::new("Nest now").strong())).clicked() {
             let ids: Vec<Id> = if app.sel.is_empty() { app.doc.entities.iter().map(|e| e.id).collect() } else { app.sel.clone() };
             let kerf = app.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
             let t = std::time::Instant::now();
             app.checkpoint();
             let opts = app.dialogs.nest_opts;
-            let (res, all) = if app.dialogs.nest_copies > 1 || app.dialogs.nest_fill {
-                nest::nest_copies(&mut app.doc, &ids, kerf, &opts, app.dialogs.nest_copies, app.dialogs.nest_fill)
+            if app.dialogs.nest_sheets > 1 && !app.dialogs.nest_fill {
+                let (r, all) = nest::nest_copies_sheets(&mut app.doc, &ids, kerf, &opts, app.dialogs.nest_copies, app.dialogs.nest_sheets);
+                app.sel = if r.unplaced.is_empty() { all } else { r.unplaced.concat() };
+                app.dialogs.nest_report = format!("{} · {:.2}s", r.summary(), t.elapsed().as_secs_f64());
             } else {
-                let r = nest::nest(&app.doc, &ids, kerf, &opts);
-                for (ents, xf) in &r.placed {
-                    app.doc.transform_entities(ents, xf, app.fonts.as_deref());
+                let (res, all) = if app.dialogs.nest_copies > 1 || app.dialogs.nest_fill {
+                    nest::nest_copies(&mut app.doc, &ids, kerf, &opts, app.dialogs.nest_copies, app.dialogs.nest_fill)
+                } else {
+                    let r = nest::nest(&app.doc, &ids, kerf, &opts);
+                    for (ents, xf) in &r.placed {
+                        app.doc.transform_entities(ents, xf, app.fonts.as_deref());
+                    }
+                    (r, ids.clone())
+                };
+                app.sel = all;
+                app.dialogs.nest_report = format!(
+                    "Placed {} part(s), {} didn't fit · {:.0}% of sheet used · {:.2}s",
+                    res.placed.len(),
+                    res.unplaced.len(),
+                    res.utilisation * 100.0,
+                    t.elapsed().as_secs_f64()
+                );
+                if !res.unplaced.is_empty() {
+                    app.sel = res.unplaced.concat();
                 }
-                (r, ids.clone())
-            };
-            app.sel = all;
-            app.dialogs.nest_report = format!(
-                "Placed {} part(s), {} didn't fit · {:.0}% of sheet used · {:.2}s",
-                res.placed.len(),
-                res.unplaced.len(),
-                res.utilisation * 100.0,
-                t.elapsed().as_secs_f64()
-            );
-            if !res.unplaced.is_empty() {
-                app.sel = res.unplaced.concat();
             }
             let s = app.dialogs.nest_report.clone();
             app.status(s);
@@ -928,6 +948,28 @@ fn nest_window(app: &mut App, ctx: &egui::Context) {
         if !app.dialogs.nest_report.is_empty() {
             ui.label(&app.dialogs.nest_report);
         }
+        ui.separator();
+        ui.label(RichText::new("Keep leftover").strong());
+        ui.label(RichText::new("Saves what's left of a sheet to Parts ▸ Remnants so a later job can use it.").small().color(theme::TEXT_DIM));
+        let n = app.doc.sheet_count.max(1);
+        let id = egui::Id::NULL.with("remnant_sheet");
+        let mut k: usize = ui.ctx().data_mut(|d| d.get_temp(id)).unwrap_or(0).min(n - 1);
+        ui.horizontal(|ui| {
+            if n > 1 {
+                egui::ComboBox::from_id_salt("rsheet").width(80.0).selected_text(format!("Sheet {}", k + 1)).show_ui(ui, |ui| {
+                    for i in 0..n {
+                        ui.selectable_value(&mut k, i, format!("Sheet {}", i + 1));
+                    }
+                });
+            }
+            if ui.button("Strip").on_hover_text("The biggest clean rectangle on the right or top. Cut it off and put it on the rack.").clicked() {
+                app.save_leftover(k, true);
+            }
+            if ui.button("Hug the parts").on_hover_text("A stepped outline around what was cut: keeps more metal. Put the sheet back on the table in the same spot to use it.").clicked() {
+                app.save_leftover(k, false);
+            }
+        });
+        ui.ctx().data_mut(|d| d.insert_temp(id, k));
     });
     app.dialogs.nest_open = open;
 }
@@ -999,8 +1041,13 @@ pub fn design_check(app: &App) -> Vec<(bool, String, Vec<Id>)> {
         }
     }
     // Off-sheet.
-    let sheet = sheetforge_core::geom::BBox::from_pts(V2::ZERO, v2(app.doc.sheet.w, app.doc.sheet.h));
-    let off: Vec<Id> = app.doc.entities.iter().filter(|e| !sheet.contains_box(&e.bbox())).map(|e| e.id).collect();
+    let sheets: Vec<sheetforge_core::geom::BBox> = (0..app.doc.sheet_count.max(1))
+        .map(|k| {
+            let o = app.doc.sheet_origin(k);
+            sheetforge_core::geom::BBox::from_pts(o, o + v2(app.doc.sheet.w, app.doc.sheet.h))
+        })
+        .collect();
+    let off: Vec<Id> = app.doc.entities.iter().filter(|e| !sheets.iter().any(|s| s.contains_box(&e.bbox()))).map(|e| e.id).collect();
     if !off.is_empty() {
         out.push((false, format!("{} shape(s) hang off the sheet.", off.len()), off));
     }
@@ -1277,6 +1324,22 @@ fn array_window(app: &mut App, ctx: &egui::Context) {
                 ui.end_row();
             }
         });
+        if d.array_kind == ArrayKind::Grid {
+            let kerf = app.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+            if ui
+                .small_button("Common-line (gap = kerf)")
+                .on_hover_text("Butt the parts together one kerf apart and turn on common-line cutting, so each shared edge is cut once")
+                .clicked()
+            {
+                d.array_dx = kerf;
+                d.array_dy = kerf;
+                for op in &mut app.doc.operations {
+                    if op.tabs == 0 {
+                        op.common_line = true;
+                    }
+                }
+            }
+        }
         if d.array_kind == ArrayKind::Circular && ui.small_button("Centre = sheet centre").clicked() {
             d.array_center = v2(app.doc.sheet.w / 2.0, app.doc.sheet.h / 2.0);
         }

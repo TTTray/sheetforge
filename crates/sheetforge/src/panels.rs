@@ -195,6 +195,68 @@ fn parts_tab(app: &mut App, ui: &mut egui::Ui) {
         let _ = sheetforge_core::library::delete_part(&crate::app::config_dir(), &name);
         app.lib.parts.remove(i);
     }
+    remnants_section(app, ui);
+}
+
+/// Saved leftovers: pick one to cut from it.
+fn remnants_section(app: &mut App, ui: &mut egui::Ui) {
+    ui.add_space(10.0);
+    section_label(ui, "Remnants");
+    let u = app.doc.units;
+    let mut use_it = None;
+    let mut delete = None;
+    for (i, r) in app.lib.remnants.iter().enumerate() {
+        egui::Frame::new().fill(theme::PANEL_LO).corner_radius(6).inner_margin(6).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                let sc = (36.0 / r.w.max(r.h).max(1e-6)) as f32;
+                let to = |q: sheetforge_core::geom::V2| egui::pos2(rect.min.x + 2.0 + q.x as f32 * sc, rect.max.y - 2.0 - q.y as f32 * sc);
+                let full = egui::Rect::from_two_pos(to(sheetforge_core::geom::V2::ZERO), to(sheetforge_core::geom::v2(r.w, r.h)));
+                match &r.outline {
+                    None => {
+                        ui.painter().rect_filled(full, 0.0, theme::SHEET);
+                    }
+                    Some(c) => {
+                        ui.painter().rect_stroke(full, 0.0, Stroke::new(1.0, theme::TEXT_DIM.gamma_multiply(0.4)), egui::StrokeKind::Middle);
+                        let mut pts: Vec<egui::Pos2> = c.flatten(1.0).iter().map(|q| to(*q)).collect();
+                        if let Some(f) = pts.first().copied() {
+                            pts.push(f);
+                        }
+                        ui.painter().add(Shape::line(pts, Stroke::new(1.2, theme::ACCENT)));
+                    }
+                }
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&r.name).strong());
+                    let area = u.from_mm(u.from_mm(r.area()));
+                    ui.label(RichText::new(format!("{} · {:.0} sq {}{}", r.date.split(' ').next().unwrap_or(""), area, u.suffix(), if r.outline.is_some() { " · put back where it was cut" } else { "" })).small().color(theme::TEXT_DIM));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").on_hover_text("Used up / thrown away").clicked() {
+                        delete = Some(i);
+                    }
+                    if ui.button("Use").on_hover_text("Make this the sheet").clicked() {
+                        use_it = Some(i);
+                    }
+                });
+            });
+        });
+        ui.add_space(3.0);
+    }
+    if app.lib.remnants.is_empty() {
+        ui.label(RichText::new("No remnants yet. After nesting, Nest ▸ Keep leftover saves what's left of a sheet.").small().color(theme::TEXT_DIM));
+    }
+    if let Some(i) = use_it {
+        app.checkpoint();
+        let r = app.lib.remnants[i].clone();
+        app.doc.sheet.use_remnant(&r);
+        app.doc.sheet_count = 1;
+        app.status(format!("Sheet is now the remnant \"{}\"", r.name));
+        app.zoom_extents();
+    }
+    if let Some(i) = delete {
+        app.lib.remnants.remove(i);
+        let _ = sheetforge_core::library::save_remnants(&crate::app::config_dir(), &app.lib.remnants);
+    }
 }
 
 fn operations_tab(app: &mut App, ui: &mut egui::Ui) {
@@ -384,7 +446,28 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
         ui.label("Thickness");
         len_edit(ui, "", &mut app.doc.sheet.thickness, u);
         ui.end_row();
+        ui.label("Sheets");
+        ui.horizontal(|ui| {
+            let mut n = app.doc.sheet_count.max(1);
+            if ui.add(egui::DragValue::new(&mut n).range(1..=50)).on_hover_text("Sheets in this job, side by side. Each one gets its own G-code file. Nesting fills them in order.").changed() {
+                app.doc.sheet_count = n;
+            }
+            if n > 1 && ui.small_button("Drop empty").on_hover_text("Remove empty sheets from the end").clicked() {
+                while app.doc.sheet_count > 1 && sheetforge_core::nest::parts_on_sheet(&app.doc, app.doc.sheet_count - 1).is_empty() {
+                    app.doc.sheet_count -= 1;
+                }
+            }
+        });
+        ui.end_row();
     });
+    if app.doc.sheet.outline.is_some() {
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("✂ Shaped remnant").color(theme::ACCENT));
+            if ui.small_button("Use the whole sheet").clicked() {
+                app.doc.sheet.outline = None;
+            }
+        });
+    }
     ui.horizontal(|ui| {
         for (name, w, h) in [("2×2'", 24.0, 24.0), ("4×4'", 48.0, 48.0), ("4×8'", 48.0, 96.0), ("Bed", 0.0, 0.0)] {
             if ui.small_button(name).clicked() {
@@ -461,6 +544,14 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
         ui.label(RichText::new(format!("Consumables: ≈ {:.0}% of a tip/electrode set (~300 pierces each)", sets * 100.0)).small().color(theme::TEXT_DIM));
         for w in &tp.warnings {
             ui.label(RichText::new(format!("⚠ {w}")).color(theme::WARN).small());
+        }
+        for n in &tp.notes {
+            ui.label(RichText::new(format!("✓ {n}")).color(theme::ACCENT).small());
+        }
+        if app.doc.sheet_count > 1 {
+            let per = tp.split_sheets(&app.doc);
+            let counts: Vec<String> = per.iter().enumerate().map(|(k, t)| format!("sheet {}: {} cuts", k + 1, t.cuts.len())).collect();
+            ui.label(RichText::new(format!("{} sheets, one program each · {}", per.len(), counts.join(" · "))).small().color(theme::TEXT_DIM));
         }
     }
     ui.add_space(8.0);
@@ -926,6 +1017,10 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
                 len_edit(ui, "wide", &mut op.tab_width, u);
             }
         });
+        ui.end_row();
+        ui.label("Common-line");
+        ui.add_enabled(op.tabs == 0, egui::Checkbox::new(&mut op.common_line, "Cut shared edges once"))
+            .on_hover_text("Parts placed exactly one kerf apart share a cut line. It's cut once; the rest of each part starts in that kerf (fewer pierces, less cutting). Array ▸ Common-line sets the gap for you.");
         ui.end_row();
     });
     ui.add_space(6.0);

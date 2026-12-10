@@ -263,7 +263,9 @@ impl Post {
             v.insert("kerf", Val::Num(t.kerf * sc));
             v.insert("pierce_height", Val::Num(t.pierce_height * sc));
             v.insert("cut_height", Val::Num(t.cut_height * sc));
-            v.insert("pierce_delay", Val::Num(if cut.mark { op.hole.mark_delay } else { t.pierce_delay }));
+            // A common-line piece starts in an existing kerf: nothing to pierce.
+            v.insert("pierce_delay", Val::Num(if cut.mark { op.hole.mark_delay } else if cut.edge_start { 0.0 } else { t.pierce_delay }));
+            v.insert("edge_start", Val::Bool(cut.edge_start));
             v.insert("mark", Val::Bool(cut.mark));
             v.insert("pierce_delay_ms", Val::Num((t.pierce_delay * 1000.0).round()));
             v.insert("end_delay", Val::Num(t.end_delay));

@@ -38,8 +38,8 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "new_document", description: "Start a new empty document (keeps machine and units).", schema: || obj(json!({}), &[]) },
         CommandInfo {
             name: "set_sheet",
-            description: "Set sheet size/material/thickness and display units ('inch' or 'mm').",
-            schema: || obj(json!({"width": {"type": "number"}, "height": {"type": "number"}, "material": {"type": "string"}, "thickness": {"type": "number"}, "units": {"type": "string", "enum": ["inch", "mm"]}}), &[]),
+            description: "Set sheet size/material/thickness, display units ('inch' or 'mm') and how many sheets the job has (laid out side by side; each gets its own G-code file). full_sheet=true drops a remnant outline.",
+            schema: || obj(json!({"width": {"type": "number"}, "height": {"type": "number"}, "material": {"type": "string"}, "thickness": {"type": "number"}, "units": {"type": "string", "enum": ["inch", "mm"]}, "sheets": {"type": "integer"}, "full_sheet": {"type": "boolean"}}), &[]),
         },
         CommandInfo {
             name: "add_shape",
@@ -71,6 +71,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "join", description: "Join open paths whose ends touch (within tolerance, doc units) into longer paths / closed loops. ids omitted = all.", schema: || obj(json!({"ids": {"type": "array"}, "tolerance": {"type": "number"}}), &[]) },
         CommandInfo { name: "trim", description: "Trim at a point: removes the piece of the nearest line/arc around x,y back to where other shapes cross it (like CAD trim). Coordinates in doc units.", schema: || obj(json!({"x": {"type": "number"}, "y": {"type": "number"}}), &["x", "y"]) },
         CommandInfo { name: "remove_duplicates", description: "Delete shapes stacked exactly on top of others (common in downloaded DXFs; they'd be cut twice). ids omitted = all.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
+        CommandInfo { name: "array", description: "Grid copies of shapes: cols × rows with gap (doc units) between their bounding boxes. common_line=true sets the gap to one kerf and turns on common-line cutting so shared edges are cut once.", schema: || obj(json!({"ids": {"type": "array"}, "cols": {"type": "integer"}, "rows": {"type": "integer"}, "gap": {"type": "number"}, "common_line": {"type": "boolean"}}), &["cols"]) },
         CommandInfo { name: "duplicate", description: "Copy shapes, offset by [dx,dy] in doc units. Returns new ids.", schema: || obj(json!({"ids": {"type": "array"}, "offset": {"type": "array"}}), &["ids"]) },
         CommandInfo { name: "boolean", description: "Union / subtract / intersect closed shapes (first id is the base).", schema: || obj(json!({"ids": {"type": "array"}, "op": {"type": "string", "enum": ["union", "subtract", "intersect"]}}), &["ids", "op"]) },
         CommandInfo { name: "offset", description: "Offset outlines by distance (doc units, positive = grow). keep=true keeps originals.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}, "keep": {"type": "boolean"}}), &["ids", "distance"]) },
@@ -81,11 +82,14 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "weld", description: "Merge overlapping shapes (script text, layered art) into one clean outline set so overlaps aren't cut through.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
         CommandInfo { name: "backing_plate", description: "Make a solid plate around art: offsets the selected shapes' outlines by distance (doc units) and merges them. Great for turning letters or silhouettes into one connected piece.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}}), &["distance"]) },
         CommandInfo { name: "add_bridges", description: "Stencil bridges so islands (letter centres) stay attached. width in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "width": {"type": "number"}, "vertical": {"type": "boolean"}}), &["ids"]) },
-        CommandInfo { name: "nest", description: "True-shape nest shapes onto the sheet. spacing/margin in doc units, rotation_step degrees (0 = none). copies = total quantity of the given shapes; fill=true adds as many copies as fit.", schema: || obj(json!({"ids": {"type": "array"}, "spacing": {"type": "number"}, "margin": {"type": "number"}, "rotation_step": {"type": "number"}, "copies": {"type": "integer"}, "fill": {"type": "boolean"}}), &[]) },
+        CommandInfo { name: "nest", description: "True-shape nest shapes onto the sheet, around anything already on it. spacing/margin in doc units, rotation_step degrees (0 = none). copies = total quantity of the given shapes; fill=true adds as many copies as fit on one sheet. sheets = how many sheets it may use (overflow goes onto sheet 2, 3, …). gravity 'left' (leftover is a strip on the right, default) or 'bottom'. thorough=false tries only one part order.", schema: || obj(json!({"ids": {"type": "array"}, "spacing": {"type": "number"}, "margin": {"type": "number"}, "rotation_step": {"type": "number"}, "copies": {"type": "integer"}, "fill": {"type": "boolean"}, "sheets": {"type": "integer"}, "gravity": {"type": "string", "enum": ["left", "bottom"]}, "thorough": {"type": "boolean"}}), &[]) },
+        CommandInfo { name: "leftover", description: "Measure the usable leftover of a sheet (1-based) after its parts are cut: strip=true gives the biggest clean rectangle on the right or top, otherwise an outline that hugs the parts. save=name stores it in the remnant library.", schema: || obj(json!({"sheet": {"type": "integer"}, "strip": {"type": "boolean"}, "save": {"type": "string"}}), &[]) },
+        CommandInfo { name: "list_remnants", description: "List saved remnants (leftover sheet pieces).", schema: || obj(json!({}), &[]) },
+        CommandInfo { name: "use_remnant", description: "Make a saved remnant the sheet (by name or index). delete=true removes it from the library instead.", schema: || obj(json!({"name": {"type": "string"}, "index": {"type": "integer"}, "delete": {"type": "boolean"}}), &[]) },
         CommandInfo { name: "list_operations", description: "List cut operations with their settings (doc units).", schema: || obj(json!({}), &[]) },
         CommandInfo {
             name: "set_operation",
-            description: "Create or change a cut operation. index omitted = add new. Fields (doc units, feed per minute): name, enabled, side(auto/outside/inside/online), tool (cut chart name), kerf, feed, amps, pierce_height, cut_height, pierce_delay, thc, ihs, lead_in(none/line/arc), lead_in_length, lead_out, lead_out_length, overcut, layers [names], tabs (micro-joints per part), tab_width, order (optimized/nearest/left_to_right/bottom_to_top), hole_rules (size groups: [{name, enabled, limit, unit Length|Kerf|Thickness, action Normal|BestEffort|OnLine|Mark|Skip, feed_pct, thc_off, center_pierce, lead_out}]).",
+            description: "Create or change a cut operation. index omitted = add new. Fields (doc units, feed per minute): name, enabled, side(auto/outside/inside/online), tool (cut chart name), kerf, feed, amps, pierce_height, cut_height, pierce_delay, thc, ihs, lead_in(none/line/arc), lead_in_length, lead_out, lead_out_length, overcut, layers [names], tabs (micro-joints per part), tab_width, common_line (cut shared edges of parts spaced one kerf apart only once), order (optimized/nearest/left_to_right/bottom_to_top), hole_rules (size groups: [{name, enabled, limit, unit Length|Kerf|Thickness, action Normal|BestEffort|OnLine|Mark|Skip, feed_pct, thc_off, center_pierce, lead_out}]).",
             schema: || obj(json!({"index": {"type": "integer"}, "name": {"type": "string"}, "tool": {"type": "string"}, "side": {"type": "string"}, "kerf": {"type": "number"}, "feed": {"type": "number"}}), &[]),
         },
         CommandInfo { name: "remove_operation", description: "Remove an operation by index.", schema: || obj(json!({"index": {"type": "integer"}}), &["index"]) },
@@ -158,6 +162,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 "cuts": tp.cuts.len(),
                 "estimated_seconds": st.map(|s| s.seconds.round()),
                 "warnings": tp.warnings,
+                "notes": tp.notes,
             }))
         }
         "list_shapes" => {
@@ -206,7 +211,13 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             if let Some(m) = s(p, "material") {
                 doc.sheet.material = m.into();
             }
-            Ok(json!({"ok": true}))
+            if let Some(n) = p.get("sheets").and_then(|v| v.as_u64()) {
+                doc.sheet_count = (n as usize).clamp(1, 100);
+            }
+            if p.get("full_sheet").and_then(|v| v.as_bool()).unwrap_or(false) {
+                doc.sheet.outline = None;
+            }
+            Ok(json!({"ok": true, "sheets": doc.sheet_count, "remnant": doc.sheet.outline.is_some()}))
         }
         "add_shape" => {
             let kind = s(p, "type").ok_or("missing type")?;
@@ -450,6 +461,35 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             let ids = ids(doc, p);
             Ok(json!({"removed": doc.remove_duplicates(&ids)}))
         }
+        "array" => {
+            let ids = ids(doc, p);
+            let bb = doc.bbox_of(&ids);
+            if bb.is_empty() {
+                return Err("nothing to copy".into());
+            }
+            let cols = p.get("cols").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 500) as usize;
+            let rows = p.get("rows").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 500) as usize;
+            let cl = p.get("common_line").and_then(|v| v.as_bool()).unwrap_or(false);
+            let kerf = doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+            let gap = if cl { kerf } else { num(p, "gap").map(mm).unwrap_or(0.25 * 25.4) };
+            let mut all = vec![];
+            for r in 0..rows {
+                for c in 0..cols {
+                    if r == 0 && c == 0 {
+                        continue;
+                    }
+                    all.extend(doc.duplicate(&ids, v2(c as f64 * (bb.w() + gap), r as f64 * (bb.h() + gap))));
+                }
+            }
+            if cl {
+                for op in &mut doc.operations {
+                    if op.tabs == 0 {
+                        op.common_line = true;
+                    }
+                }
+            }
+            Ok(json!({"ids": all, "gap": round(u.from_mm(gap))}))
+        }
         "duplicate" => {
             let ids = ids(doc, p);
             let off = pt(p, "offset").map(|o| v2(mm(o.x), mm(o.y))).unwrap_or(v2(12.7, 0.0));
@@ -636,9 +676,20 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             if let Some(x) = num(p, "rotation_step") {
                 o.rotation_step = x;
             }
+            if let Some(g) = s(p, "gravity") {
+                o.gravity = if g.starts_with('b') { crate::nest::Gravity::Bottom } else { crate::nest::Gravity::Left };
+            }
+            if let Some(t) = p.get("thorough").and_then(|v| v.as_bool()) {
+                o.thorough = t;
+            }
             let kerf = doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
             let copies = p.get("copies").and_then(|v| v.as_u64()).unwrap_or(1) as usize;
             let fill = p.get("fill").and_then(|v| v.as_bool()).unwrap_or(false);
+            let sheets = p.get("sheets").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 100) as usize;
+            if sheets > 1 && !fill {
+                let (r, all) = crate::nest::nest_copies_sheets(doc, &ids, kerf, &o, copies, sheets);
+                return Ok(json!({"placed": r.placed(), "per_sheet": r.per_sheet, "unplaced": r.unplaced.len(), "utilisation_pct": r.utilisation.iter().map(|u| (u * 1000.0).round() / 10.0).collect::<Vec<_>>(), "sheets": doc.sheet_count, "ids": all, "summary": r.summary()}));
+            }
             if copies > 1 || fill {
                 let (r, all) = crate::nest::nest_copies(doc, &ids, kerf, &o, copies, fill);
                 return Ok(json!({"placed": r.placed.len(), "unplaced": r.unplaced.len(), "utilisation_pct": (r.utilisation * 1000.0).round() / 10.0, "ids": all}));
@@ -648,6 +699,47 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 doc.transform_entities(ents, xf, ctx.fonts);
             }
             Ok(json!({"placed": r.placed.len(), "unplaced": r.unplaced.len(), "utilisation_pct": (r.utilisation * 1000.0).round() / 10.0}))
+        }
+        "leftover" => {
+            let k = p.get("sheet").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize - 1;
+            if k >= doc.sheet_count.max(1) {
+                return Err(format!("the job has {} sheet(s)", doc.sheet_count.max(1)));
+            }
+            let strip = p.get("strip").and_then(|v| v.as_bool()).unwrap_or(true);
+            let kerf = doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+            let (c, area) = crate::nest::leftover(doc, k, kerf + 0.25 * 25.4, strip).ok_or("nothing worth keeping on that sheet")?;
+            let bb = c.bbox();
+            let mut out = json!({"area": round(u.from_mm(u.from_mm(area))), "pct_of_sheet": ((area / (doc.sheet.w * doc.sheet.h)) * 1000.0).round() / 10.0, "bbox": [round(u.from_mm(bb.min.x)), round(u.from_mm(bb.min.y)), round(u.from_mm(bb.max.x)), round(u.from_mm(bb.max.y))], "points": c.verts.len()});
+            if let Some(name) = s(p, "save") {
+                let dir = ctx.config_dir.as_deref().ok_or("no config folder")?;
+                let mut list = crate::library::load_remnants(dir);
+                list.push(crate::library::remnant_from(&doc.sheet, &c, strip, name));
+                crate::library::save_remnants(dir, &list)?;
+                out["saved"] = json!(name);
+            }
+            Ok(out)
+        }
+        "list_remnants" => {
+            let dir = ctx.config_dir.as_deref().ok_or("no config folder")?;
+            let list = crate::library::load_remnants(dir);
+            Ok(json!(list.iter().enumerate().map(|(i, r)| json!({"index": i, "name": r.name, "material": r.material, "thickness": round(u.from_mm(r.thickness)), "w": round(u.from_mm(r.w)), "h": round(u.from_mm(r.h)), "shaped": r.outline.is_some(), "area": round(u.from_mm(u.from_mm(r.area()))), "date": r.date})).collect::<Vec<_>>()))
+        }
+        "use_remnant" => {
+            let dir = ctx.config_dir.as_deref().ok_or("no config folder")?;
+            let mut list = crate::library::load_remnants(dir);
+            let i = match (s(p, "name"), p.get("index").and_then(|v| v.as_u64())) {
+                (Some(n), _) => list.iter().position(|r| r.name.eq_ignore_ascii_case(n)).ok_or("no remnant with that name")?,
+                (None, Some(i)) if (i as usize) < list.len() => i as usize,
+                _ => return Err("give name or index (see list_remnants)".into()),
+            };
+            if p.get("delete").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let r = list.remove(i);
+                crate::library::save_remnants(dir, &list)?;
+                return Ok(json!({"deleted": r.name}));
+            }
+            doc.sheet.use_remnant(&list[i]);
+            doc.sheet_count = 1;
+            Ok(json!({"sheet": list[i].name, "w": round(u.from_mm(doc.sheet.w)), "h": round(u.from_mm(doc.sheet.h)), "shaped": doc.sheet.outline.is_some()}))
         }
         "list_operations" => Ok(json!(doc.operations.iter().enumerate().map(|(i, o)| op_json(doc, i, o)).collect::<Vec<_>>())),
         "set_operation" => {
@@ -725,6 +817,9 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             }
             if let Some(v) = num(p, "tab_width") {
                 op.tab_width = mm(v);
+            }
+            if let Some(v) = p.get("common_line").and_then(|v| v.as_bool()) {
+                op.common_line = v;
             }
             if let Some(v) = s(p, "order") {
                 op.order = match v {
@@ -918,6 +1013,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 "rapid_length": round(u.from_mm(st.rapid_length)),
                 "estimated_time": crate::util::fmt_duration(st.seconds),
                 "warnings": tp.warnings,
+                "notes": tp.notes,
                 "adjusted": tp.adjusted.iter().map(|a| json!({"id": a.entity, "what": a.kind.describe(), "size": round(u.from_mm(a.size)), "group": a.group})).collect::<Vec<_>>(),
                 "hole_groups": tp.groups.iter().map(|g| json!({"group": g.0, "action": g.1.label(), "feed_pct": g.2, "holes": g.3})).collect::<Vec<_>>(),
             }))
@@ -931,8 +1027,35 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             let post = ctx.posts.iter().find(|x| x.name == m.post).or(ctx.posts.first()).ok_or("no post")?;
             let path = s(p, "path");
             let fname = path.and_then(|x| std::path::Path::new(x).file_stem().map(|s| s.to_string_lossy().to_string())).unwrap_or_else(|| "program".into());
+            let dry = p.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
+            if doc.sheet_count > 1 {
+                // One program per sheet, each in that sheet's own coordinates.
+                let mut files = vec![];
+                for (k, t) in tp.split_sheets(doc).iter().enumerate() {
+                    if t.cuts.is_empty() {
+                        continue;
+                    }
+                    let name = format!("{fname}-sheet{}", k + 1);
+                    let mut g = post.run(&crate::post::PostInput { doc, toolpath: t, machine: m, filename: &name });
+                    if dry {
+                        g = crate::post::dry_run(&g);
+                    }
+                    let written = match path {
+                        Some(pth) => {
+                            let pp = std::path::Path::new(pth);
+                            let ext = pp.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| post.extension.clone());
+                            let target = pp.with_file_name(format!("{name}.{ext}"));
+                            std::fs::write(&target, &g).map_err(|e| e.to_string())?;
+                            Some(target.display().to_string())
+                        }
+                        None => None,
+                    };
+                    files.push(json!({"sheet": k + 1, "cuts": t.cuts.len(), "lines": g.lines().count(), "written": written}));
+                }
+                return Ok(json!({"post": post.name, "sheets": files}));
+            }
             let mut g = post.run(&crate::post::PostInput { doc, toolpath: &tp, machine: m, filename: &fname });
-            if p.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false) {
+            if dry {
                 g = crate::post::dry_run(&g);
             }
             if let Some(path) = path {
@@ -1031,7 +1154,7 @@ fn op_json(doc: &Document, i: usize, o: &Operation) -> Value {
         "lead_in": format!("{:?}", o.lead_in.kind).to_lowercase(), "lead_in_length": round(u.from_mm(o.lead_in.length)),
         "lead_out": format!("{:?}", o.lead_out.kind).to_lowercase(), "lead_out_length": round(u.from_mm(o.lead_out.length)),
         "overcut": round(u.from_mm(o.overcut)),
-        "tabs": o.tabs, "tab_width": round(u.from_mm(o.tab_width)), "order": format!("{:?}", o.order).to_lowercase(),
+        "tabs": o.tabs, "tab_width": round(u.from_mm(o.tab_width)), "common_line": o.common_line, "order": format!("{:?}", o.order).to_lowercase(),
     })
 }
 
@@ -1148,12 +1271,24 @@ body{{font-family:system-ui,sans-serif;margin:24px;color:#222}} h1{{margin:0 0 4
 /// Quick SVG render of the document and toolpath (for agents and reports).
 pub fn preview_svg(doc: &Document, with_tp: bool) -> String {
     use std::fmt::Write;
-    let mut bb = BBox::from_pts(V2::ZERO, v2(doc.sheet.w, doc.sheet.h));
+    let n = doc.sheet_count.max(1);
+    let mut bb = BBox::from_pts(V2::ZERO, doc.sheet_origin(n - 1) + v2(doc.sheet.w, doc.sheet.h));
     bb = bb.union(&doc.bbox()).expand(10.0);
     let h = bb.max.y;
     let mut s = String::new();
     let _ = writeln!(s, r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{} {} {} {}" width="1000" style="background:#1d2129">"##, bb.min.x, h - bb.max.y, bb.w(), bb.h());
-    let _ = writeln!(s, r##"<rect x="0" y="{}" width="{}" height="{}" fill="#2c3340" stroke="#56627a" stroke-width="0.5"/>"##, h - doc.sheet.h, doc.sheet.w, doc.sheet.h);
+    for k in 0..n {
+        let o = doc.sheet_origin(k);
+        match &doc.sheet.outline {
+            None => {
+                let _ = writeln!(s, r##"<rect x="{}" y="{}" width="{}" height="{}" fill="#2c3340" stroke="#56627a" stroke-width="0.5"/>"##, o.x, h - doc.sheet.h, doc.sheet.w, doc.sheet.h);
+            }
+            Some(c) => {
+                let _ = writeln!(s, r##"<rect x="{}" y="{}" width="{}" height="{}" fill="#23272f" stroke="#3a4150" stroke-width="0.4"/>"##, o.x, h - doc.sheet.h, doc.sheet.w, doc.sheet.h);
+                let _ = writeln!(s, r##"<path d="{}" fill="#2c3340" stroke="#56627a" stroke-width="0.5"/>"##, crate::export::contour_path(&c.transformed(&crate::geom::Xform::translate(o)), h, 0.0));
+            }
+        }
+    }
     for e in &doc.entities {
         let [r, g, b] = doc.layer(e.layer).map(|l| l.color).unwrap_or([200, 200, 200]);
         for c in &e.contours {

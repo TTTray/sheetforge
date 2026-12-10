@@ -17,11 +17,22 @@ pub struct NestOpts {
     pub cell: f64,
     /// Allow parts inside holes of other parts.
     pub fill_holes: bool,
+    /// Which way parts pack: Left leaves the leftover as a clean strip on the right (best for
+    /// remnants), Bottom leaves it along the top.
+    pub gravity: Gravity,
+    /// Try several part orders and keep the tightest result (slower, usually better).
+    pub thorough: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Gravity {
+    Left,
+    Bottom,
 }
 
 impl Default for NestOpts {
     fn default() -> Self {
-        NestOpts { spacing: 0.25 * 25.4, margin: 0.25 * 25.4, rotation_step: 90.0, cell: 0.0, fill_holes: true }
+        NestOpts { spacing: 0.25 * 25.4, margin: 0.25 * 25.4, rotation_step: 90.0, cell: 0.0, fill_holes: true, gravity: Gravity::Left, thorough: true }
     }
 }
 
@@ -38,6 +49,9 @@ pub struct NestResult {
     pub placed: Vec<(Vec<Id>, Xform)>,
     pub unplaced: Vec<Vec<Id>>,
     pub utilisation: f64,
+    /// How far along the gravity direction the parts reach (mm, from the sheet edge, plus one
+    /// spacing): the rest of the sheet is a clean remnant.
+    pub extent: f64,
 }
 
 /// Find parts among the given entities: each top-level closed loop and everything inside it.
@@ -127,6 +141,7 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
     merged
 }
 
+#[derive(Clone)]
 struct Mask {
     w: usize,
     h: usize,
@@ -144,9 +159,6 @@ impl Mask {
     }
     fn row(&self, y: usize) -> &[u64] {
         &self.rows[y * self.words..(y + 1) * self.words]
-    }
-    fn count(&self) -> usize {
-        self.rows.iter().map(|w| w.count_ones() as usize).sum()
     }
 }
 
@@ -237,96 +249,604 @@ fn stamp(sheet: &mut Mask, part: &Mask, px: usize, py: usize) {
     }
 }
 
-pub fn nest(doc: &Document, ids: &[Id], kerf: f64, opts: &NestOpts) -> NestResult {
-    let parts = find_parts(doc, ids);
-    let mut res = NestResult::default();
-    let (sw, sh) = (doc.sheet.w, doc.sheet.h);
-    let cell = if opts.cell > 0.0 { opts.cell } else { (sw.max(sh) / 350.0).max(0.5) };
-    let gw = ((sw - 2.0 * opts.margin) / cell).floor().max(1.0) as usize;
-    let gh = ((sh - 2.0 * opts.margin) / cell).floor().max(1.0) as usize;
-    let mut sheet = Mask::new(gw, gh);
-    let grow = (opts.spacing + kerf) * 0.5 + cell * 0.75;
-    let mut order: Vec<usize> = (0..parts.len()).collect();
-    order.sort_by(|&a, &b| parts[b].area.partial_cmp(&parts[a].area).unwrap());
-    let rotations: Vec<f64> = if opts.rotation_step <= 0.0 {
-        vec![0.0]
-    } else {
-        let n = (360.0 / opts.rotation_step).round().max(1.0) as usize;
-        (0..n).map(|i| (i as f64 * opts.rotation_step).to_radians()).collect()
+/// One rasterised orientation of a part.
+struct Shape {
+    rot: f64,
+    mask: Mask,
+    bbmin: V2,
+    /// Centre of mass of the mask (cells from its corner). Placing by the centre of mass rather
+    /// than the corner makes odd shapes (triangles, L-brackets) turn to interlock.
+    com: (f64, f64),
+}
+
+/// Rasterise every part at every rotation once (the expensive bit), shared by all orders tried.
+fn part_shapes(part: &Part, rotations: &[f64], grow: f64, cell: f64, fill_holes: bool, gw: usize, gh: usize) -> Vec<Shape> {
+    let c0 = part.outer.bbox().center();
+    let mut out = vec![];
+    for &rot in rotations {
+        let xf = Xform::rotate(rot).then_after(&Xform::translate(-c0));
+        let outer = part.outer.transformed(&xf);
+        let Some(grown) = offset_outward(&outer, grow).into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) else { continue };
+        let mut loops = vec![grown.flatten(cell * 0.25)];
+        if fill_holes {
+            for h in &part.holes {
+                for s in offset_outward(&h.transformed(&xf), -grow) {
+                    loops.push(s.flatten(cell * 0.25));
+                }
+            }
+        }
+        let bb = grown.bbox();
+        let w = (bb.w() / cell).ceil() as usize + 1;
+        let h = (bb.h() / cell).ceil() as usize + 1;
+        if w > gw || h > gh {
+            continue;
+        }
+        let mask = rasterize(&loops, bb.min, cell, w, h);
+        let com = com_of(&mask);
+        out.push(Shape { rot, mask, bbmin: bb.min, com });
+    }
+    out
+}
+
+/// The sheet's own shape as blocked cells (for remnants that aren't rectangles).
+fn sheet_mask(doc: &Document, opts: &NestOpts, cell: f64, gw: usize, gh: usize) -> Mask {
+    let mut m = Mask::new(gw, gh);
+    if let Some(outline) = &doc.sheet.outline {
+        // Allowed = inside the outline shrunk by the margin; everything else is blocked.
+        let inner: Vec<Vec<V2>> = offset_outward(outline, -opts.margin).iter().map(|c| c.flatten(cell * 0.25)).collect();
+        let allowed = rasterize(&inner, v2(opts.margin, opts.margin), cell, gw, gh);
+        for i in 0..m.rows.len() {
+            m.rows[i] = !allowed.rows[i];
+        }
+        // Clear the padding bits past the last column.
+        let extra = m.words * 64 - gw;
+        if extra > 0 {
+            let keep = u64::MAX >> extra;
+            for y in 0..gh {
+                m.rows[y * m.words + m.words - 1] &= keep;
+            }
+        }
+    }
+    m
+}
+
+fn com_of(mask: &Mask) -> (f64, f64) {
+    let (mut sx, mut sy, mut n) = (0.0, 0.0, 0.0);
+    for y in 0..mask.h {
+        for x in 0..mask.w {
+            if mask.rows[y * mask.words + x / 64] >> (x % 64) & 1 == 1 {
+                sx += x as f64;
+                sy += y as f64;
+                n += 1.0;
+            }
+        }
+    }
+    if n > 0.0 { (sx / n, sy / n) } else { (mask.w as f64 / 2.0, mask.h as f64 / 2.0) }
+}
+
+/// One way to place a unit: its mask plus where each member part sits inside it.
+struct UnitShape {
+    mask: Mask,
+    com: (f64, f64),
+    /// (part index, that part's shape index, mask offset x, y in cells)
+    members: Vec<(usize, usize, usize, usize)>,
+}
+
+/// What the nester moves as one piece: a single part, or two identical parts interlocked
+/// (one turned 180°), which is how triangles, L-brackets and wedges pack tightly.
+struct Unit {
+    parts: Vec<usize>,
+    shapes: Vec<UnitShape>,
+    area: f64,
+    w: f64,
+    h: f64,
+}
+
+fn single_unit(pi: usize, part: &Part, shapes: &[Shape]) -> Unit {
+    let bb = part.outer.bbox();
+    Unit {
+        parts: vec![pi],
+        shapes: shapes.iter().enumerate().map(|(si, sh)| UnitShape { mask: sh.mask.clone(), com: sh.com, members: vec![(pi, si, 0, 0)] }).collect(),
+        area: part.area,
+        w: bb.w(),
+        h: bb.h(),
+    }
+}
+
+/// Tightest spot for `b` next to `a` (smallest combined bounding box). Returns the union mask and
+/// the offsets of a and b inside it.
+fn pair_masks(a: &Mask, b: &Mask) -> Option<(Mask, (usize, usize), (usize, usize))> {
+    let (cw, ch) = (a.w + 2 * b.w, a.h + 2 * b.h);
+    let mut canvas = Mask::new(cw, ch);
+    stamp(&mut canvas, a, b.w, b.h);
+    let mut best: Option<(usize, usize, isize, isize)> = None; // (area, max side, dx, dy)
+    for dy in -(b.h as isize - 1)..=(a.h as isize - 1) {
+        for dx in -(b.w as isize - 1)..=(a.w as isize - 1) {
+            let uw = (a.w as isize).max(dx + b.w as isize) - dx.min(0);
+            let uh = (a.h as isize).max(dy + b.h as isize) - dy.min(0);
+            let area = (uw * uh) as usize;
+            let side = uw.max(uh) as usize;
+            if best.is_some_and(|bb| (area, side) >= (bb.0, bb.1)) {
+                continue;
+            }
+            if !collides(&canvas, b, (b.w as isize + dx) as usize, (b.h as isize + dy) as usize) {
+                best = Some((area, side, dx, dy));
+            }
+        }
+    }
+    let (_, _, dx, dy) = best?;
+    let oa = ((-dx).max(0) as usize, (-dy).max(0) as usize);
+    let ob = (dx.max(0) as usize, dy.max(0) as usize);
+    let uw = (oa.0 + a.w).max(ob.0 + b.w);
+    let uh = (oa.1 + a.h).max(ob.1 + b.h);
+    let mut m = Mask::new(uw, uh);
+    stamp(&mut m, a, oa.0, oa.1);
+    stamp(&mut m, b, ob.0, ob.1);
+    Some((m, oa, ob))
+}
+
+/// Pair up identical parts that pack badly on their own. None if nothing was worth pairing.
+fn paired_units(parts: &[Part], shapes: &[Vec<Shape>], gw: usize, gh: usize) -> Option<Vec<Unit>> {
+    use std::f64::consts::{PI, TAU};
+    // Same geometry ⇒ same signature (copies, or the same part drawn twice).
+    let sig = |p: &Part| {
+        let bb = p.outer.bbox();
+        ((p.area * 10.0).round() as i64, (bb.w() * 10.0).round() as i64, (bb.h() * 10.0).round() as i64, p.holes.len())
     };
-    let mut used_area = 0.0;
-    for &pi in &order {
-        let part = &parts[pi];
-        let c0 = part.outer.bbox().center();
-        let mut best: Option<(usize, usize, f64, Mask, V2)> = None; // (x, y, rot, mask, origin offset)
-        for &rot in &rotations {
-            let xf = Xform::rotate(rot).then_after(&Xform::translate(-c0));
-            let outer = part.outer.transformed(&xf);
-            let grown = offset_outward(&outer, grow);
-            let Some(grown) = grown.into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) else { continue };
-            let mut loops = vec![grown.flatten(cell * 0.25)];
-            if opts.fill_holes {
-                for h in &part.holes {
-                    let hh = h.transformed(&xf);
-                    for s in offset_outward(&hh, -grow) {
-                        loops.push(s.flatten(cell * 0.25));
+    let mut groups: Vec<((i64, i64, i64, usize), Vec<usize>)> = vec![];
+    for (i, p) in parts.iter().enumerate() {
+        let s = sig(p);
+        match groups.iter_mut().find(|g| g.0 == s) {
+            Some(g) => g.1.push(i),
+            None => groups.push((s, vec![i])),
+        }
+    }
+    let mut units = vec![];
+    let mut any = false;
+    for (_, members) in groups {
+        let p0 = members[0];
+        let bb = parts[p0].outer.bbox();
+        let fill = parts[p0].area / (bb.w() * bb.h()).max(1e-9);
+        let mut pair_shapes: Vec<(Mask, (usize, usize), usize, (usize, usize), usize)> = vec![];
+        if members.len() >= 2 && fill < 0.8 {
+            for (si, a) in shapes[p0].iter().enumerate() {
+                let want = (a.rot + PI).rem_euclid(TAU);
+                let Some(sj) = shapes[p0].iter().position(|b| ((b.rot.rem_euclid(TAU) - want).abs() < 1e-6) || ((b.rot.rem_euclid(TAU) - want).abs() - TAU).abs() < 1e-6) else { continue };
+                if let Some((m, oa, ob)) = pair_masks(&a.mask, &shapes[p0][sj].mask) {
+                    // Only worth it if the pair is clearly smaller than two separate boxes.
+                    let single = (a.mask.w * a.mask.h) as f64;
+                    if ((m.w * m.h) as f64) < 1.8 * single && m.w <= gw && m.h <= gh {
+                        pair_shapes.push((m, oa, si, ob, sj));
                     }
                 }
             }
-            let bb = grown.bbox();
-            let w = (bb.w() / cell).ceil() as usize + 1;
-            let h = (bb.h() / cell).ceil() as usize + 1;
+        }
+        if pair_shapes.is_empty() {
+            units.extend(members.iter().map(|&pi| single_unit(pi, &parts[pi], &shapes[pi])));
+            continue;
+        }
+        any = true;
+        let mut it = members.chunks(2);
+        for ch in &mut it {
+            if ch.len() == 2 {
+                let (pa, pb) = (ch[0], ch[1]);
+                let shp: Vec<UnitShape> = pair_shapes
+                    .iter()
+                    .map(|(m, oa, si, ob, sj)| UnitShape { mask: m.clone(), com: com_of(m), members: vec![(pa, *si, oa.0, oa.1), (pb, *sj, ob.0, ob.1)] })
+                    .collect();
+                let (w, h) = (bb.w().max(bb.h()) * 1.2, bb.w().min(bb.h()) * 1.2);
+                units.push(Unit { parts: vec![pa, pb], shapes: shp, area: parts[pa].area + parts[pb].area, w, h });
+            } else {
+                units.push(single_unit(ch[0], &parts[ch[0]], &shapes[ch[0]]));
+            }
+        }
+    }
+    any.then_some(units)
+}
+
+/// Place units in `order` greedily. Returns placements (unit, shape, x, y), unplaced units and
+/// the extent used along the gravity axis (cells).
+fn place_in_order(units: &[Unit], order: &[usize], base: &Mask, gravity: Gravity) -> (Vec<(usize, usize, usize, usize)>, Vec<usize>, usize) {
+    let mut sheet = base.clone();
+    let (gw, gh) = (sheet.w, sheet.h);
+    let mut placed = vec![];
+    let mut unplaced = vec![];
+    let mut extent = 0usize;
+    for &ui in order {
+        let mut best: Option<(usize, usize, usize, f64)> = None; // (shape, x, y, score)
+        for (si, sh) in units[ui].shapes.iter().enumerate() {
+            let (w, h) = (sh.mask.w, sh.mask.h);
             if w > gw || h > gh {
                 continue;
             }
-            let mask = rasterize(&loops, bb.min, cell, w, h);
-            // Bottom-left: lowest y, then lowest x.
+            // Score = where the centre of mass lands along the gravity axis (then across it).
+            let (along, across) = match gravity {
+                Gravity::Left => (sh.com.0, sh.com.1),
+                Gravity::Bottom => (sh.com.1, sh.com.0),
+            };
+            let limit = best.map(|b| (b.3 - along).floor().max(0.0) as usize).unwrap_or(usize::MAX);
             let found = 'search: {
-                let limit_y = best.as_ref().map(|b| b.1).unwrap_or(gh);
-                for y in 0..=(gh - h).min(limit_y) {
-                    for x in 0..=(gw - w) {
-                        if !collides(&sheet, &mask, x, y) {
-                            break 'search Some((x, y));
+                match gravity {
+                    Gravity::Left => {
+                        for x in 0..=(gw - w).min(limit) {
+                            for y in 0..=(gh - h) {
+                                if !collides(&sheet, &sh.mask, x, y) {
+                                    break 'search Some((x, y));
+                                }
+                            }
+                        }
+                    }
+                    Gravity::Bottom => {
+                        for y in 0..=(gh - h).min(limit) {
+                            for x in 0..=(gw - w) {
+                                if !collides(&sheet, &sh.mask, x, y) {
+                                    break 'search Some((x, y));
+                                }
+                            }
                         }
                     }
                 }
                 None
             };
             if let Some((x, y)) = found {
-                let better = match &best {
-                    None => true,
-                    Some(b) => (y, x) < (b.1, b.0),
+                let (a, c) = match gravity {
+                    Gravity::Left => (x as f64, y as f64),
+                    Gravity::Bottom => (y as f64, x as f64),
                 };
-                if better {
-                    best = Some((x, y, rot, mask, bb.min));
+                let score = a + along + (c + across) * 1e-3;
+                if best.is_none_or(|b| score < b.3) {
+                    best = Some((si, x, y, score));
                 }
             }
         }
         match best {
-            Some((x, y, rot, mask, bbmin)) => {
-                stamp(&mut sheet, &mask, x, y);
-                // World position of the mask's corner on the sheet.
-                let corner = v2(opts.margin + x as f64 * cell, opts.margin + y as f64 * cell);
-                let xf = Xform::translate(corner - bbmin).then_after(&Xform::rotate(rot)).then_after(&Xform::translate(-c0));
-                used_area += part.area;
-                res.placed.push((part.entities.clone(), xf));
+            Some((si, x, y, _)) => {
+                let m = &units[ui].shapes[si].mask;
+                stamp(&mut sheet, m, x, y);
+                extent = extent.max(match gravity {
+                    Gravity::Left => x + m.w,
+                    Gravity::Bottom => y + m.h,
+                });
+                placed.push((ui, si, x, y));
             }
-            None => res.unplaced.push(part.entities.clone()),
+            None => unplaced.push(ui),
         }
     }
-    let _ = sheet.count();
-    res.utilisation = used_area / (sw * sh);
+    (placed, unplaced, extent)
+}
+
+/// Nest onto the first sheet. Other cut shapes already on the sheet are kept out of the way of.
+pub fn nest(doc: &Document, ids: &[Id], kerf: f64, opts: &NestOpts) -> NestResult {
+    nest_on(doc, ids, kerf, opts, 0)
+}
+
+/// Entities on cut layers, not in `ids`, that sit on sheet `k`.
+fn obstacles_on(doc: &Document, ids: &[Id], k: usize) -> Vec<Id> {
+    let org = doc.sheet_origin(k);
+    let sheet = BBox::from_pts(org, org + v2(doc.sheet.w, doc.sheet.h));
+    doc.entities
+        .iter()
+        .filter(|e| !ids.contains(&e.id) && doc.layer(e.layer).is_none_or(|l| l.cut))
+        .filter(|e| {
+            let bb = e.bbox();
+            !bb.is_empty() && sheet.intersects(&bb)
+        })
+        .map(|e| e.id)
+        .collect()
+}
+
+/// Nest onto sheet `k` (0-based). Placements are world transforms.
+pub fn nest_on(doc: &Document, ids: &[Id], kerf: f64, opts: &NestOpts, k: usize) -> NestResult {
+    let parts = find_parts(doc, ids);
+    let mut res = NestResult::default();
+    let (sw, sh) = (doc.sheet.w, doc.sheet.h);
+    let cell = if opts.cell > 0.0 { opts.cell } else { (sw.max(sh) / 350.0).max(0.5) };
+    let gw = ((sw - 2.0 * opts.margin) / cell).floor().max(1.0) as usize;
+    let gh = ((sh - 2.0 * opts.margin) / cell).floor().max(1.0) as usize;
+    let mut base = sheet_mask(doc, opts, cell, gw, gh);
+    let grow = (opts.spacing + kerf) * 0.5 + cell * 0.75;
+    // Parts already on this sheet that aren't being nested stay where they are.
+    let org = doc.sheet_origin(k);
+    let raster_org = org + v2(opts.margin, opts.margin);
+    let obstacle_ids = obstacles_on(doc, ids, k);
+    let mut used_by_obstacles = 0.0;
+    for part in find_parts(doc, &obstacle_ids) {
+        used_by_obstacles += part.area;
+        let mut loops: Vec<Vec<V2>> = offset_outward(&part.outer, grow).iter().map(|c| c.flatten(cell * 0.25)).collect();
+        if opts.fill_holes {
+            for h in &part.holes {
+                for c in offset_outward(h, -grow) {
+                    loops.push(c.flatten(cell * 0.25));
+                }
+            }
+        }
+        let m = rasterize(&loops, raster_org, cell, gw, gh);
+        for (a, b) in base.rows.iter_mut().zip(&m.rows) {
+            *a |= *b;
+        }
+    }
+    // Loose open shapes (no closed loop) block their bounding box.
+    let claimed: Vec<Id> = find_parts(doc, &obstacle_ids).into_iter().flat_map(|p| p.entities).collect();
+    for id in obstacle_ids.iter().filter(|i| !claimed.contains(i)) {
+        if let Some(e) = doc.entity(*id) {
+            let bb = e.bbox().expand(grow);
+            let r = Contour::rect(bb.min, bb.max).flatten(cell);
+            let m = rasterize(&[r], raster_org, cell, gw, gh);
+            for (a, b) in base.rows.iter_mut().zip(&m.rows) {
+                *a |= *b;
+            }
+        }
+    }
+    let rotations: Vec<f64> = if opts.rotation_step <= 0.0 {
+        vec![0.0]
+    } else {
+        let n = (360.0 / opts.rotation_step).round().max(1.0) as usize;
+        (0..n).map(|i| (i as f64 * opts.rotation_step).to_radians()).collect()
+    };
+    let shapes: Vec<Vec<Shape>> = parts.iter().map(|p| part_shapes(p, &rotations, grow, cell, opts.fill_holes, gw, gh)).collect();
+    // Unit sets to try: every part on its own, and identical awkward parts paired up.
+    let mut sets: Vec<Vec<Unit>> = vec![parts.iter().enumerate().map(|(i, p)| single_unit(i, p, &shapes[i])).collect()];
+    if let Some(p) = paired_units(&parts, &shapes, gw, gh) {
+        sets.push(p);
+    }
+    // Candidate orders: biggest area first, then tallest / widest / longest-side / bbox first.
+    let orders_for = |units: &[Unit]| -> Vec<Vec<usize>> {
+        let by = |f: &dyn Fn(&Unit) -> f64| {
+            let mut o: Vec<usize> = (0..units.len()).collect();
+            o.sort_by(|&a, &b| f(&units[b]).partial_cmp(&f(&units[a])).unwrap());
+            o
+        };
+        let mut orders = vec![by(&|u| u.area)];
+        if opts.thorough && units.len() > 1 {
+            orders.push(by(&|u| u.h));
+            orders.push(by(&|u| u.w));
+            orders.push(by(&|u| u.w.max(u.h)));
+            orders.push(by(&|u| u.w * u.h));
+            orders.dedup();
+        }
+        orders
+    };
+    let unplaced_parts = |set: &[Unit], un: &[usize]| un.iter().map(|&u| set[u].parts.len()).sum::<usize>();
+    let mut best: Option<(usize, Vec<(usize, usize, usize, usize)>, Vec<usize>, usize)> = None;
+    for (si, set) in sets.iter().enumerate() {
+        for o in orders_for(set) {
+            let (placed, un, ext) = place_in_order(set, &o, &base, opts.gravity);
+            let better = match &best {
+                None => true,
+                // Fewer parts left over wins; then the tighter pack along the gravity axis.
+                Some(b) => (unplaced_parts(set, &un), ext) < (unplaced_parts(&sets[b.0], &b.2), b.3),
+            };
+            if better {
+                best = Some((si, placed, un, ext));
+            }
+        }
+    }
+    let (set_i, placed, unplaced, extent) = best.unwrap_or_default();
+    let units = &sets[set_i];
+    let mut used_area = 0.0;
+    for (ui, usi, x, y) in placed {
+        for &(pi, si, ox, oy) in &units[ui].shapes[usi].members {
+            let part = &parts[pi];
+            let shp = &shapes[pi][si];
+            let c0 = part.outer.bbox().center();
+            let corner = org + v2(opts.margin + (x + ox) as f64 * cell, opts.margin + (y + oy) as f64 * cell);
+            let xf = Xform::translate(corner - shp.bbmin).then_after(&Xform::rotate(shp.rot)).then_after(&Xform::translate(-c0));
+            used_area += part.area;
+            res.placed.push((part.entities.clone(), xf));
+        }
+    }
+    for ui in unplaced {
+        for &pi in &units[ui].parts {
+            res.unplaced.push(parts[pi].entities.clone());
+        }
+    }
+    res.utilisation = (used_area + used_by_obstacles) / (sw * sh);
+    res.extent = opts.margin + extent as f64 * cell + opts.spacing;
     res
+}
+
+/// What a multi-sheet nest did.
+#[derive(Debug, Default)]
+pub struct SheetsResult {
+    /// Parts placed on each sheet.
+    pub per_sheet: Vec<usize>,
+    /// Utilisation of each sheet (0..1).
+    pub utilisation: Vec<f64>,
+    /// Parts that didn't fit on any sheet (left where they were).
+    pub unplaced: Vec<Vec<Id>>,
+}
+
+impl SheetsResult {
+    pub fn placed(&self) -> usize {
+        self.per_sheet.iter().sum()
+    }
+    pub fn summary(&self) -> String {
+        let used: Vec<String> = self.utilisation.iter().enumerate().map(|(i, u)| format!("sheet {} {:.0}%", i + 1, u * 100.0)).collect();
+        format!(
+            "Placed {} part(s) on {} sheet(s), {} didn't fit · {}",
+            self.placed(),
+            self.per_sheet.iter().filter(|n| **n > 0).count(),
+            self.unplaced.len(),
+            used.join(", ")
+        )
+    }
+}
+
+/// Nest onto sheet 1, overflowing onto sheet 2, 3, … (up to `max_sheets`, laid out side by side
+/// on the canvas). Applies the placements and grows `doc.sheet_count` as needed.
+pub fn nest_sheets(doc: &mut Document, ids: &[Id], kerf: f64, opts: &NestOpts, max_sheets: usize) -> SheetsResult {
+    let mut out = SheetsResult::default();
+    let mut remaining: Vec<Id> = ids.to_vec();
+    // Move everything being nested out of the way first, so a part already sitting on sheet 2
+    // isn't treated as an obstacle while the earlier sheets are filled.
+    let mut k = 0;
+    while !remaining.is_empty() && k < max_sheets.max(1) {
+        let r = nest_on(doc, &remaining, kerf, opts, k);
+        for (ents, xf) in &r.placed {
+            doc.transform_entities(ents, xf, None);
+        }
+        out.per_sheet.push(r.placed.len());
+        out.utilisation.push(r.utilisation);
+        remaining = r.unplaced.concat();
+        if r.placed.is_empty() && r.utilisation <= 0.0 {
+            // Nothing fits even on an empty sheet: don't add blank sheets forever.
+            break;
+        }
+        k += 1;
+    }
+    let used = out.per_sheet.iter().rposition(|n| *n > 0).map(|i| i + 1).unwrap_or(1);
+    doc.sheet_count = doc.sheet_count.max(used).max(1);
+    if !remaining.is_empty() {
+        out.unplaced = find_parts(doc, &remaining).into_iter().map(|p| p.entities).collect();
+    }
+    out
+}
+
+/// The cut parts on sheet `k` (ids).
+pub fn parts_on_sheet(doc: &Document, k: usize) -> Vec<Id> {
+    obstacles_on(doc, &[], k)
+}
+
+/// The usable leftover of sheet `k` after the parts on it are cut, in sheet-local mm.
+/// `strip` = the biggest clean rectangle along the right or top edge; otherwise a staircase
+/// outline that hugs the parts (keeps more material, for putting the same sheet back on the table).
+/// Returns (outline, area) or None if there's nothing worth keeping.
+pub fn leftover(doc: &Document, k: usize, clearance: f64, strip: bool) -> Option<(Contour, f64)> {
+    let (sw, sh) = (doc.sheet.w, doc.sheet.h);
+    let cell = (sw.max(sh) / 400.0).max(1.0);
+    let gw = (sw / cell).ceil() as usize;
+    let gh = (sh / cell).ceil() as usize;
+    let org = doc.sheet_origin(k);
+    let ids = parts_on_sheet(doc, k);
+    let mut occ = Mask::new(gw, gh);
+    for part in find_parts(doc, &ids) {
+        let loops: Vec<Vec<V2>> = offset_outward(&part.outer, clearance).iter().map(|c| c.flatten(cell * 0.5)).collect();
+        let m = rasterize(&loops, org, cell, gw, gh);
+        for (a, b) in occ.rows.iter_mut().zip(&m.rows) {
+            *a |= *b;
+        }
+    }
+    let bit = |x: usize, y: usize| occ.rows[y * occ.words + x / 64] >> (x % 64) & 1 == 1;
+    // Rightmost occupied column per row (exclusive, in cells), topmost occupied row per column.
+    let right: Vec<usize> = (0..gh).map(|y| (0..gw).rev().find(|&x| bit(x, y)).map(|x| x + 1).unwrap_or(0)).collect();
+    let top: Vec<usize> = (0..gw).map(|x| (0..gh).rev().find(|&y| bit(x, y)).map(|y| y + 1).unwrap_or(0)).collect();
+    let min_size = 2.0 * 25.4;
+    let sheet_area = sw * sh;
+    let mut best: Option<(Contour, f64)> = None;
+    let mut consider = |c: Contour| {
+        let a = c.area().abs();
+        let bb = c.bbox();
+        if bb.w() < min_size || bb.h() < min_size || a < sheet_area * 0.03 {
+            return;
+        }
+        if best.as_ref().is_none_or(|b| a > b.1) {
+            best = Some((c, a));
+        }
+    };
+    if strip {
+        let x0 = right.iter().copied().max().unwrap_or(0) as f64 * cell;
+        let y0 = top.iter().copied().max().unwrap_or(0) as f64 * cell;
+        if x0 < sw {
+            consider(Contour::rect(v2(x0, 0.0), v2(sw, sh)));
+        }
+        if y0 < sh {
+            consider(Contour::rect(v2(0.0, y0), v2(sw, sh)));
+        }
+    } else {
+        // Staircases from the right edge (rows) and from the top edge (columns); bands are merged
+        // while they stay within an inch so the outline has few, cuttable steps.
+        let tol = (25.4 / cell).round().max(1.0) as usize;
+        let bands = |v: &[usize]| -> Vec<(usize, usize, usize)> {
+            let mut out: Vec<(usize, usize, usize)> = vec![]; // (start, end, value)
+            for (i, &x) in v.iter().enumerate() {
+                match out.last_mut() {
+                    Some(b) if (b.2 as isize - x as isize).unsigned_abs() <= tol => {
+                        b.1 = i + 1;
+                        b.2 = b.2.max(x);
+                    }
+                    _ => out.push((i, i + 1, x)),
+                }
+            }
+            out
+        };
+        let rb = bands(&right);
+        if rb.iter().any(|b| (b.2 as f64) * cell < sw - min_size) {
+            let mut pts = vec![v2(sw, 0.0), v2(sw, sh)];
+            for b in rb.iter().rev() {
+                let x = (b.2 as f64 * cell).min(sw);
+                pts.push(v2(x, (b.1 as f64 * cell).min(sh)));
+                pts.push(v2(x, b.0 as f64 * cell));
+            }
+            consider(staircase(pts));
+        }
+        let cb = bands(&top);
+        if cb.iter().any(|b| (b.2 as f64) * cell < sh - min_size) {
+            let mut pts = vec![v2(sw, sh), v2(0.0, sh)];
+            for b in cb.iter() {
+                let y = (b.2 as f64 * cell).min(sh);
+                pts.push(v2(b.0 as f64 * cell, y));
+                pts.push(v2((b.1 as f64 * cell).min(sw), y));
+            }
+            consider(staircase(pts));
+        }
+    }
+    best
+}
+
+/// Clean a staircase point list into a closed contour (drop repeats and collinear points).
+fn staircase(pts: Vec<V2>) -> Contour {
+    let mut p: Vec<V2> = vec![];
+    for q in pts {
+        if p.last().is_none_or(|l: &V2| l.dist(q) > 1e-6) {
+            p.push(q);
+        }
+    }
+    while p.len() > 1 && p[0].dist(p[p.len() - 1]) < 1e-6 {
+        p.pop();
+    }
+    let mut changed = true;
+    while changed && p.len() > 3 {
+        changed = false;
+        for i in 0..p.len() {
+            let a = p[(i + p.len() - 1) % p.len()];
+            let b = p[i];
+            let c = p[(i + 1) % p.len()];
+            if ((b - a).cross(c - b)).abs() < 1e-6 {
+                p.remove(i);
+                changed = true;
+                break;
+            }
+        }
+    }
+    let mut c = Contour::polyline(&p, true);
+    if c.area() < 0.0 {
+        c.reverse();
+    }
+    c
 }
 
 /// Make `copies` of the given entities (total, including the originals) and nest them all. With
 /// `fill`, keep adding copies until the sheet is full. Returns the result and every placed id.
 pub fn nest_copies(doc: &mut Document, ids: &[Id], kerf: f64, opts: &NestOpts, copies: usize, fill: bool) -> (NestResult, Vec<Id>) {
+    let (r, all) = make_copies(doc, ids, kerf, opts, copies, fill);
+    let r = match r {
+        Some(r) => r,
+        None => return (NestResult::default(), all),
+    };
+    for (ents, xf) in &r.placed {
+        doc.transform_entities(ents, xf, None);
+    }
+    (r, all)
+}
+
+/// Make the copies (spread out off the sheets) and, when filling, find how many fit.
+/// Returns the final single-sheet nest (not applied) and all ids.
+fn make_copies(doc: &mut Document, ids: &[Id], kerf: f64, opts: &NestOpts, copies: usize, fill: bool) -> (Option<NestResult>, Vec<Id>) {
     let mut all: Vec<Id> = ids.to_vec();
     let base: Vec<Id> = ids.to_vec();
     let bb = doc.bbox_of(&base);
     if bb.is_empty() {
-        return (NestResult::default(), all);
+        return (None, all);
     }
     // Upper bound from area so "fill" can't run away.
     let cap = ((doc.sheet.w * doc.sheet.h) / (bb.w() * bb.h()).max(1.0)).ceil() as usize + 1;
@@ -342,7 +862,7 @@ pub fn nest_copies(doc: &mut Document, ids: &[Id], kerf: f64, opts: &NestOpts, c
         for k in 0..n {
             // Spread copies out (off the sheet) so they never overlap before nesting —
             // stacked copies would look like one nested part.
-            let off = v2(doc.sheet.w + 50.0 + (made + k) as f64 * (bb.w() + 20.0), 0.0);
+            let off = v2(doc.sheet_origin(doc.sheet_count).x + 50.0 + (made + k) as f64 * (bb.w() + 20.0), -bb.max.y - doc.sheet.h - 100.0);
             let new = doc.duplicate(&base, off);
             all.extend(new);
         }
@@ -361,9 +881,20 @@ pub fn nest_copies(doc: &mut Document, ids: &[Id], kerf: f64, opts: &NestOpts, c
         batch = (batch * 2).min(64);
     }
     let r = nest(doc, &all, kerf, opts);
-    for (ents, xf) in &r.placed {
-        doc.transform_entities(ents, xf, None);
+    (Some(r), all)
+}
+
+/// `copies` of the shapes in total across up to `max_sheets` sheets.
+pub fn nest_copies_sheets(doc: &mut Document, ids: &[Id], kerf: f64, opts: &NestOpts, copies: usize, max_sheets: usize) -> (SheetsResult, Vec<Id>) {
+    let mut all: Vec<Id> = ids.to_vec();
+    let bb = doc.bbox_of(ids);
+    if !bb.is_empty() {
+        for k in 1..copies.max(1).min(5000) {
+            let off = v2(doc.sheet_origin(doc.sheet_count).x + 50.0 + k as f64 * (bb.w() + 20.0), -bb.max.y - doc.sheet.h - 100.0);
+            all.extend(doc.duplicate(ids, off));
+        }
     }
+    let r = nest_sheets(doc, &all, kerf, opts, max_sheets);
     (r, all)
 }
 
@@ -383,8 +914,9 @@ mod tests {
         // Two rows of ~3-4 parts fit (each part needs ~47 mm with spacing, kerf and raster slack).
         assert!(all.len() >= 6, "{}", all.len());
         assert_eq!(d.entities.len(), all.len());
-        let (r2, all2) = nest_copies(&mut d, &[id], 1.5, &NestOpts::default(), 1, false);
-        assert!(r2.placed.len() >= 1 && !all2.is_empty());
+        // The rest of the sheet is now taken: re-nesting one part puts it back in its own gap.
+        let (r2, all2) = nest_copies(&mut d, &[id], 1.5, &NestOpts { spacing: 5.0, margin: 5.0, rotation_step: 0.0, ..Default::default() }, 1, false);
+        assert!(r2.placed.len() == 1 && !all2.is_empty());
     }
 
     #[test]
@@ -410,6 +942,112 @@ mod tests {
                 let ov = a.expand(-0.5).intersects(&b.expand(-0.5));
                 assert!(!ov, "{a:?} overlaps {b:?}");
             }
+        }
+    }
+
+    #[test]
+    fn overflows_onto_more_sheets_and_splits_programs() {
+        let mut d = Document::default();
+        d.sheet.w = 200.0;
+        d.sheet.h = 100.0;
+        let l = d.default_layer();
+        let id = d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(80.0, 80.0))], None);
+        let o = NestOpts { spacing: 5.0, margin: 5.0, rotation_step: 0.0, ..Default::default() };
+        let (r, all) = nest_copies_sheets(&mut d, &[id], 1.5, &o, 5, 10);
+        assert_eq!(all.len(), 5);
+        assert!(r.unplaced.is_empty(), "{}", r.summary());
+        // Two 80 mm squares per 200 mm sheet → 3 sheets.
+        assert_eq!(d.sheet_count, 3, "{}", r.summary());
+        for k in 0..3 {
+            let on = parts_on_sheet(&d, k);
+            assert!(!on.is_empty() && on.len() <= 2, "sheet {k}: {on:?}");
+        }
+        d.operations.push(crate::cam::Operation::default());
+        let tp = crate::cam::generate(&d);
+        let per = tp.split_sheets(&d);
+        assert_eq!(per.len(), 3);
+        for p in &per {
+            assert!(!p.cuts.is_empty());
+            for c in &p.cuts {
+                for m in &c.moves {
+                    let t = m.to();
+                    assert!(t.x > -10.0 && t.x < 210.0, "{t:?} not sheet-local");
+                }
+            }
+        }
+        // Sheet order: all of sheet 1's cuts come first.
+        let sheets: Vec<usize> = tp.cuts.iter().map(|c| crate::cam::Toolpath::sheet_of(&d, c)).collect();
+        assert!(sheets.windows(2).all(|w| w[0] <= w[1]), "{sheets:?}");
+    }
+
+    #[test]
+    fn nests_around_parts_already_placed() {
+        let mut d = Document::default();
+        d.sheet.w = 300.0;
+        d.sheet.h = 100.0;
+        let l = d.default_layer();
+        // A part sitting in the bottom-left corner, not selected.
+        let fixed = d.add_entity(l, vec![Contour::rect(v2(5.0, 5.0), v2(95.0, 95.0))], None);
+        let id = d.add_entity(l, vec![Contour::rect(v2(500.0, 0.0), v2(560.0, 60.0))], None);
+        let r = nest(&d, &[id], 1.5, &NestOpts { spacing: 5.0, margin: 5.0, rotation_step: 0.0, ..Default::default() });
+        assert_eq!(r.placed.len(), 1);
+        let placed = d.entity(id).unwrap().contours[0].transformed(&r.placed[0].1).bbox();
+        let f = d.entity(fixed).unwrap().bbox();
+        assert!(!placed.intersects(&f.expand(4.0)), "{placed:?} overlaps the fixed part");
+        assert!(placed.max.x <= 300.0 && placed.min.y >= 0.0);
+    }
+
+    #[test]
+    fn leftover_strip_and_staircase() {
+        let mut d = Document::default();
+        d.sheet.w = 1000.0;
+        d.sheet.h = 500.0;
+        let l = d.default_layer();
+        // Parts fill the left 300 mm fully and the bottom half out to 600 mm.
+        d.add_entity(l, vec![Contour::rect(v2(10.0, 10.0), v2(300.0, 490.0))], None);
+        d.add_entity(l, vec![Contour::rect(v2(310.0, 10.0), v2(600.0, 240.0))], None);
+        let (strip, a) = leftover(&d, 0, 5.0, true).unwrap();
+        let bb = strip.bbox();
+        assert!((bb.min.x - 605.0).abs() < 6.0 && (bb.max.x - 1000.0).abs() < 1e-6, "{bb:?}");
+        let (stair, a2) = leftover(&d, 0, 5.0, false).unwrap();
+        assert!(a2 > a + 50_000.0, "staircase {a2} should keep more than the strip {a}");
+        assert!(stair.area() > 0.0);
+        // The staircase never covers a part.
+        let p = stair.flatten(0.5);
+        assert!(!point_in_poly(&p, v2(500.0, 100.0)));
+        assert!(point_in_poly(&p, v2(500.0, 400.0)));
+        assert!(point_in_poly(&p, v2(900.0, 100.0)));
+    }
+
+    #[test]
+    fn nests_inside_a_remnant_outline() {
+        let mut d = Document::default();
+        d.sheet.w = 400.0;
+        d.sheet.h = 200.0;
+        // L-shaped remnant: the bottom-left 200×100 is gone.
+        d.sheet.outline = Some(Contour::polyline(&[v2(200.0, 0.0), v2(400.0, 0.0), v2(400.0, 200.0), v2(0.0, 200.0), v2(0.0, 100.0), v2(200.0, 100.0)], true));
+        let l = d.default_layer();
+        let id = d.add_entity(l, vec![Contour::rect(v2(0.0, -300.0), v2(80.0, -220.0))], None);
+        let r = nest(&d, &[id], 1.5, &NestOpts { spacing: 5.0, margin: 5.0, rotation_step: 0.0, ..Default::default() });
+        assert_eq!(r.placed.len(), 1);
+        let bb = d.entity(id).unwrap().contours[0].transformed(&r.placed[0].1).bbox();
+        assert!(!(bb.min.x < 195.0 && bb.min.y < 95.0), "landed in the missing corner: {bb:?}");
+    }
+
+    #[test]
+    #[ignore]
+    fn packing_density_report() {
+        let mut d = Document::default();
+        d.sheet.w = 24.0 * 25.4;
+        d.sheet.h = 12.0 * 25.4;
+        let l = d.default_layer();
+        let cs = crate::generators::generate("Gusset", &crate::generators::defaults("Gusset"), v2(0.0, 0.0));
+        let id = d.add_entity(l, cs, None);
+        let t = std::time::Instant::now();
+        let (_r, all) = nest_copies(&mut d, &[id], 1.5, &NestOpts { spacing: 0.25 * 25.4, ..Default::default() }, 1, true);
+        eprintln!("gussets on 24x12: {} in {:?}", all.len(), t.elapsed());
+        if let Ok(p) = std::env::var("NEST_SVG") {
+            std::fs::write(p, crate::api::preview_svg(&d, false)).unwrap();
         }
     }
 }

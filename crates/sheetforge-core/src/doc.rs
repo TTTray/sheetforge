@@ -281,11 +281,17 @@ pub struct Sheet {
     pub material: String,
     /// Thickness in mm (informational; picks the cut-chart preset).
     pub thickness: f64,
+    /// A non-rectangular sheet (a remnant), sheet-local mm. None = the w × h rectangle.
+    #[serde(default)]
+    pub outline: Option<Contour>,
 }
+
+/// Gap between sheets laid out side by side for multi-sheet jobs (mm).
+pub const SHEET_GAP: f64 = 2.0 * 25.4;
 
 impl Default for Sheet {
     fn default() -> Self {
-        Sheet { w: 48.0 * 25.4, h: 30.0 * 25.4, material: "Mild steel".into(), thickness: 0.0598 * 25.4 }
+        Sheet { w: 48.0 * 25.4, h: 30.0 * 25.4, material: "Mild steel".into(), thickness: 0.0598 * 25.4, outline: None }
     }
 }
 
@@ -323,6 +329,13 @@ pub struct Document {
     pub next_id: Id,
     #[serde(default)]
     pub underlay: Option<Underlay>,
+    /// Sheets in this job, laid out left to right with SHEET_GAP between them.
+    #[serde(default = "one_sheet")]
+    pub sheet_count: usize,
+}
+
+fn one_sheet() -> usize {
+    1
 }
 
 pub const LAYER_COLORS: [[u8; 3]; 10] = [
@@ -351,6 +364,7 @@ impl Default for Document {
             machine: String::new(),
             next_id: 1,
             underlay: None,
+            sheet_count: 1,
         };
         d.add_layer("Cut");
         d
@@ -358,6 +372,20 @@ impl Default for Document {
 }
 
 impl Document {
+    /// Bottom-left corner of sheet `k` (0-based) on the canvas.
+    pub fn sheet_origin(&self, k: usize) -> V2 {
+        v2(k as f64 * (self.sheet.w + SHEET_GAP), 0.0)
+    }
+    /// Which sheet a point lies on (None between/outside sheets).
+    pub fn sheet_at(&self, p: V2) -> Option<usize> {
+        if p.y < -SHEET_GAP / 2.0 || p.y > self.sheet.h + SHEET_GAP / 2.0 {
+            return None;
+        }
+        let pitch = self.sheet.w + SHEET_GAP;
+        let k = ((p.x + SHEET_GAP / 2.0) / pitch).floor();
+        if k < 0.0 { None } else { Some(k as usize) }
+    }
+
     pub fn new_id(&mut self) -> Id {
         let id = self.next_id;
         self.next_id += 1;

@@ -70,6 +70,8 @@ pub enum Ribbon {
 
 pub struct Library {
     pub parts: Vec<library::LibraryPart>,
+    /// Leftover sheet pieces kept for later jobs.
+    pub remnants: Vec<library::Remnant>,
     pub machines: Vec<Machine>,
     pub posts: Vec<Post>,
     pub tools: Vec<cam::Tool>,
@@ -205,7 +207,8 @@ impl Library {
             .filter(|v| !v.is_empty())
             .unwrap_or_else(library::builtin_tools);
         let parts = library::load_parts(&dir);
-        Library { parts, machines, posts, tools }
+        let remnants = library::load_remnants(&dir);
+        Library { parts, remnants, machines, posts, tools }
     }
     pub fn save(&self) -> Result<(), String> {
         let dir = config_dir();
@@ -425,6 +428,55 @@ impl App {
         if let Some(p) = &self.sim_plan {
             self.sim.t = self.sim.t.min(p.total);
         }
+    }
+
+    /// One program per sheet: (sheet index, G-code). A single-sheet job gives one entry.
+    pub fn post_sheets(&mut self) -> Result<Vec<(usize, String)>, String> {
+        if self.doc.sheet_count <= 1 {
+            return self.post_gcode().map(|g| vec![(0, g)]);
+        }
+        self.refresh_toolpath();
+        let m = self.machine();
+        let post = self.post_for(&m).ok_or("No post-processor")?.clone();
+        let tp = self.toolpath.as_ref().ok_or("No toolpath")?;
+        if tp.cuts.is_empty() {
+            return Err("Nothing to cut: add shapes and an enabled operation".into());
+        }
+        let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "untitled".into());
+        let mut out = vec![];
+        for (k, t) in tp.split_sheets(&self.doc).iter().enumerate() {
+            if !t.cuts.is_empty() {
+                let name = format!("{stem}-sheet{}", k + 1);
+                out.push((k, post.run(&post::PostInput { doc: &self.doc, toolpath: t, machine: &m, filename: &name })));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Write per-sheet programs next to `path` (name-sheet1.nc, name-sheet2.nc, …).
+    fn write_sheets(&mut self, path: &std::path::Path, progs: &[(usize, String)], dry: bool) {
+        if progs.len() == 1 && self.doc.sheet_count <= 1 {
+            let g = if dry { post::dry_run(&progs[0].1) } else { progs[0].1.clone() };
+            match std::fs::write(path, &g) {
+                Ok(_) => self.status(format!("Wrote {} ({} lines)", path.display(), g.lines().count())),
+                Err(e) => self.error(e.to_string()),
+            }
+            return;
+        }
+        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "program".into());
+        let stem = stem.trim_end_matches("-sheet1").to_string();
+        let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "nc".into());
+        let mut names = vec![];
+        for (k, g) in progs {
+            let g = if dry { post::dry_run(g) } else { g.clone() };
+            let target = path.with_file_name(format!("{stem}-sheet{}.{ext}", k + 1));
+            if let Err(e) = std::fs::write(&target, &g) {
+                self.error(e.to_string());
+                return;
+            }
+            names.push(target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+        }
+        self.status(format!("Wrote {} programs, one per sheet: {}", names.len(), names.join(", ")));
     }
 
     pub fn post_gcode(&mut self) -> Result<String, String> {
@@ -697,15 +749,11 @@ impl App {
     }
 
     pub fn save_dry_run_dialog(&mut self) {
-        match self.post_gcode() {
-            Ok(g) => {
-                let g = post::dry_run(&g);
+        match self.post_sheets() {
+            Ok(progs) => {
                 let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "program".into());
                 if let Some(path) = rfd::FileDialog::new().add_filter("G-code", &["nc", "tap"]).set_file_name(format!("{stem}-DRYRUN.nc")).save_file() {
-                    match std::fs::write(&path, &g) {
-                        Ok(_) => self.status(format!("Dry run written to {}", path.display())),
-                        Err(e) => self.error(e.to_string()),
-                    }
+                    self.write_sheets(&path, &progs, true);
                 }
             }
             Err(e) => self.error(e),
@@ -713,19 +761,42 @@ impl App {
     }
 
     pub fn save_gcode_dialog(&mut self) {
-        match self.post_gcode() {
-            Ok(g) => {
+        match self.post_sheets() {
+            Ok(progs) => {
                 let m = self.machine();
                 let ext = self.post_for(&m).map(|p| p.extension.clone()).unwrap_or_else(|| "nc".into());
                 let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "program".into());
-                if let Some(path) = rfd::FileDialog::new().add_filter("G-code", &[ext.as_str(), "nc", "tap"]).set_file_name(format!("{stem}.{ext}")).save_file() {
-                    match std::fs::write(&path, &g) {
-                        Ok(_) => self.status(format!("Wrote {} ({} lines)", path.display(), g.lines().count())),
-                        Err(e) => self.error(e.to_string()),
-                    }
+                let title = if progs.len() > 1 { format!("Save G-code ({} sheets → one file each)", progs.len()) } else { "Save G-code".into() };
+                if let Some(path) = rfd::FileDialog::new().set_title(title).add_filter("G-code", &[ext.as_str(), "nc", "tap"]).set_file_name(format!("{stem}.{ext}")).save_file() {
+                    self.write_sheets(&path, &progs, false);
                 }
             }
             Err(e) => self.error(e),
+        }
+    }
+
+    /// Keep the leftover of sheet `k` in the remnant library.
+    pub fn save_leftover(&mut self, k: usize, strip: bool) {
+        let kerf = self.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+        let clearance = kerf + self.dialogs.nest_opts.spacing.max(0.125 * 25.4);
+        match sheetforge_core::nest::leftover(&self.doc, k, clearance, strip) {
+            Some((c, area)) => {
+                let u = self.doc.units;
+                let bb = c.bbox();
+                let name = format!(
+                    "{} {} {} × {}{}",
+                    self.doc.sheet.material,
+                    u.fmt(self.doc.sheet.thickness),
+                    u.fmt(bb.w()),
+                    u.fmt(bb.h()),
+                    if strip { "" } else { " (shaped)" }
+                );
+                let r = library::remnant_from(&self.doc.sheet, &c, strip, &name);
+                self.lib.remnants.push(r);
+                let _ = library::save_remnants(&config_dir(), &self.lib.remnants);
+                self.status(format!("Saved remnant \"{name}\" ({:.0}% of the sheet) — find it in Parts ▸ Remnants", area / (self.doc.sheet.w * self.doc.sheet.h) * 100.0));
+            }
+            None => self.status("Nothing worth keeping on that sheet (less than 2\" wide or 3% of the sheet)".into()),
         }
     }
 

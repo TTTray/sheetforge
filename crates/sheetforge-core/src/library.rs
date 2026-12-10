@@ -256,3 +256,63 @@ pub fn save_part(config: &std::path::Path, part: &LibraryPart) -> Result<std::pa
 pub fn delete_part(config: &std::path::Path, name: &str) -> Result<(), String> {
     std::fs::remove_file(parts_dir(config).join(file_name_for(name))).map_err(|e| e.to_string())
 }
+
+/// A piece of leftover sheet kept for later jobs.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Remnant {
+    pub name: String,
+    pub material: String,
+    /// mm
+    pub thickness: f64,
+    /// Size of the sheet the remnant sits on (mm). For a strip that's the strip itself.
+    pub w: f64,
+    pub h: f64,
+    /// The usable outline in sheet coordinates (None = the whole w × h rectangle).
+    #[serde(default)]
+    pub outline: Option<crate::geom::Contour>,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub date: String,
+}
+
+impl Remnant {
+    pub fn area(&self) -> f64 {
+        self.outline.as_ref().map(|c| c.area().abs()).unwrap_or(self.w * self.h)
+    }
+}
+
+fn remnants_path(config: &std::path::Path) -> std::path::PathBuf {
+    config.join("remnants.json")
+}
+
+pub fn load_remnants(config: &std::path::Path) -> Vec<Remnant> {
+    std::fs::read_to_string(remnants_path(config)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+pub fn save_remnants(config: &std::path::Path, list: &[Remnant]) -> Result<(), String> {
+    std::fs::create_dir_all(config).map_err(|e| e.to_string())?;
+    let s = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
+    std::fs::write(remnants_path(config), s).map_err(|e| e.to_string())
+}
+
+/// Turn a leftover outline (sheet-local) into a remnant. A strip is re-based to its own corner.
+pub fn remnant_from(sheet: &crate::doc::Sheet, outline: &crate::geom::Contour, strip: bool, name: &str) -> Remnant {
+    let bb = outline.bbox();
+    if strip {
+        Remnant { name: name.into(), material: sheet.material.clone(), thickness: sheet.thickness, w: bb.w(), h: bb.h(), outline: None, note: String::new(), date: crate::util::now_string() }
+    } else {
+        Remnant { name: name.into(), material: sheet.material.clone(), thickness: sheet.thickness, w: sheet.w, h: sheet.h, outline: Some(outline.clone()), note: "Put it back on the table where it was cut".into(), date: crate::util::now_string() }
+    }
+}
+
+impl crate::doc::Sheet {
+    /// Load a remnant as the sheet.
+    pub fn use_remnant(&mut self, r: &Remnant) {
+        self.w = r.w;
+        self.h = r.h;
+        self.material = r.material.clone();
+        self.thickness = r.thickness;
+        self.outline = r.outline.clone();
+    }
+}

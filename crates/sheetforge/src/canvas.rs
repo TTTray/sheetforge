@@ -548,7 +548,8 @@ impl App {
     }
 
     fn zoom_sheet(&mut self) {
-        let mut bb = BBox::from_pts(V2::ZERO, v2(self.doc.sheet.w, self.doc.sheet.h));
+        let n = self.doc.sheet_count.max(1) - 1;
+        let mut bb = BBox::from_pts(V2::ZERO, self.doc.sheet_origin(n) + v2(self.doc.sheet.w, self.doc.sheet.h));
         bb = bb.union(&self.doc.bbox());
         self.view.fit(bb);
     }
@@ -624,17 +625,53 @@ impl App {
         let pts = [bed.left_top(), bed.right_top(), bed.right_bottom(), bed.left_bottom(), bed.left_top()];
         p.add(Shape::dashed_line(&pts, Stroke::new(1.0, theme::BLUE.gamma_multiply(0.6)), 8.0, 6.0));
         p.text(bed.left_top() + vec2(4.0, 4.0), egui::Align2::LEFT_TOP, &m.name, egui::FontId::proportional(11.0), theme::BLUE.gamma_multiply(0.8));
-        let sheet = Rect::from_two_pos(v.w2s(V2::ZERO), v.w2s(v2(self.doc.sheet.w, self.doc.sheet.h)));
-        p.rect_filled(sheet, 0.0, theme::SHEET);
-        p.rect_stroke(sheet, 0.0, Stroke::new(1.0, theme::SHEET_EDGE), egui::StrokeKind::Middle);
         let u = self.doc.units;
-        p.text(
-            sheet.left_bottom() + vec2(0.0, 4.0),
-            egui::Align2::LEFT_TOP,
-            format!("{} × {} {}  ·  {}", u.fmt(self.doc.sheet.w), u.fmt(self.doc.sheet.h), u.suffix(), self.doc.sheet.material),
-            egui::FontId::proportional(11.0),
-            theme::TEXT_DIM,
-        );
+        let n = self.doc.sheet_count.max(1);
+        // Remnant outline, triangulated once per frame (cheap: a handful of points).
+        let fill = self.doc.sheet.outline.as_ref().map(|c| {
+            let pts = c.flatten(0.5);
+            let flat: Vec<f64> = pts.iter().flat_map(|q| [q.x, q.y]).collect();
+            let tris = earcutr::earcut(&flat, &[], 2).unwrap_or_default();
+            (pts, tris)
+        });
+        for k in 0..n {
+            let o = self.doc.sheet_origin(k);
+            let sheet = Rect::from_two_pos(v.w2s(o), v.w2s(o + v2(self.doc.sheet.w, self.doc.sheet.h)));
+            match &fill {
+                None => {
+                    p.rect_filled(sheet, 0.0, theme::SHEET);
+                    p.rect_stroke(sheet, 0.0, Stroke::new(1.0, theme::SHEET_EDGE), egui::StrokeKind::Middle);
+                }
+                Some((pts, tris)) => {
+                    // The used-up part of the sheet stays faint; the usable remnant is solid.
+                    p.rect_filled(sheet, 0.0, theme::SHEET.gamma_multiply(0.35));
+                    let mut mesh = egui::Mesh::default();
+                    for q in pts {
+                        mesh.colored_vertex(v.w2s(o + *q), theme::SHEET);
+                    }
+                    for t in tris.chunks(3) {
+                        if t.len() == 3 {
+                            mesh.add_triangle(t[0] as u32, t[1] as u32, t[2] as u32);
+                        }
+                    }
+                    p.add(Shape::mesh(mesh));
+                    let mut line: Vec<Pos2> = pts.iter().map(|q| v.w2s(o + *q)).collect();
+                    if let Some(f) = line.first().copied() {
+                        line.push(f);
+                    }
+                    p.add(Shape::line(line, Stroke::new(1.2, theme::SHEET_EDGE)));
+                }
+            }
+            let label = if n > 1 { format!("Sheet {}  ·  ", k + 1) } else { String::new() };
+            let remnant = if fill.is_some() { "  ·  remnant" } else { "" };
+            p.text(
+                sheet.left_bottom() + vec2(0.0, 4.0),
+                egui::Align2::LEFT_TOP,
+                format!("{label}{} × {} {}  ·  {}{remnant}", u.fmt(self.doc.sheet.w), u.fmt(self.doc.sheet.h), u.suffix(), self.doc.sheet.material),
+                egui::FontId::proportional(11.0),
+                theme::TEXT_DIM,
+            );
+        }
     }
 
     fn draw_metal(&mut self, p: &egui::Painter) {
@@ -1046,17 +1083,20 @@ impl App {
             }
             // Sheet corners, edge midpoints and centre.
             let (sw, sh) = (self.doc.sheet.w, self.doc.sheet.h);
-            for (x, y, k) in [
-                (0.0, 0.0, SnapKind::End),
-                (sw, 0.0, SnapKind::End),
-                (sw, sh, SnapKind::End),
-                (0.0, sh, SnapKind::End),
-                (sw / 2.0, 0.0, SnapKind::Mid),
-                (sw, sh / 2.0, SnapKind::Mid),
-                (sw / 2.0, sh, SnapKind::Mid),
-                (0.0, sh / 2.0, SnapKind::Mid),
-                (sw / 2.0, sh / 2.0, SnapKind::Center),
-            ] {
+            for (x, y, k) in (0..self.doc.sheet_count.max(1)).flat_map(|n| {
+                let o = self.doc.sheet_origin(n).x;
+                [
+                    (o, 0.0, SnapKind::End),
+                    (o + sw, 0.0, SnapKind::End),
+                    (o + sw, sh, SnapKind::End),
+                    (o, sh, SnapKind::End),
+                    (o + sw / 2.0, 0.0, SnapKind::Mid),
+                    (o + sw, sh / 2.0, SnapKind::Mid),
+                    (o + sw / 2.0, sh, SnapKind::Mid),
+                    (o, sh / 2.0, SnapKind::Mid),
+                    (o + sw / 2.0, sh / 2.0, SnapKind::Center),
+                ]
+            }) {
                 consider(v2(x, y), k, &mut best);
             }
             if let Some((p, k, _)) = best {
