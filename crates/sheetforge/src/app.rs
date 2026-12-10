@@ -118,6 +118,9 @@ pub struct App {
     pub input_queue: std::collections::VecDeque<Vec<egui::Event>>,
     pub input_waiter: Option<(std::sync::mpsc::Sender<Result<serde_json::Value, String>>, u32)>,
     pub recent: Vec<String>,
+    last_autosave: f64,
+    autosaved_doc: Option<Document>,
+    pub recover: Option<Document>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default)]
@@ -131,6 +134,10 @@ struct Settings {
     show_rapids: Option<bool>,
     show_order: bool,
     last_op: Option<Operation>,
+}
+
+pub fn autosave_path() -> PathBuf {
+    config_dir().join("autosave.sfg")
 }
 
 pub fn config_dir() -> PathBuf {
@@ -265,7 +272,17 @@ impl App {
             input_queue: Default::default(),
             input_waiter: None,
             recent: vec![],
+            last_autosave: 0.0,
+            autosaved_doc: None,
+            recover: None,
         };
+        // Crash recovery: an autosave left behind means the last session didn't exit cleanly.
+        if let Ok(txt) = std::fs::read_to_string(autosave_path())
+            && let Ok(d) = Document::load_json(&txt)
+            && !d.entities.is_empty()
+        {
+            app.recover = Some(d);
+        }
         if let Some(st) = cc.storage.and_then(|s| eframe::get_value::<Settings>(s, "settings")) {
             app.recent = st.recent;
             if app.lib.machines.iter().any(|m| m.name == st.machine) {
@@ -1577,7 +1594,23 @@ impl eframe::App for App {
         }
     }
 
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        // Clean exit: no recovery needed next time.
+        let _ = std::fs::remove_file(autosave_path());
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // Autosave every 60 s when the drawing changed.
+        if self.time - self.last_autosave > 60.0 {
+            self.last_autosave = self.time;
+            if self.autosaved_doc.as_ref() != Some(&self.doc) && !self.doc.entities.is_empty() && self.recover.is_none() {
+                let dir = config_dir();
+                let _ = std::fs::create_dir_all(&dir);
+                if std::fs::write(autosave_path(), self.doc.save_json()).is_ok() {
+                    self.autosaved_doc = Some(self.doc.clone());
+                }
+            }
+        }
         if self.input_queue.is_empty()
             && let Some((tx, frames)) = self.input_waiter.take()
         {
@@ -1652,5 +1685,34 @@ impl eframe::App for App {
             }
         });
         crate::dialogs::show(self, &ctx);
+        if self.recover.is_some() {
+            let mut choice: Option<bool> = None;
+            egui::Window::new("Recover unsaved work?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(&ctx, |ui| {
+                let n = self.recover.as_ref().map(|d| d.entities.len()).unwrap_or(0);
+                ui.label(format!("SheetForge didn't close cleanly last time. An autosave with {n} shapes was found."));
+                ui.horizontal(|ui| {
+                    if ui.button(RichText::new("Recover it").strong()).clicked() {
+                        choice = Some(true);
+                    }
+                    if ui.button("Discard").clicked() {
+                        choice = Some(false);
+                    }
+                });
+            });
+            match choice {
+                Some(true) => {
+                    let d = self.recover.take().unwrap();
+                    self.checkpoint();
+                    self.doc = d;
+                    self.zoom_extents();
+                    self.status("Recovered autosaved work — save it with Ctrl+S".into());
+                }
+                Some(false) => {
+                    self.recover = None;
+                    let _ = std::fs::remove_file(autosave_path());
+                }
+                None => {}
+            }
+        }
     }
 }

@@ -210,27 +210,74 @@ fn operations_tab(app: &mut App, ui: &mut egui::Ui) {
     ui.label(RichText::new("Tip: put etch/mark operations on their own layer and first in the list, so marking happens before parts fall free.").small().color(theme::TEXT_DIM));
 }
 
+/// The parts of the document the properties panel can change, captured cheaply each frame
+/// (the selection, not every shape), so big drawings don't get cloned 60× a second.
+struct PanelSnap {
+    sheet: sheetforge_core::doc::Sheet,
+    units: Units,
+    machine: String,
+    layers: Vec<sheetforge_core::doc::Layer>,
+    operations: Vec<Operation>,
+    selected: Vec<sheetforge_core::doc::Entity>,
+}
+
+impl PanelSnap {
+    fn take(app: &App) -> PanelSnap {
+        PanelSnap {
+            sheet: app.doc.sheet.clone(),
+            units: app.doc.units,
+            machine: app.doc.machine.clone(),
+            layers: app.doc.layers.clone(),
+            operations: app.doc.operations.clone(),
+            selected: app.doc.entities.iter().filter(|e| app.sel.contains(&e.id)).cloned().collect(),
+        }
+    }
+    fn changed(&self, app: &App) -> bool {
+        self.sheet != app.doc.sheet
+            || self.units != app.doc.units
+            || self.machine != app.doc.machine
+            || self.layers != app.doc.layers
+            || self.operations != app.doc.operations
+            || self.selected.iter().any(|e| app.doc.entity(e.id) != Some(e))
+            || app.doc.entities.iter().filter(|e| app.sel.contains(&e.id)).count() != self.selected.len()
+    }
+    /// Rebuild the document as it was before this frame's edits.
+    fn restore_into(self, mut doc: sheetforge_core::Document) -> sheetforge_core::Document {
+        doc.sheet = self.sheet;
+        doc.units = self.units;
+        doc.machine = self.machine;
+        doc.layers = self.layers;
+        doc.operations = self.operations;
+        let ids: Vec<Id> = self.selected.iter().map(|e| e.id).collect();
+        // Selected entities go back to their old state (and anything the panel removed returns).
+        doc.entities.retain(|e| !ids.contains(&e.id));
+        doc.entities.extend(self.selected);
+        doc
+    }
+}
+
 pub fn right_panel(app: &mut App, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        if app.left_tab == LeftTab::Operations
+        let snap = PanelSnap::take(app);
+        let n_before = app.doc.entities.len();
+        let key = if app.left_tab == LeftTab::Operations
             && let Some(i) = app.selected_op
             && i < app.doc.operations.len()
         {
-            let before = app.doc.clone();
             operation_editor(app, ui, i);
-            if app.doc != before {
-                app.checkpoint_coalesce(&format!("op{i}"), before);
-            }
-            return;
-        }
-        let before = app.doc.clone();
-        if app.sel.is_empty() {
-            document_props(app, ui);
+            format!("op{i}")
         } else {
-            selection_props(app, ui);
-        }
-        if app.doc != before {
-            app.checkpoint_coalesce("props", before);
+            if app.sel.is_empty() {
+                document_props(app, ui);
+            } else {
+                selection_props(app, ui);
+            }
+            "props".to_string()
+        };
+        // Buttons in the panel (delete, duplicate…) checkpoint themselves and change the count.
+        if app.doc.entities.len() == n_before && snap.changed(app) {
+            let before = snap.restore_into(app.doc.clone());
+            app.checkpoint_coalesce(&key, before);
         }
     });
 }
