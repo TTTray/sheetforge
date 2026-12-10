@@ -511,8 +511,15 @@ fn gcode_window(app: &mut App, ctx: &egui::Context) {
                     ui.ctx().copy_text(text.clone());
                 }
             });
-            if !app.dialogs.gcode_external && ui.button("Save G-code file…").clicked() {
-                app.save_gcode_dialog();
+            if !app.dialogs.gcode_external {
+                ui.horizontal(|ui| {
+                    if ui.button("Save G-code file…").clicked() {
+                        app.save_gcode_dialog();
+                    }
+                    if ui.button("Save dry run…").on_hover_text("Same program with the torch and THC disabled — prove out motion and probing safely").clicked() {
+                        app.save_dry_run_dialog();
+                    }
+                });
             }
             ui.separator();
             egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {

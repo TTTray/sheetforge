@@ -150,6 +150,21 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
                 None => Err("unknown window; try script, nest, pattern, generator, machine, posts, cut_chart, kerf, array, offset, bridges, plate, corners, check, gcode, help".into()),
             }
         }
+        "view" => {
+            if let Some(b) = p.get("metal").and_then(|v| v.as_bool()) {
+                app.show_metal = b;
+            }
+            if let Some(b) = p.get("toolpath").and_then(|v| v.as_bool()) {
+                app.show_toolpath = b;
+            }
+            if let Some(b) = p.get("rapids").and_then(|v| v.as_bool()) {
+                app.show_rapids = b;
+            }
+            if let Some(b) = p.get("order").and_then(|v| v.as_bool()) {
+                app.show_order = b;
+            }
+            Ok(json!({"metal": app.show_metal, "toolpath": app.show_toolpath}))
+        }
         "zoom_fit" => {
             app.zoom_extents();
             Ok(json!({"ok": true}))

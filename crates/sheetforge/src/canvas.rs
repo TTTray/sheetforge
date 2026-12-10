@@ -141,6 +141,65 @@ pub struct Interaction {
     pub last_click_time: f64,
 }
 
+/// Triangulated "finished metal" preview: world-space triangles per part region.
+pub struct MetalCache {
+    pub source: Vec<sheetforge_core::doc::Entity>,
+    pub meshes: Vec<(Vec<V2>, Vec<u32>)>,
+}
+
+pub fn build_metal(doc: &sheetforge_core::Document) -> Vec<(Vec<V2>, Vec<u32>)> {
+    use sheetforge_core::geom::point_in_poly;
+    let mut loops: Vec<(Vec<V2>, BBox, f64)> = vec![];
+    for e in &doc.entities {
+        if !doc.layer(e.layer).is_some_and(|l| l.visible) {
+            continue;
+        }
+        for c in &e.contours {
+            if c.closed && c.area().abs() > 1e-6 {
+                let mut pts = c.flatten(0.15);
+                pts.pop();
+                loops.push((pts, c.bbox(), c.area().abs()));
+            }
+        }
+    }
+    if loops.len() > 6000 {
+        return vec![];
+    }
+    loops.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
+    let n = loops.len();
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    let mut depth = vec![0usize; n];
+    for i in 0..n {
+        let probe = loops[i].0[0];
+        for j in (0..i).rev() {
+            if loops[j].1.contains_box(&loops[i].1) && point_in_poly(&loops[j].0, probe) {
+                parent[i] = Some(j);
+                depth[i] = depth[j] + 1;
+                break;
+            }
+        }
+    }
+    let mut out = vec![];
+    for i in 0..n {
+        if depth[i] % 2 != 0 {
+            continue;
+        }
+        let mut verts: Vec<V2> = loops[i].0.clone();
+        let mut holes: Vec<usize> = vec![];
+        for k in 0..n {
+            if parent[k] == Some(i) {
+                holes.push(verts.len());
+                verts.extend(loops[k].0.iter().copied());
+            }
+        }
+        let flat: Vec<f64> = verts.iter().flat_map(|p| [p.x, p.y]).collect();
+        if let Ok(tris) = earcutr::earcut(&flat, &holes, 2) {
+            out.push((verts, tris.into_iter().map(|t| t as u32).collect()));
+        }
+    }
+    out
+}
+
 pub struct SimPlan {
     pub steps: Vec<SimStep>,
     pub total: f64,
@@ -320,6 +379,9 @@ impl App {
 
         // ---------------------------------------------------------------- render
         let moving = self.ix.drag_move.map(|(a, b)| Xform::translate(b - a)).or(self.ix.handle.map(|h| h.2));
+        if self.show_metal {
+            self.draw_metal(&painter);
+        }
         self.draw_entities(&painter, moving.as_ref());
         if self.show_toolpath {
             self.draw_toolpath(&painter);
@@ -524,6 +586,36 @@ impl App {
             egui::FontId::proportional(11.0),
             theme::TEXT_DIM,
         );
+    }
+
+    fn draw_metal(&mut self, p: &egui::Painter) {
+        let stale = self.metal.as_ref().is_none_or(|m| m.source != self.doc.entities);
+        if stale {
+            let meshes = build_metal(&self.doc);
+            self.metal = Some(MetalCache { source: self.doc.entities.clone(), meshes });
+        }
+        let Some(m) = &self.metal else { return };
+        let v = &self.view;
+        let vis = v.visible();
+        for (verts, idx) in &m.meshes {
+            let mut mesh = egui::Mesh::default();
+            let mut bb = BBox::EMPTY;
+            for q in verts {
+                bb.add(*q);
+            }
+            if !bb.intersects(&vis) {
+                continue;
+            }
+            let h = bb.h().max(1e-6);
+            for q in verts {
+                // Brushed-steel shading: lighter toward the top of each part.
+                let t = ((q.y - bb.min.y) / h) as f32;
+                let g = (120.0 + 60.0 * t) as u8;
+                mesh.colored_vertex(v.w2s(*q), Color32::from_rgb(g.saturating_sub(8), g, g.saturating_add(10)));
+            }
+            mesh.indices = idx.clone();
+            p.add(Shape::mesh(mesh));
+        }
     }
 
     fn draw_entities(&self, p: &egui::Painter, moving: Option<&Xform>) {

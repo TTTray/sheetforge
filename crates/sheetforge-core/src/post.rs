@@ -374,6 +374,32 @@ impl Post {
     }
 }
 
+/// Turn a program into a dry run: the torch never fires and THC is never enabled (with no arc,
+/// THC sees 0 V and would drive the torch into the plate). Probing and motion are kept.
+pub fn dry_run(gcode: &str) -> String {
+    let mut out = String::with_capacity(gcode.len() + 64);
+    out.push_str("(DRY RUN - torch disabled)\n");
+    for (i, line) in gcode.lines().enumerate() {
+        let t = line.trim();
+        let code = t.split(['(', ';']).next().unwrap_or("").trim().to_ascii_uppercase();
+        let fires = code.split_whitespace().any(|w| w == "M3" || w == "M03" || w == "M4" || w == "M04" || w == "H1");
+        if i == 0 && t.starts_with("(v") {
+            // Keep FireControl's version line first.
+            out.clear();
+            out.push_str(line);
+            out.push_str("\n(DRY RUN - torch disabled)\n");
+            continue;
+        }
+        if fires {
+            out.push_str(&format!("(dry run: {t})\n"));
+        } else {
+            out.push_str(line);
+            out.push('\n');
+        }
+    }
+    out
+}
+
 pub fn builtin_posts() -> Vec<Post> {
     [FIRECONTROL, LINUXCNC_PLASMAC, GRBL, GENERIC_Z]
         .iter()
@@ -544,6 +570,15 @@ mod tests {
     use super::*;
     use crate::cam::{Operation, generate};
     use crate::geom::{Contour, v2};
+
+    #[test]
+    fn dry_run_strips_torch_and_thc() {
+        let g = "(v1.6-sc)\nG90\nM3\nG4 P0.2\nH1\nG1 X1 F100\nH0\nM5\nM30\n(PS100)\n";
+        let d = dry_run(g);
+        assert!(d.starts_with("(v1.6-sc)\n"));
+        assert!(!d.lines().any(|l| l.trim() == "M3" || l.trim() == "H1"));
+        assert!(d.contains("G1 X1 F100") && d.trim_end().ends_with("(PS100)"));
+    }
 
     #[test]
     fn template_conditionals() {

@@ -82,7 +82,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "list_library", description: "List machine profiles, post-processors and cut chart entries.", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "set_machine", description: "Choose the machine profile by name.", schema: || obj(json!({"name": {"type": "string"}}), &["name"]) },
         CommandInfo { name: "toolpath", description: "Generate toolpaths; returns cuts, pierces, lengths, time estimate and warnings.", schema: || obj(json!({}), &[]) },
-        CommandInfo { name: "post_gcode", description: "Post-process to G-code for the current machine. path = where to write the file (optional). Returns the first lines and stats.", schema: || obj(json!({"path": {"type": "string"}, "max_lines": {"type": "integer"}}), &[]) },
+        CommandInfo { name: "post_gcode", description: "Post-process to G-code for the current machine. path = where to write the file (optional). dry_run=true disables the torch and THC (motion test). Returns the first lines and stats.", schema: || obj(json!({"path": {"type": "string"}, "max_lines": {"type": "integer"}, "dry_run": {"type": "boolean"}}), &[]) },
         CommandInfo { name: "design_check", description: "Check for open paths, sub-kerf features, tiny holes, duplicates, off-sheet shapes.", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "export", description: "Export the drawing as DXF or SVG to path.", schema: || obj(json!({"path": {"type": "string"}, "format": {"type": "string", "enum": ["dxf", "svg"]}}), &["path"]) },
         CommandInfo { name: "save_project", description: "Save the project (.sfg JSON) to path.", schema: || obj(json!({"path": {"type": "string"}}), &["path"]) },
@@ -676,7 +676,10 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             let post = ctx.posts.iter().find(|x| x.name == m.post).or(ctx.posts.first()).ok_or("no post")?;
             let path = s(p, "path");
             let fname = path.and_then(|x| std::path::Path::new(x).file_stem().map(|s| s.to_string_lossy().to_string())).unwrap_or_else(|| "program".into());
-            let g = post.run(&crate::post::PostInput { doc, toolpath: &tp, machine: m, filename: &fname });
+            let mut g = post.run(&crate::post::PostInput { doc, toolpath: &tp, machine: m, filename: &fname });
+            if p.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false) {
+                g = crate::post::dry_run(&g);
+            }
             if let Some(path) = path {
                 std::fs::write(path, &g).map_err(|e| e.to_string())?;
             }

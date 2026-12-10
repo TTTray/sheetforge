@@ -97,6 +97,8 @@ pub struct App {
     pub show_rapids: bool,
     pub show_order: bool,
     pub show_problems: bool,
+    pub show_metal: bool,
+    pub metal: Option<crate::canvas::MetalCache>,
     pub snap_grid: bool,
     pub snap_points: bool,
     pub grid_size: f64,
@@ -243,6 +245,8 @@ impl App {
             show_rapids: true,
             show_order: false,
             show_problems: true,
+            show_metal: false,
+            metal: None,
             snap_grid: false,
             snap_points: true,
             grid_size: 0.125 * 25.4,
@@ -609,6 +613,22 @@ impl App {
         match std::fs::write(&path, html) {
             Ok(_) => self.status(format!("Job sheet written to {}", path.display())),
             Err(e) => self.error(e.to_string()),
+        }
+    }
+
+    pub fn save_dry_run_dialog(&mut self) {
+        match self.post_gcode() {
+            Ok(g) => {
+                let g = post::dry_run(&g);
+                let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "program".into());
+                if let Some(path) = rfd::FileDialog::new().add_filter("G-code", &["nc", "tap"]).set_file_name(format!("{stem}-DRYRUN.nc")).save_file() {
+                    match std::fs::write(&path, &g) {
+                        Ok(_) => self.status(format!("Dry run written to {}", path.display())),
+                        Err(e) => self.error(e.to_string()),
+                    }
+                }
+            }
+            Err(e) => self.error(e),
         }
     }
 
@@ -1193,6 +1213,9 @@ impl App {
                     if icons::big_button(ui, Icon::Toolpath, "Toolpath", self.show_toolpath, "Show the cut paths").clicked() {
                         self.show_toolpath = !self.show_toolpath;
                     }
+                    if icons::big_button(ui, Icon::Fit, "Metal", self.show_metal, "Preview the finished part as solid metal").clicked() {
+                        self.show_metal = !self.show_metal;
+                    }
                     let playing = self.sim.active && self.sim.playing;
                     if icons::big_button(ui, if playing { Icon::Pause } else { Icon::Play }, "Simulate", self.sim.active, "Simulate the cut (Space)").clicked() {
                         if !self.sim.active {
@@ -1480,6 +1503,7 @@ impl App {
                 ui.checkbox(&mut self.show_rapids, "Show rapids");
                 ui.checkbox(&mut self.show_order, "Show cut order");
                 ui.checkbox(&mut self.show_problems, "Highlight open paths");
+                ui.checkbox(&mut self.show_metal, "Metal preview (finished part)");
                 if self.gcode_preview.is_some() && ui.button("Clear G-code preview").clicked() {
                     self.gcode_preview = None;
                 }
