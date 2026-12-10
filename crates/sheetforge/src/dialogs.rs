@@ -86,6 +86,10 @@ pub struct Dialogs {
     pub kerf_meas_square: f64,
     pub kerf_meas_hole: f64,
     pub kerf_used: f64,
+    pub gcode_gen: u64,
+    pub plate_open: bool,
+    pub plate_dist: f64,
+    pub plate_layer: bool,
 }
 
 impl Default for Dialogs {
@@ -138,6 +142,10 @@ impl Default for Dialogs {
             kerf_meas_square: 25.4,
             kerf_meas_hole: 12.7,
             kerf_used: 0.0,
+            gcode_gen: 0,
+            plate_open: false,
+            plate_dist: 0.375 * 25.4,
+            plate_layer: true,
         }
     }
 }
@@ -167,6 +175,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     generator_window(app, ctx);
     misc_windows(app, ctx);
     corner_window(app, ctx);
+    plate_window(app, ctx);
     kerf_window(app, ctx);
 }
 
@@ -205,6 +214,40 @@ fn corner_window(app: &mut App, ctx: &egui::Context) {
         Some("chamfer") => app.fillet_selection(app.dialogs.corner_r, true),
         Some("simplify") => app.simplify_selection(app.dialogs.simplify_tol),
         _ => {}
+    }
+}
+
+fn plate_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.plate_open;
+    let u = app.doc.units;
+    let mut go = false;
+    egui::Window::new("Backing plate").open(&mut open).default_width(300.0).show(ctx, |ui| {
+        ui.label(RichText::new("Wraps the selected art in one solid outline: letters become a connected sign, a silhouette gets a border.").small().color(theme::TEXT_DIM));
+        ui.horizontal(|ui| {
+            ui.label("Margin");
+            len_edit(ui, "", &mut app.dialogs.plate_dist, u);
+        });
+        ui.checkbox(&mut app.dialogs.plate_layer, "Put the plate on its own layer");
+        if ui.button("Make plate").clicked() {
+            go = true;
+        }
+    });
+    app.dialogs.plate_open = open;
+    if go && !app.sel.is_empty() {
+        let cs: Vec<Contour> = app.doc.entities.iter().filter(|e| app.sel.contains(&e.id)).flat_map(|e| e.contours.clone()).collect();
+        let out = generators::outline(&cs, app.dialogs.plate_dist, true);
+        if out.is_empty() {
+            app.error("Select closed shapes first".into());
+            return;
+        }
+        app.checkpoint();
+        let layer = if app.dialogs.plate_layer { app.doc.layer_named("Plate") } else { app.active_layer() };
+        let mut ids = app.sel.clone();
+        for c in out {
+            ids.push(app.doc.add_entity(layer, vec![c], None));
+        }
+        app.sel = ids;
+        app.status("Backing plate added".into());
     }
 }
 
@@ -288,6 +331,13 @@ fn kerf_window(app: &mut App, ctx: &egui::Context) {
 }
 
 fn gcode_window(app: &mut App, ctx: &egui::Context) {
+    // Keep the posted program in sync with the drawing.
+    if app.dialogs.gcode_open && !app.dialogs.gcode_external && app.dialogs.gcode_gen != app.tp_gen {
+        app.dialogs.gcode_gen = app.tp_gen;
+        if let Ok(g) = app.post_gcode() {
+            app.dialogs.gcode_text = g;
+        }
+    }
     let mut open = app.dialogs.gcode_open;
     egui::Window::new(if app.dialogs.gcode_external { "G-code preview (external file)" } else { "G-code" })
         .open(&mut open)
@@ -523,6 +573,24 @@ pub fn design_check(app: &App) -> Vec<(bool, String, Vec<Id>)> {
     }
     if !dups.is_empty() {
         out.push((true, format!("{} duplicate shape(s) on top of others — they'd be cut twice.", dups.len()), dups));
+    }
+    // Islands: pieces inside cut-outs that will drop free (letter centres).
+    {
+        let loops: Vec<(Id, &Contour, Vec<V2>)> = app.doc.entities.iter().flat_map(|e| e.contours.iter().filter(|c| c.closed).map(move |c| (e.id, c, c.flatten(0.2)))).collect();
+        if loops.len() < 3000 {
+            let mut islands = vec![];
+            for (i, (id, c, _)) in loops.iter().enumerate() {
+                let probe = c.start();
+                let depth = loops.iter().enumerate().filter(|(j, (_, o, poly))| *j != i && o.area().abs() > c.area().abs() && o.bbox().contains_box(&c.bbox()) && sheetforge_core::geom::point_in_poly(poly, probe)).count();
+                if depth >= 2 && depth % 2 == 0 {
+                    islands.push(*id);
+                }
+            }
+            islands.dedup();
+            if !islands.is_empty() {
+                out.push((false, format!("{} piece(s) sit inside cut-outs and will drop free (letter centres like O, A, e?). Use Modify ▸ Bridges if they should stay.", islands.len()), islands));
+            }
+        }
     }
     // Off-sheet.
     let sheet = sheetforge_core::geom::BBox::from_pts(V2::ZERO, v2(app.doc.sheet.w, app.doc.sheet.h));

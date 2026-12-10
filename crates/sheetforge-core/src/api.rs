@@ -66,6 +66,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "offset", description: "Offset outlines by distance (doc units, positive = grow). keep=true keeps originals.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}, "keep": {"type": "boolean"}}), &["ids", "distance"]) },
         CommandInfo { name: "fillet", description: "Round (or chamfer=true) sharp line-line corners of shapes. radius in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "radius": {"type": "number"}, "chamfer": {"type": "boolean"}}), &["radius"]) },
         CommandInfo { name: "simplify", description: "Re-fit dense paths (traced/downloaded art) into fewer lines and arcs within tolerance (doc units). Returns vertex counts.", schema: || obj(json!({"ids": {"type": "array"}, "tolerance": {"type": "number"}}), &[]) },
+        CommandInfo { name: "backing_plate", description: "Make a solid plate around art: offsets the selected shapes' outlines by distance (doc units) and merges them. Great for turning letters or silhouettes into one connected piece.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}}), &["distance"]) },
         CommandInfo { name: "add_bridges", description: "Stencil bridges so islands (letter centres) stay attached. width in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "width": {"type": "number"}, "vertical": {"type": "boolean"}}), &["ids"]) },
         CommandInfo { name: "nest", description: "True-shape nest shapes onto the sheet. spacing/margin in doc units, rotation_step degrees (0 = none).", schema: || obj(json!({"ids": {"type": "array"}, "spacing": {"type": "number"}, "margin": {"type": "number"}, "rotation_step": {"type": "number"}}), &[]) },
         CommandInfo { name: "list_operations", description: "List cut operations with their settings (doc units).", schema: || obj(json!({}), &[]) },
@@ -416,6 +417,18 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 }
             }
             Ok(json!({"vertices_before": before, "vertices_after": after}))
+        }
+        "backing_plate" => {
+            let ids = ids(doc, p);
+            let d = mm(num(p, "distance").ok_or("missing distance")?);
+            let cs: Vec<Contour> = ids.iter().filter_map(|i| doc.entity(*i)).flat_map(|e| e.contours.clone()).collect();
+            let out = crate::generators::outline(&cs, d, true);
+            if out.is_empty() {
+                return Err("no closed shapes to outline".into());
+            }
+            let layer = layer_for(doc, p);
+            let new: Vec<Id> = out.into_iter().map(|c| doc.add_entity(layer, vec![c], None)).collect();
+            Ok(json!({"ids": new}))
         }
         "add_bridges" => {
             let ids = ids(doc, p);

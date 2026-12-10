@@ -606,6 +606,11 @@ impl App {
             draw_range(cut.profile_end..segs.len(), theme::LEAD, 1.3);
             // Pierce marker.
             let ps = v.w2s(cut.pierce);
+            if cut.mark {
+                let st = Stroke::new(1.5, theme::PURPLE.gamma_multiply(alpha));
+                p.line_segment([ps - vec2(5.0, 5.0), ps + vec2(5.0, 5.0)], st);
+                p.line_segment([ps - vec2(5.0, -5.0), ps + vec2(5.0, -5.0)], st);
+            }
             p.circle_stroke(ps, 3.5, Stroke::new(1.2, theme::PIERCE.gamma_multiply(alpha)));
             // Direction arrow on the longest profile segment.
             if !future

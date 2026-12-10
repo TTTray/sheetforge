@@ -242,13 +242,14 @@ impl Post {
             v.insert("kerf", Val::Num(t.kerf * sc));
             v.insert("pierce_height", Val::Num(t.pierce_height * sc));
             v.insert("cut_height", Val::Num(t.cut_height * sc));
-            v.insert("pierce_delay", Val::Num(t.pierce_delay));
+            v.insert("pierce_delay", Val::Num(if cut.mark { op.hole.mark_delay } else { t.pierce_delay }));
+            v.insert("mark", Val::Bool(cut.mark));
             v.insert("pierce_delay_ms", Val::Num((t.pierce_delay * 1000.0).round()));
             v.insert("end_delay", Val::Num(t.end_delay));
             v.insert("plunge_rate", Val::Num(t.plunge_rate * sc));
             v.insert("feed", Val::Num(cut.feed * sc));
             v.insert("ihs", Val::Bool(t.ihs && t.pierce_height > 0.0 && t.cut_height > 0.0));
-            v.insert("thc", Val::Bool(cut.thc));
+            v.insert("thc", Val::Bool(cut.thc && !cut.mark));
             v.insert("small_hole", Val::Bool(cut.small_hole));
 
             if last_op != Some(cut.op) {
@@ -260,6 +261,13 @@ impl Post {
             v.insert("y", Val::Num(cut.pierce.y * sc));
             if !pos.near(cut.pierce, 1e-6) {
                 em.push_block(&expand(&self.rapid, &v, d));
+            }
+            if cut.mark {
+                em.push_block(&expand(&self.comment, &{
+                    let mut c = v.clone();
+                    c.insert("text", Val::Str("drill mark".into()));
+                    c
+                }, d));
             }
             em.push_block(&expand(&self.pierce, &v, d));
             last_feed = None; // pierce block may have set its own feed (plunge)

@@ -767,7 +767,27 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
         ui.label("Pierce");
         ui.checkbox(&mut h.center_pierce, "In the centre of round holes");
         ui.end_row();
+        ui.label("Tiny holes ≤");
+        len_edit(ui, "", &mut h.tiny_size, u);
+        ui.end_row();
+        ui.label("  then");
+        ui.horizontal(|ui| {
+            use sheetforge_core::cam::TinyHole;
+            ui.selectable_value(&mut h.tiny_action, TinyHole::Cut, "Cut");
+            ui.selectable_value(&mut h.tiny_action, TinyHole::Mark, "Drill mark");
+            ui.selectable_value(&mut h.tiny_action, TinyHole::Skip, "Skip");
+        });
+        ui.end_row();
+        if h.tiny_action == sheetforge_core::cam::TinyHole::Mark {
+            ui.label("  mark time");
+            ui.add(egui::DragValue::new(&mut h.mark_delay).speed(0.01).range(0.0..=2.0).suffix(" s"));
+            ui.end_row();
+        }
     });
+    if op.hole.tiny_size == 0.0 && ui.small_button("Tiny holes = material thickness").on_hover_text("Plasma can't cut clean holes smaller than about the material thickness").clicked() {
+        op.hole.tiny_size = app.doc.sheet.thickness;
+        op.hole.tiny_action = sheetforge_core::cam::TinyHole::Mark;
+    }
     let t = op.tool.thc;
     let ihs = op.tool.ihs;
     let m = app.machine();

@@ -386,6 +386,54 @@ pub fn add_bridges(contours: &[Contour], width: f64, vertical: bool, cutout_dept
     out
 }
 
+/// A solid backing plate around art: offset every outer loop outward by `dist`, then merge the
+/// overlapping results into as few outlines as possible (holes inside are filled).
+pub fn outline(contours: &[Contour], dist: f64, corner_round: bool) -> Vec<Contour> {
+    let closed: Vec<&Contour> = contours.iter().filter(|c| c.closed && c.area().abs() > 1e-9).collect();
+    let polys: Vec<Vec<V2>> = closed.iter().map(|c| c.flatten(0.1)).collect();
+    // Outer loops only (not inside another loop).
+    let mut loops: Vec<Contour> = vec![];
+    for (i, c) in closed.iter().enumerate() {
+        let probe = c.start();
+        let inside = closed.iter().enumerate().any(|(j, o)| j != i && o.area().abs() > c.area().abs() && o.bbox().contains_box(&c.bbox()) && point_in_poly(&polys[j], probe));
+        if inside {
+            continue;
+        }
+        let grown = if corner_round { crate::geom::offset_outward(c, dist) } else { crate::geom::offset_outward(c, dist) };
+        if let Some(g) = grown.into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) {
+            let mut g = g;
+            if !g.is_ccw() {
+                g.reverse();
+            }
+            loops.push(g);
+        }
+    }
+    // Merge overlapping loops until nothing changes.
+    let mut changed = true;
+    while changed {
+        changed = false;
+        'outer: for i in 0..loops.len() {
+            for j in i + 1..loops.len() {
+                if !loops[i].bbox().intersects(&loops[j].bbox()) {
+                    continue;
+                }
+                let (pos, _neg) = boolean(&loops[i], &loops[j], BoolOp::Union);
+                if pos.len() == 1 {
+                    let mut m = pos.into_iter().next().unwrap();
+                    if !m.is_ccw() {
+                        m.reverse();
+                    }
+                    loops[i] = m;
+                    loops.remove(j);
+                    changed = true;
+                    break 'outer;
+                }
+            }
+        }
+    }
+    loops
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,6 +454,16 @@ mod tests {
         let cs = generate("Sign", &defaults("Sign"), V2::ZERO);
         // plate + 4 border pieces + 2 mounting holes
         assert_eq!(cs.len(), 7, "{}", cs.len());
+    }
+
+    #[test]
+    fn outline_merges_letters() {
+        let a = Contour::rect(v2(0.0, 0.0), v2(10.0, 10.0));
+        let b = Contour::rect(v2(12.0, 0.0), v2(22.0, 10.0));
+        let hole = Contour::circle(v2(5.0, 5.0), 2.0);
+        let o = outline(&[a, b, hole], 2.0, true);
+        assert_eq!(o.len(), 1);
+        assert!(o[0].bbox().w() > 25.9);
     }
 
     #[test]

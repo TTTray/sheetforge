@@ -90,6 +90,7 @@ pub struct App {
     pub lib: Library,
     pub toolpath: Option<Toolpath>,
     tp_source: Option<(Vec<Entity>, Vec<Operation>)>,
+    pub tp_gen: u64,
     pub sim: Sim,
     pub sim_plan: Option<SimPlan>,
     pub show_toolpath: bool,
@@ -235,6 +236,7 @@ impl App {
             lib,
             toolpath: None,
             tp_source: None,
+            tp_gen: 0,
             sim: Sim { speed: 4.0, ..Default::default() },
             sim_plan: None,
             show_toolpath: true,
@@ -369,6 +371,7 @@ impl App {
         let tp = cam::generate(&self.doc);
         self.toolpath = Some(tp);
         self.tp_source = Some((self.doc.entities.clone(), self.doc.operations.clone()));
+        self.tp_gen += 1;
         self.sim_plan = SimPlan::build(self);
         if let Some(p) = &self.sim_plan {
             self.sim.t = self.sim.t.min(p.total);
@@ -1091,6 +1094,9 @@ impl App {
                         }
                         if icons::big_button(ui, Icon::Explode, "Explode", false, "Split into separate shapes").clicked() {
                             self.explode_selection();
+                        }
+                        if icons::big_button(ui, Icon::Offset, "Plate", false, "Backing plate: one solid outline around the selected art").clicked() {
+                            self.dialogs.plate_open = true;
                         }
                         if icons::big_button(ui, Icon::Bridge, "Bridges", false, "Add stencil bridges so floating centres stay attached").clicked() {
                             self.dialogs.bridge_open = true;

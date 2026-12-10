@@ -81,11 +81,33 @@ pub struct HoleOpts {
     pub thc_off: bool,
     /// Pierce in the centre of small round holes with a straight lead.
     pub center_pierce: bool,
+    /// Holes at or below this size get `tiny_action` instead of a cut (0 = off).
+    #[serde(default)]
+    pub tiny_size: f64,
+    #[serde(default)]
+    pub tiny_action: TinyHole,
+    /// Torch-on time for a spot mark, seconds.
+    #[serde(default = "default_mark_delay")]
+    pub mark_delay: f64,
+}
+
+fn default_mark_delay() -> f64 {
+    0.1
+}
+
+/// What to do with holes too small to cut cleanly (smaller than ~the material thickness).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TinyHole {
+    #[default]
+    Cut,
+    /// Fire briefly at the centre: a drill mark.
+    Mark,
+    Skip,
 }
 
 impl Default for HoleOpts {
     fn default() -> Self {
-        HoleOpts { enabled: true, max_size: 1.5 * 25.4, feed_pct: 60.0, thc_off: true, center_pierce: true }
+        HoleOpts { enabled: true, max_size: 1.5 * 25.4, feed_pct: 60.0, thc_off: true, center_pierce: true, tiny_size: 0.0, tiny_action: TinyHole::Cut, mark_delay: 0.1 }
     }
 }
 
@@ -194,6 +216,9 @@ pub struct Cut {
     pub feed: f64,
     pub thc: bool,
     pub small_hole: bool,
+    /// A spot mark: pierce only, no motion.
+    #[serde(default)]
+    pub mark: bool,
 }
 
 impl Cut {
@@ -326,7 +351,7 @@ fn generate_op(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, tp: &
         }
     }
 
-    let ctx = Ctx { op, oi };
+    let ctx = Ctx { op, oi, items: &items };
 
     // Open paths first (etching / marking happens before parts can move).
     let mut open_left: Vec<usize> = (0..opens.len()).collect();
@@ -387,6 +412,7 @@ fn nearest(items: &[Item], list: &[usize], cursor: V2) -> usize {
 struct Ctx<'a> {
     op: &'a Operation,
     oi: usize,
+    items: &'a [Item],
 }
 
 impl Ctx<'_> {
@@ -431,6 +457,18 @@ impl Ctx<'_> {
             return;
         }
         let size = item.bbox.w().max(item.bbox.h());
+        if kind == CutKind::Hole && op.hole.tiny_size > 0.0 && size <= op.hole.tiny_size {
+            match op.hole.tiny_action {
+                TinyHole::Skip => return,
+                TinyHole::Mark => {
+                    let c = item.contour.centroid();
+                    tp.cuts.push(Cut { op: self.oi, entity: item.entity, kind, pierce: c, moves: vec![], profile_start: 0, profile_end: 0, feed: op.tool.feed, thc: false, small_hole: true, mark: true });
+                    *cursor = c;
+                    return;
+                }
+                TinyHole::Cut => {}
+            }
+        }
         let small = kind == CutKind::Hole && op.hole.enabled && size <= op.hole.max_size;
         for mut path in comp {
             if !path.closed || path.verts.len() < 2 {
@@ -509,6 +547,23 @@ impl Ctx<'_> {
         }
     }
 
+    /// Would this point land on another part's material (a neighbour nested close by)?
+    fn inside_other(&self, me: &Item, p: V2) -> bool {
+        // Depth parity says what's material: inside an even-depth loop and not inside its holes.
+        let mut depth_hit: Option<usize> = None;
+        for it in self.items {
+            if std::ptr::eq(it, me) || !it.bbox.contains(p) {
+                continue;
+            }
+            if point_in_poly(&it.poly, p) {
+                depth_hit = Some(depth_hit.map_or(it.depth, |d: usize| d.max(it.depth)));
+            }
+        }
+        // Material if the deepest loop containing p is an outer (even depth), unless that loop is
+        // the one we're cutting around (then p is in our own scrap ring, which is fine).
+        matches!(depth_hit, Some(d) if d % 2 == 0)
+    }
+
     /// Inside narrow holes (letter strokes, slots) the lead-in must not pierce near the edge:
     /// move the start to where a full-length lead fits, preferring spots near the cursor.
     fn fit_hole_start(&self, path: &mut Contour, item: &Item, cursor: V2) {
@@ -574,7 +629,7 @@ impl Ctx<'_> {
                 let (p, m) = lead_in_geom(lead_in.kind, len, lead_in.angle, s, t_in);
                 let ok = match kind {
                     CutKind::Hole => item.contour.contains(p) && path.distance(p) > len * 0.3,
-                    CutKind::Outer => !item.contour.contains(p),
+                    CutKind::Outer => !item.contour.contains(p) && !self.inside_other(item, p),
                     CutKind::Open => true,
                 };
                 if ok {
@@ -638,7 +693,7 @@ impl Ctx<'_> {
                 len *= 0.5;
             }
         }
-        Cut { op: self.oi, entity, kind, pierce, moves, profile_start, profile_end, feed, thc, small_hole: small }
+        Cut { op: self.oi, entity, kind, pierce, moves, profile_start, profile_end, feed, thc, small_hole: small, mark: false }
     }
 
     fn open_cut(&self, entity: Id, c: Contour, _cursor: &mut V2) -> Option<Cut> {
@@ -652,7 +707,7 @@ impl Ctx<'_> {
             moves.push(seg_move(&seg));
         }
         let n = moves.len();
-        Some(Cut { op: self.oi, entity, kind: CutKind::Open, pierce, moves, profile_start: 0, profile_end: n, feed: op.tool.feed, thc: op.tool.thc, small_hole: false })
+        Some(Cut { op: self.oi, entity, kind: CutKind::Open, pierce, moves, profile_start: 0, profile_end: n, feed: op.tool.feed, thc: op.tool.thc, small_hole: false, mark: false })
     }
 }
 
@@ -756,6 +811,30 @@ mod tests {
         assert!((bb.w() - (100.0 + k)).abs() < 1e-6);
         // Pierce is outside the part.
         assert!(!Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)).contains(outer.pierce));
+    }
+
+    #[test]
+    fn tiny_holes_marked() {
+        let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)), Contour::circle(v2(50.0, 50.0), 1.5), Contour::circle(v2(20.0, 20.0), 10.0)]);
+        d.operations[0].hole.tiny_size = 5.0;
+        d.operations[0].hole.tiny_action = TinyHole::Mark;
+        let tp = generate(&d);
+        assert_eq!(tp.cuts.len(), 3);
+        assert_eq!(tp.cuts.iter().filter(|c| c.mark).count(), 1);
+        let m = tp.cuts.iter().find(|c| c.mark).unwrap();
+        assert!(m.pierce.near(v2(50.0, 50.0), 1e-6) && m.moves.is_empty());
+    }
+
+    #[test]
+    fn outer_lead_avoids_neighbour() {
+        // Two plates 3 mm apart: lead-ins must not pierce into the neighbour.
+        let d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(50.0, 50.0)), Contour::rect(v2(53.0, 0.0), v2(103.0, 50.0))]);
+        let tp = generate(&d);
+        let a = Contour::rect(v2(0.0, 0.0), v2(50.0, 50.0));
+        let b = Contour::rect(v2(53.0, 0.0), v2(103.0, 50.0));
+        for c in &tp.cuts {
+            assert!(!a.contains(c.pierce) && !b.contains(c.pierce), "pierce {:?}", c.pierce);
+        }
     }
 
     #[test]
