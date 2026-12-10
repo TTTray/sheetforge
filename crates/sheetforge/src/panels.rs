@@ -225,18 +225,20 @@ fn remnants_section(app: &mut App, ui: &mut egui::Ui) {
                         ui.painter().add(Shape::line(pts, Stroke::new(1.2, theme::ACCENT)));
                     }
                 }
-                ui.vertical(|ui| {
-                    ui.label(RichText::new(&r.name).strong());
-                    let area = u.from_mm(u.from_mm(r.area()));
-                    ui.label(RichText::new(format!("{} · {:.0} sq {}{}", r.date.split(' ').next().unwrap_or(""), area, u.suffix(), if r.outline.is_some() { " · put back where it was cut" } else { "" })).small().color(theme::TEXT_DIM));
-                });
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("×").on_hover_text("Used up / thrown away").clicked() {
                         delete = Some(i);
                     }
-                    if ui.button("Use").on_hover_text("Make this the sheet").clicked() {
+                    let tip = if r.outline.is_some() { "Make this the sheet. It's the leftover around earlier parts: put that sheet back on the table where it was cut." } else { "Make this the sheet" };
+                    if ui.button("Use").on_hover_text(tip).clicked() {
                         use_it = Some(i);
                     }
+                    ui.with_layout(egui::Layout::top_down(egui::Align::Min), |ui| {
+                        ui.add(egui::Label::new(RichText::new(&r.name).strong()).truncate());
+                        let area = u.from_mm(u.from_mm(r.area()));
+                        let kind = if r.outline.is_some() { "shaped" } else { "strip" };
+                        ui.add(egui::Label::new(RichText::new(format!("{:.0} sq {} · {kind} · {}", area, u.suffix(), r.date.split(' ').next().unwrap_or(""))).small().color(theme::TEXT_DIM)).truncate());
+                    });
                 });
             });
         });

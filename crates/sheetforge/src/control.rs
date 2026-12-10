@@ -244,6 +244,13 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             let fonts = app.fonts.clone();
             let api = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), config_dir: Some(crate::app::config_dir()), machines: &app.lib.machines, posts: &app.lib.posts, tools: &app.lib.tools };
             let r = sheetforge_core::api::execute(&mut app.doc, &api, method, p);
+            if matches!(method, "leftover" | "use_remnant") {
+                // The library file changed under us.
+                app.lib.remnants = sheetforge_core::library::load_remnants(&crate::app::config_dir());
+            }
+            if matches!(method, "save_part") {
+                app.lib.parts = sheetforge_core::library::load_parts(&crate::app::config_dir());
+            }
             if app.doc != before {
                 app.undo.push(before);
                 app.redo.clear();
