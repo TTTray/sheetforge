@@ -49,8 +49,8 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "import_file", description: "Import a DXF or SVG file (absolute path). Shapes are grouped and placed at the sheet corner unless place=false.", schema: || obj(json!({"path": {"type": "string"}, "place": {"type": "boolean"}}), &["path"]) },
         CommandInfo {
             name: "trace_image",
-            description: "Trace a PNG/JPG into cut paths. threshold 0-255 (dark = metal), width in doc units, invert to cut the light parts.",
-            schema: || obj(json!({"path": {"type": "string"}, "threshold": {"type": "integer"}, "width": {"type": "number"}, "invert": {"type": "boolean"}, "speckle": {"type": "integer"}}), &["path"]),
+            description: "Turn a PNG/JPG into cut paths. mode: outline (dark shapes → closed cuts, default) | posterize (levels 2-6 tones, one layer each: stacked/layered art) | centerline (line drawings → single open paths down the middle of each stroke: etch/score) | edges (photo → edge lines). quality: fast | fine (default, 2× upscale + smoothing) | max (3×, slowest, smoothest). threshold 0-255 (dark = metal), adaptive=true for uneven lighting/photos of paper, invert to cut the light parts, width in doc units, smooth = curve-fit tolerance (doc units), speckle = ignore blobs under N px, edge = edge sensitivity 0-100.",
+            schema: || obj(json!({"path": {"type": "string"}, "mode": {"type": "string", "enum": ["outline", "posterize", "centerline", "edges"]}, "quality": {"type": "string", "enum": ["fast", "fine", "max"]}, "threshold": {"type": "integer"}, "adaptive": {"type": "boolean"}, "width": {"type": "number"}, "invert": {"type": "boolean"}, "speckle": {"type": "integer"}, "smooth": {"type": "number"}, "levels": {"type": "integer"}, "edge": {"type": "integer"}}), &["path"]),
         },
         CommandInfo {
             name: "halftone_image",
@@ -295,9 +295,26 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             Ok(json!({"ids": ids, "count": ids.len(), "bbox": bbox_json(u, &doc.bbox_of(&ids)), "warnings": warnings}))
         }
         "trace_image" => {
+            use crate::raster::{RasterOpts, TraceMode, TraceQuality};
             let path = s(p, "path").ok_or("missing path")?;
             let img = crate::import::load_image(std::path::Path::new(path))?;
-            let mut o = crate::import::TraceOpts::default();
+            let mut o = RasterOpts::default();
+            if let Some(m) = s(p, "mode") {
+                o.mode = match m {
+                    "outline" => TraceMode::Outline,
+                    "posterize" => TraceMode::Posterize,
+                    "centerline" | "centreline" => TraceMode::Centerline,
+                    "edges" => TraceMode::Edges,
+                    _ => return Err("mode must be outline, posterize, centerline or edges".into()),
+                };
+            }
+            if let Some(q) = s(p, "quality") {
+                o.quality = match q {
+                    "fast" => TraceQuality::Fast,
+                    "max" => TraceQuality::Max,
+                    _ => TraceQuality::Fine,
+                };
+            }
             if let Some(t) = num(p, "threshold") {
                 o.threshold = t.clamp(1.0, 254.0) as u8;
             }
@@ -307,12 +324,27 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             if let Some(i) = p.get("invert").and_then(|v| v.as_bool()) {
                 o.invert = i;
             }
-            if let Some(sp) = num(p, "speckle") {
-                o.speckle = sp as usize;
+            if let Some(a) = p.get("adaptive").and_then(|v| v.as_bool()) {
+                o.adaptive = a;
             }
-            let imp = crate::import::trace_image(&img, &o)?;
+            if let Some(sp) = num(p, "speckle") {
+                o.speckle = sp.max(0.0) as usize;
+            }
+            if let Some(v) = num(p, "smooth") {
+                o.smooth = mm(v).max(0.0);
+            }
+            if let Some(v) = num(p, "levels") {
+                o.levels = (v as usize).clamp(2, 6);
+            }
+            if let Some(v) = num(p, "edge") {
+                o.edge = v.clamp(0.0, 100.0) as u8;
+            }
+            let t = std::time::Instant::now();
+            let imp = crate::raster::trace(&img, &o)?;
+            let warnings = imp.warnings.clone();
             let ids = add_imported(doc, imp, "Trace", true);
-            Ok(json!({"ids": ids, "count": ids.len(), "bbox": bbox_json(u, &doc.bbox_of(&ids))}))
+            let open = ids.iter().filter_map(|i| doc.entity(*i)).flat_map(|e| e.contours.iter()).filter(|c| !c.closed).count();
+            Ok(json!({"ids": ids, "count": ids.len(), "open_paths": open, "bbox": bbox_json(u, &doc.bbox_of(&ids)), "seconds": (t.elapsed().as_secs_f64() * 100.0).round() / 100.0, "warnings": warnings}))
         }
         "halftone_image" => {
             let path = s(p, "path").ok_or("missing path")?;

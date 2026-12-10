@@ -8,9 +8,25 @@ From art to a cut part in five steps, plus the tools that make plasma art easier
 |---|---|
 | A DXF (Fusion, Inkscape, downloaded art) | **Import** (Ctrl+I) or drag it onto the window. Hidden layers and `Defpoints` are skipped. Sloppy files are repaired automatically. |
 | An SVG | Same as DXF. Text in the SVG is converted to outlines. |
-| A picture (PNG/JPG) | **Draw ▸ Trace**: adjust threshold and smoothness, set the width, then **Add to drawing**. |
+| A picture (PNG/JPG) | **Draw ▸ Trace** (Image to paths), see below. |
 | Nothing yet | Draw it (rectangle, circle, polygon, star, slot, text…), use **Make** for parametric parts, or write a **Script**. |
 | A G-code file | **Open** it to preview the toolpath (handy for checking old Fusion programs). |
+
+### Pictures to paths
+
+**Draw ▸ Trace** turns a PNG or JPG into cut paths. Pick what kind of picture it is:
+
+| Mode | For | Gives |
+|---|---|---|
+| **Outline** | Silhouettes, logos, stencil art | Closed outlines around the dark areas (the metal) |
+| **Posterize** | Shaded art for layered/stacked pieces | 2–6 tones, each on its own layer |
+| **Centerline** | Pen drawings, signatures, line art | One path down the middle of each stroke: etch or score it |
+| **Edges** | Photos | Lines where the picture changes sharply |
+| **Halftone** | Photos | A grid of holes sized by brightness |
+
+**Quality** sets how hard it works: *Fast* traces the image as it is; *Fine* (default) doubles the resolution and smooths it first, which gives cleaner curves and fewer jaggies; *Max* triples it and is the slowest. Tracing runs in the background, so the window stays usable. Use **Adaptive** for photos of paper with uneven light, **Speckle** to drop specks, **Smooth** for fewer, rounder moves.
+
+**Use as reference image** puts the picture under the drawing instead (set its opacity under Sheet & machine) so you can trace over it by hand with Points, Polyline or a Sketch.
 
 Imported art lands at the sheet corner as one **group**: click it to select it all. Use **Ungroup** to edit single pieces.
 
@@ -36,6 +52,10 @@ Imported art lands at the sheet corner as one **group**: click it to select it a
 - **Dim** adds a dimension: a line gives its length, a circle or arc its radius, two points their distance, two lines their angle. Change any value in the side panel and the sketch re-solves.
 - **Double-click a dimension on the drawing** to type a new value right there. You can type `2.5`, `3/4`, `1 1/2`, `1-1/2`, `25mm` or `2in`.
 - **Sym** mirrors two points across a line. **Constr** turns curves into construction (reference) geometry: it's solved and shown dashed, but never cut.
+- **Fillet**: select corner points where two lines meet, set **r**, press Fillet. The lines are trimmed back and a tangent arc with a radius dimension goes in. Change the dimension later and the corner follows.
+- **Mirror**: select the curves, then the mirror line *last*, press Mirror. The copy is tied to the original with symmetry constraints, so editing one side edits both. Make the mirror line construction (**Constr**) so it isn't cut.
+- **Offset**: select curves, set the distance (+ outward, − inward), press Offset. Circles stay concentric (they share the centre point).
+- Lines you draw within 3° of level or plumb snap straight and get an H or V constraint.
 - The bar shows how many **degrees of freedom** are left. *Fully constrained* means nothing can move by accident.
 - Drag points to try the sketch: it stays solved. Constraints that conflict are refused.
 - While a sketch is open, the Line, Polyline, Rect, Circle and Arc tools draw into it.
@@ -66,14 +86,19 @@ Open the **Operations** tab (left panel):
 
    Nothing gets skipped silently. If a detail is too small for full kerf compensation, it's cut best-effort (compensation reduced as far as needed). A **"Some cuts were adjusted"** popup then lists every one, and pink boxes mark them on the drawing.
 5. **Tabs**: micro-joints keep parts from tipping into the slats.
-6. **Start pt** (Cut ribbon): click a part's edge to choose exactly where it pierces.
+6. **Common-line**: parts butted together exactly one kerf apart share a cut. With *Cut shared edges once* on, each shared edge is cut only once and the rest of each part starts in that kerf (no pierce delay). The easy way: **Modify ▸ Array ▸ Common-line (gap = kerf)** sets the gap and turns it on. Good for strips, squares and blanks; not for parts that need lead-ins on every edge.
+7. **Start pt** (Cut ribbon): click a part's edge to choose exactly where it pierces.
 
 Run the **Kerf wizard** once with your torch and consumables, then save the result as your own cut chart entry.
 
 ## 4. Check it
 
 - **Simulate** (Space toggles play/pause) shows the torch moving, with a time estimate and pierce count.
-- **Nest** packs parts onto the sheet. Small parts can go inside holes of big ones.
+- **Nest** packs parts onto the sheet. Small parts can go inside holes of big ones, and shapes you didn't select stay put (the nest works around them). It tries several part orders and keeps the tightest result. Awkward identical parts (triangles, L-brackets) are tried as interlocked pairs, one turned 180°.
+  - **Pack toward Left** leaves the leftover as a clean strip on the right; **Bottom** leaves it along the top.
+  - **Quantity** makes copies; **Fill the sheet** adds as many as fit.
+  - **Sheets: up to N** lets what doesn't fit spill onto sheet 2, 3, …, laid out side by side. Each sheet gets its own program: **Save .nc** writes `name-sheet1.nc`, `name-sheet2.nc`, …, each in that sheet's own coordinates. Set the number of sheets by hand under *Sheet & machine*.
+- **Remnants**: after nesting, **Nest ▸ Keep leftover** saves what's left of a sheet. *Strip* is the biggest clean rectangle on the right or top (cut it off and rack it). *Hug the parts* keeps a stepped outline around what was cut, so you can put the same sheet back on the table and cut more from it. Saved remnants are under **Parts ▸ Remnants**; **Use** makes one the sheet, and nesting stays inside its outline.
 - The status bar shows pierces, cut length and estimated time all the time.
 
 ## 5. Post and cut

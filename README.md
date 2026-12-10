@@ -6,19 +6,19 @@
 
 ## Features
 
-- **Import:** DXF (lines, arcs, polylines with bulges, splines, ellipses, blocks; repairs sloppy files), SVG (with text), raster images (auto-trace PNG/JPG into cut paths), and existing G-code for preview.
+- **Import:** DXF (lines, arcs, polylines with bulges, splines, ellipses, blocks; repairs sloppy files), SVG (with text), raster images (PNG/JPG to paths: outline, posterize into layers, centerline for line art, edge detection or halftone, with Fast/Fine/Max quality; or place one as a reference image to trace over), and existing G-code for preview.
 - **Draw:** line, polyline, rectangle (rounded), circle, arc, polygon, star, slot, ellipse, and text from any system font. Snapping (end/mid/centre/grid) and exact-size entry.
-- **Points and sketches:** Torchmate-style node editing on any shape (drag points, bend segments into arcs, add or delete points, exact X/Y, per-corner fillet and chamfer), CAD-style trim, plus Fusion-style constraint sketches: horizontal, vertical, parallel, perpendicular, tangent, equal, coincident, midpoint and fix constraints, and length, radius, distance and angle dimensions, with a live degrees-of-freedom count.
+- **Points and sketches:** Torchmate-style node editing on any shape (drag points, bend segments into arcs, add or delete points, exact X/Y, per-corner fillet and chamfer), CAD-style trim, plus Fusion-style constraint sketches: horizontal, vertical, parallel, perpendicular, tangent, equal, coincident, midpoint and fix constraints, and length, radius, distance and angle dimensions, with a live degrees-of-freedom count. Sketch fillet, mirror (symmetric copies) and offset; near-level lines snap to H/V as you draw.
 - **Edit:** drag handles to scale and rotate, plus move, mirror, grid and circular arrays, offset, booleans (union/subtract/intersect), fillet and chamfer corners, simplify dense art, join open paths, explode, group, a right-click menu, stencil bridges for floating letter centres, and **backing plates** (wrap art in one solid outline).
 - **Text:** any system font, multi-line, and **bent around an arc** (over or under) for round signs and seals.
 - **Make:** parametric generators for flanges, gussets, brackets, involute gears, sprockets, signs with borders, mandala art, bolt circles, and kerf test coupons.
-- **CAM:** auto inside/outside detection by nesting depth, kerf compensation that keeps true arcs, arc and line leads that never pierce into a neighboring part, overcut, inside-first ordering (islands before the holes that free them), optimized (2-opt) cut order, small-hole slowdown with THC-off and centre pierce, drill marks or skip for holes too small to cut, **micro-joint tabs**, and etch/mark operations.
+- **CAM:** auto inside/outside detection by nesting depth, kerf compensation that keeps true arcs, arc and line leads that never pierce into a neighboring part, overcut, inside-first ordering (islands before the holes that free them), optimized (2-opt) cut order, small-hole slowdown with THC-off and centre pierce, drill marks or skip for holes too small to cut, **micro-joint tabs**, **common-line cutting** (shared edges cut once), and etch/mark operations.
 - **Shop tools:** a design check (open paths, sub-kerf features, holes smaller than the thickness, pieces that will drop out, off-bed shapes), a kerf calibration wizard, and a printable HTML job sheet.
 - **Scripting:** a built-in Rhai console for generative art (sunflower spirals, sunbursts, halftones, rose curves, text rings) with examples. Agents can run scripts over MCP too.
 - **Pattern fill:** fill any shape with circles, hexagons, squares, diamonds or slots, keeping a web from the edges and existing holes. Speaker grilles in one click.
 - **Weld:** merge overlapping script letters or layered art into clean outlines.
 - **Start points:** click where each part's cut should start (pierce).
-- **Nesting:** true-shape raster nesting with rotations; small parts drop into the holes of big ones.
+- **Nesting:** true-shape raster nesting with rotations; small parts drop into the holes of big ones; several part orders tried and the best kept; awkward identical parts interlocked in pairs; nests around parts already placed; quantities and fill; **multi-sheet jobs** (overflow onto sheet 2, 3, …, one program per sheet); **remnant library** (save the leftover strip or a stepped outline, then cut the next job from it).
 - **Simulation:** animated torch with time estimates, pierce count, and cut length.
 - **Post-processors:** editable TOML templates. Ships with:
   - **Langmuir FireControl** (CrossFire / PRO / XR): IHS probing, H0/H1 THC control, `(PS…)` program-speed line, half-circle splitting, 4-decimal rounding, all per Langmuir's post guide.
