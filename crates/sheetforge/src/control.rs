@@ -164,6 +164,44 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             }
             Ok(json!({"metal": app.show_metal, "toolpath": app.show_toolpath}))
         }
+        "edit_sketch" => {
+            // Open a sketch for editing (id), or close the open one (no id).
+            match p.get("id").and_then(|v| v.as_u64()) {
+                Some(id) => {
+                    if app.sketch_of(id).is_none() {
+                        return Some(Err("not a sketch".into()));
+                    }
+                    app.enter_sketch(id);
+                    if let Some(sel) = p.get("select").and_then(|v| v.as_array()) {
+                        // ["p3", "c1", …]: points and curves to select.
+                        app.node.sel = sel
+                            .iter()
+                            .filter_map(|x| x.as_str())
+                            .filter_map(|t| {
+                                let (k, n) = t.split_at(1);
+                                let n: usize = n.parse().ok()?;
+                                match k {
+                                    "p" => Some(crate::sketch_ui::NodeRef::Pt(n)),
+                                    "c" => Some(crate::sketch_ui::NodeRef::Cv(n)),
+                                    _ => None,
+                                }
+                            })
+                            .collect();
+                    }
+                    if let Some(op) = p.get("op").and_then(|v| v.as_str()) {
+                        if let Some(r) = p.get("radius").and_then(|v| v.as_f64()) {
+                            app.node.fillet_r = app.doc.units.to_mm(r);
+                        }
+                        if let Some(d) = p.get("distance").and_then(|v| v.as_f64()) {
+                            app.node.offset_d = app.doc.units.to_mm(d);
+                        }
+                        app.sketch_op(op);
+                    }
+                }
+                None => app.exit_sketch(),
+            }
+            Ok(json!({"editing": app.sketch_edit, "status": app.status_msg.0}))
+        }
         "zoom_fit" => {
             app.zoom_extents();
             Ok(json!({"ok": true}))

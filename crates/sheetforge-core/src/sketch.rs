@@ -638,6 +638,193 @@ impl Sketch {
         }
     }
 
+    /// Add freshly drawn contours: like `append_contours`, but lines drawn within a few degrees of
+    /// level or plumb get a Horizontal/Vertical constraint (and are straightened by the solve).
+    pub fn append_drawn(&mut self, cs: &[Contour], tol: f64, snap_deg: f64) {
+        let before = self.curves.len();
+        self.append_contours(cs, tol);
+        let lim = snap_deg.to_radians().tan();
+        for i in before..self.curves.len() {
+            if let Curve::Line { a, b } = self.curves[i] {
+                let has = self.constraints.iter().any(|k| matches!(k, Constraint::Horizontal(c) | Constraint::Vertical(c) if *c == i));
+                if has {
+                    continue;
+                }
+                let d = self.points[b].p - self.points[a].p;
+                if d.len() < 1e-6 {
+                    continue;
+                }
+                if d.y.abs() <= d.x.abs() * lim {
+                    self.constraints.push(Constraint::Horizontal(i));
+                } else if d.x.abs() <= d.y.abs() * lim {
+                    self.constraints.push(Constraint::Vertical(i));
+                }
+            }
+        }
+        if self.curves.len() > before {
+            self.solve(None);
+        }
+    }
+
+    /// Round the corner at point `pi` where two lines meet with an arc of radius `r`. The lines are
+    /// trimmed back, the arc is tangent to both and carries a radius dimension. Returns the arc.
+    pub fn fillet_point(&mut self, pi: usize, r: f64) -> Result<usize, String> {
+        if r <= 0.0 {
+            return Err("radius must be more than zero".into());
+        }
+        let lines: Vec<usize> = self.curves.iter().enumerate().filter(|(_, c)| matches!(c, Curve::Line { a, b } if *a == pi || *b == pi)).map(|(i, _)| i).collect();
+        let others = self.curves.iter().filter(|c| !matches!(c, Curve::Line { .. }) && c.points().contains(&pi)).count();
+        if lines.len() != 2 || others > 0 {
+            return Err("pick a corner where exactly two lines meet".into());
+        }
+        let far = |ci: usize| match self.curves[ci] {
+            Curve::Line { a, b } => if a == pi { b } else { a },
+            _ => unreachable!(),
+        };
+        let p = self.points[pi].p;
+        let (q1, q2) = (self.points[far(lines[0])].p, self.points[far(lines[1])].p);
+        let (u1, u2) = ((q1 - p).norm(), (q2 - p).norm());
+        let theta = u1.cross(u2).atan2(u1.dot(u2)).abs();
+        if theta < 1e-3 || (PI - theta) < 1e-3 {
+            return Err("the lines are straight through: nothing to round".into());
+        }
+        let t = r / (theta / 2.0).tan();
+        if t > (q1 - p).len() - 1e-6 || t > (q2 - p).len() - 1e-6 {
+            return Err("radius too big for these lines".into());
+        }
+        let t1 = p + u1 * t;
+        let t2 = p + u2 * t;
+        let bis = (u1 + u2).norm();
+        let c = p + bis * (r / (theta / 2.0).sin());
+        let (i1, i2, ic) = (self.add_point(t1), self.add_point(t2), self.add_point(c));
+        for (ci, ni) in [(lines[0], i1), (lines[1], i2)] {
+            if let Curve::Line { a, b } = &mut self.curves[ci] {
+                if *a == pi {
+                    *a = ni;
+                } else {
+                    *b = ni;
+                }
+            }
+        }
+        // A length on a trimmed line would now fight the fillet.
+        self.constraints.retain(|k| !matches!(k, Constraint::Length(c, _) if *c == lines[0] || *c == lines[1]));
+        let arc = if (t1 - c).cross(t2 - c) > 0.0 { Curve::Arc { c: ic, a: i1, b: i2 } } else { Curve::Arc { c: ic, a: i2, b: i1 } };
+        self.curves.push(arc);
+        let ai = self.curves.len() - 1;
+        self.constraints.push(Constraint::Tangent(lines[0], ai));
+        self.constraints.push(Constraint::Tangent(lines[1], ai));
+        self.constraints.push(Constraint::Radius(ai, r));
+        // The sharp corner point is gone; anything that hung off it goes too.
+        let used = self.curves.iter().any(|c| c.points().contains(&pi));
+        if !used {
+            self.remove_point(pi);
+        }
+        self.solve(None);
+        Ok(ai)
+    }
+
+    /// Mirror curves across a line. Mirrored points are tied with Symmetric constraints (points on
+    /// the line are shared), circles get Equal radius. Returns the new curves.
+    pub fn mirror(&mut self, curves: &[usize], axis: usize) -> Result<Vec<usize>, String> {
+        let Some(Curve::Line { a: la, b: lb }) = self.curves.get(axis).copied() else { return Err("pick a line to mirror across".into()) };
+        let (p0, p1) = (self.points[la].p, self.points[lb].p);
+        let d = (p1 - p0).norm();
+        if (p1 - p0).len() < 1e-9 {
+            return Err("the mirror line has no length".into());
+        }
+        let refl = |q: V2| {
+            let v = q - p0;
+            let along = d * v.dot(d);
+            p0 + along * 2.0 - v
+        };
+        let mut map: std::collections::HashMap<usize, usize> = Default::default();
+        let mut out = vec![];
+        let tol = 1e-6 * (p1 - p0).len().max(1.0);
+        let mut mp = |s: &mut Sketch, pi: usize| -> usize {
+            if let Some(&m) = map.get(&pi) {
+                return m;
+            }
+            let q = s.points[pi].p;
+            let on_axis = pi == la || pi == lb || d.cross(q - p0).abs() < tol;
+            let m = if on_axis {
+                pi
+            } else {
+                let m = s.add_point(refl(q));
+                s.constraints.push(Constraint::Symmetric(pi, m, axis));
+                m
+            };
+            map.insert(pi, m);
+            m
+        };
+        for &ci in curves {
+            if ci == axis || ci >= self.curves.len() {
+                continue;
+            }
+            let nc = match self.curves[ci] {
+                Curve::Line { a, b } => Curve::Line { a: mp(self, a), b: mp(self, b) },
+                // Mirroring flips the turning direction: swap the ends to stay counter-clockwise.
+                Curve::Arc { c, a, b } => Curve::Arc { c: mp(self, c), a: mp(self, b), b: mp(self, a) },
+                Curve::Circle { c, r } => Curve::Circle { c: mp(self, c), r },
+            };
+            self.curves.push(nc);
+            let ni = self.curves.len() - 1;
+            if matches!(nc, Curve::Circle { .. }) {
+                self.constraints.push(Constraint::Equal(ci, ni));
+            }
+            if self.construction.contains(&ci) {
+                self.construction.push(ni);
+            }
+            out.push(ni);
+        }
+        if out.is_empty() {
+            return Err("select the curves to mirror and then the mirror line".into());
+        }
+        self.solve(None);
+        Ok(out)
+    }
+
+    /// Offset curves by `d` (positive = outward for closed loops, left of travel for open
+    /// chains). Circles stay circles around the same centre. Returns the new curves.
+    pub fn offset_curves(&mut self, curves: &[usize], d: f64) -> Result<Vec<usize>, String> {
+        if d.abs() < 1e-9 {
+            return Err("distance must not be zero".into());
+        }
+        let before = self.curves.len();
+        let mut rest = vec![];
+        for &ci in curves {
+            match self.curves.get(ci).copied() {
+                Some(Curve::Circle { c, r }) => {
+                    let nr = r + d;
+                    if nr <= 1e-6 {
+                        return Err("the offset swallows the circle".into());
+                    }
+                    self.curves.push(Curve::Circle { c, r: nr });
+                }
+                Some(_) => rest.push(ci),
+                None => {}
+            }
+        }
+        if !rest.is_empty() {
+            // Chain just the chosen curves into contours and offset those.
+            let mut tmp = self.clone();
+            tmp.construction = (0..tmp.curves.len()).filter(|i| !rest.contains(i)).collect();
+            let mut new_cs = vec![];
+            for c in tmp.contours() {
+                let off = if c.closed { crate::geom::offset_outward(&c, d) } else { crate::geom::offset(&c, -d) };
+                new_cs.extend(off);
+            }
+            if new_cs.is_empty() {
+                return Err("nothing left after the offset (distance too big?)".into());
+            }
+            self.append_contours(&new_cs, 1e-6);
+        }
+        if self.curves.len() == before {
+            return Err("select lines, arcs or circles to offset".into());
+        }
+        self.solve(None);
+        Ok((before..self.curves.len()).collect())
+    }
+
     /// Add obvious constraints between consecutive curves `ids` (H/V lines, smooth tangency).
     pub fn auto_constraints(&mut self, ids: &[usize], closed: bool) {
         for &i in ids {
@@ -1036,5 +1223,101 @@ mod dof_tests {
         let c = Contour::rounded_rect(v2(0.0, 0.0), v2(120.0, 80.0), 15.0);
         let s = Sketch::from_contours(&[c]);
         assert_eq!(s.dof(), 8);
+    }
+
+    #[test]
+    fn fillet_a_rectangle_corner() {
+        let mut s = Sketch::from_contours(&[Contour::rect(v2(0.0, 0.0), v2(100.0, 50.0))]);
+        let corner = s.points.iter().position(|p| p.p.near(v2(100.0, 50.0), 1e-6)).unwrap();
+        let arc = s.fillet_point(corner, 10.0).unwrap();
+        let r = s.solve(None);
+        assert!(r.converged, "{r:?}");
+        let Curve::Arc { c, a, b } = s.curves[arc] else { panic!() };
+        let ctr = s.points[c].p;
+        assert!(ctr.near(v2(90.0, 40.0), 1e-4), "{ctr:?}");
+        for q in [s.points[a].p, s.points[b].p] {
+            assert!((q.dist(ctr) - 10.0).abs() < 1e-4);
+        }
+        // Still one closed loop; the arc runs the short way around.
+        let cs = s.contours();
+        assert_eq!(cs.len(), 1);
+        assert!(cs[0].closed);
+        let expect = 100.0 * 50.0 - (100.0 - 25.0 * PI);
+        assert!((cs[0].area().abs() - expect).abs() < 0.5, "{} vs {expect}", cs[0].area().abs());
+        // Radius dimension drives it.
+        let k = s.constraints.iter().position(|k| matches!(k, Constraint::Radius(..))).unwrap();
+        s.constraints[k].set_value(20.0);
+        assert!(s.solve(None).converged);
+        let Curve::Arc { c, a, .. } = s.curves[arc] else { panic!() };
+        assert!((s.points[a].p.dist(s.points[c].p) - 20.0).abs() < 1e-3);
+        assert!(s.fillet_point(0, 500.0).is_err());
+    }
+
+    #[test]
+    fn mirror_and_offset() {
+        let mut s = Sketch::default();
+        let axis = s.add_line(v2(0.0, -50.0), v2(0.0, 50.0), 1e-6);
+        s.construction.push(axis);
+        // A centre line normally sits still (fixed or dimensioned to the origin).
+        s.points[0].fixed = true;
+        s.points[1].fixed = true;
+        let l1 = s.add_line(v2(0.0, 20.0), v2(30.0, 20.0), 1e-6);
+        let l2 = s.add_line(v2(30.0, 20.0), v2(30.0, -20.0), 1e-6);
+        let l3 = s.add_line(v2(30.0, -20.0), v2(0.0, -20.0), 1e-6);
+        let circ = s.add_circle(v2(15.0, 0.0), 5.0, 1e-6);
+        let new = s.mirror(&[l1, l2, l3, circ], axis).unwrap();
+        assert_eq!(new.len(), 4);
+        assert!(s.solve(None).converged);
+        // The mirrored half closes the outline: one 60×40 loop plus two circles.
+        let cs = s.contours();
+        let loops: Vec<&Contour> = cs.iter().filter(|c| c.closed && c.area().abs() > 1000.0).collect();
+        assert_eq!(loops.len(), 1, "{:?}", cs.iter().map(|c| c.area()).collect::<Vec<_>>());
+        assert!((loops[0].area().abs() - 2400.0).abs() < 1e-3);
+        // Moving a point drags its mirror image along.
+        let p = s.points.iter().position(|q| q.p.near(v2(30.0, 20.0), 1e-6)).unwrap();
+        s.solve(Some((p, v2(40.0, 20.0))));
+        assert!(s.points.iter().any(|q| q.p.near(v2(-40.0, 20.0), 1e-3)));
+        // Offset the circles out by 2: concentric circles of radius 7.
+        let circles: Vec<usize> = (0..s.curves.len()).filter(|&i| matches!(s.curves[i], Curve::Circle { .. })).collect();
+        let off = s.offset_curves(&circles, 2.0).unwrap();
+        assert_eq!(off.len(), 2);
+        for i in off {
+            let Curve::Circle { r, .. } = s.curves[i] else { panic!() };
+            assert!((r - 7.0).abs() < 1e-9);
+        }
+        // Offset the whole outline out by 5.
+        let outline: Vec<usize> = (0..s.curves.len()).filter(|&i| matches!(s.curves[i], Curve::Line { .. }) && i != axis).collect();
+        let n0 = s.curves.len();
+        s.offset_curves(&outline, 5.0).unwrap();
+        assert!(s.curves.len() > n0);
+    }
+
+    #[test]
+    fn nearly_level_lines_snap() {
+        let mut s = Sketch::default();
+        s.append_drawn(&[Contour::polyline(&[v2(0.0, 0.0), v2(100.0, 3.0)], false)], 1e-6, 4.0);
+        assert!(matches!(s.constraints[0], Constraint::Horizontal(_)));
+        assert!((s.points[0].p.y - s.points[1].p.y).abs() < 1e-6);
+        s.append_drawn(&[Contour::polyline(&[v2(0.0, 0.0), v2(50.0, 40.0)], false)], 1e-6, 4.0);
+        assert_eq!(s.constraints.len(), 1, "a diagonal stays free");
+    }
+
+    #[test]
+    fn mirror_after_fillet() {
+        let i = 25.4;
+        let mut s = Sketch::from_contours(&[Contour::rect(v2(1.0 * i, 1.0 * i), v2(7.0 * i, 4.0 * i))]);
+        s.add_circle(v2(3.0 * i, 2.5 * i), 0.5 * i, 1e-6);
+        let axis_l = s.add_line(v2(8.0 * i, 0.0), v2(8.0 * i, 5.0 * i), 1e-6);
+        s.auto_constraints(&[axis_l], false);
+        s.solve(None);
+        s.fillet_point(3, 0.5 * i).unwrap();
+        s.fillet_point(2, 0.5 * i).unwrap();
+        // The fillets trimmed the top edge to 5" too: pick the axis by position, not length.
+        let axis = (0..s.curves.len()).find(|&c| matches!(s.curves[c], Curve::Line { a, b } if (s.points[a].p.x - 8.0 * i).abs() < 1e-6 && (s.points[b].p.x - 8.0 * i).abs() < 1e-6)).unwrap();
+        let others: Vec<usize> = (0..s.curves.len()).filter(|&c| c != axis).collect();
+        s.mirror(&others, axis).unwrap();
+        assert!(s.solve(None).converged);
+        let bb = s.contours().iter().fold(crate::geom::BBox::EMPTY, |b, c| b.union(&c.bbox()));
+        assert!((bb.max.x / i - 15.0).abs() < 1e-3 && (bb.min.x / i - 1.0).abs() < 1e-3, "{bb:?}");
     }
 }

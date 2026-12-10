@@ -37,13 +37,29 @@ pub struct NodeState {
     pub report: Option<SolveReport>,
     /// In-place dimension editor: (constraint index, text, screen position, just opened).
     pub edit_dim: Option<(usize, String, Pos2, bool)>,
+    /// Fillet radius and offset distance for the sketch tools (mm; 0 = not set yet).
+    pub fillet_r: f64,
+    pub offset_d: f64,
 }
 
 /// Where each constraint's label goes: (constraint index, text, centre, is a dimension).
 pub fn constraint_labels(s: &Sketch, v: &crate::canvas::View, u: sheetforge_core::Units) -> Vec<(usize, String, Pos2, bool)> {
     let mut out = vec![];
     let mut stack: std::collections::HashMap<usize, f32> = Default::default();
+    // Symmetry pairs on one mirror line share a single "Sym ×n" tag.
+    let mut sym_count: std::collections::HashMap<usize, usize> = Default::default();
+    for k in &s.constraints {
+        if let Constraint::Symmetric(_, _, l) = *k {
+            *sym_count.entry(l).or_insert(0) += 1;
+        }
+    }
+    let mut sym_done: std::collections::HashSet<usize> = Default::default();
     for (ki, k) in s.constraints.iter().enumerate() {
+        if let Constraint::Symmetric(_, _, l) = *k
+            && !sym_done.insert(l)
+        {
+            continue;
+        }
         let (text, curve) = match *k {
             Constraint::Horizontal(c) => ("H".to_string(), c),
             Constraint::Vertical(c) => ("V".to_string(), c),
@@ -51,7 +67,7 @@ pub fn constraint_labels(s: &Sketch, v: &crate::canvas::View, u: sheetforge_core
             Constraint::Perpendicular(a, _) => ("⊥".to_string(), a),
             Constraint::Equal(a, _) => ("=".to_string(), a),
             Constraint::Tangent(a, _) => ("T".to_string(), a),
-            Constraint::Symmetric(_, _, l) => ("Sym".to_string(), l),
+            Constraint::Symmetric(_, _, l) => (if sym_count[&l] > 1 { format!("Sym ×{}", sym_count[&l]) } else { "Sym".to_string() }, l),
             Constraint::Length(c, val) => (u.fmt(val), c),
             Constraint::Radius(c, val) => (if matches!(s.curves.get(c), Some(Curve::Circle { .. })) { format!("Ø{}", u.fmt(val * 2.0)) } else { format!("R{}", u.fmt(val)) }, c),
             Constraint::Angle(a, _, deg) => (format!("{deg:.1}°"), a),
@@ -167,7 +183,8 @@ impl App {
         self.checkpoint();
         let tol = (3.0 / self.view.scale).max(1e-6);
         let cs = contours.to_vec();
-        self.with_sketch(None, move |s| s.append_contours(&cs, tol));
+        // Lines drawn within 3° of level/plumb get H/V constraints.
+        self.with_sketch(None, move |s| s.append_drawn(&cs, tol, 3.0));
         true
     }
 
@@ -445,6 +462,71 @@ impl App {
     }
 
     // ----------------------------------------------------------------------------------- constraints
+
+    /// Fillet / mirror / offset on the current selection.
+    pub fn sketch_op(&mut self, what: &str) {
+        let Some(id) = self.sketch_edit else { return };
+        if self.sketch_of(id).is_none() {
+            return;
+        }
+        let pts: Vec<usize> = self.node.sel.iter().filter_map(|r| if let NodeRef::Pt(i) = r { Some(*i) } else { None }).collect();
+        let cvs: Vec<usize> = self.node.sel.iter().filter_map(|r| if let NodeRef::Cv(i) = r { Some(*i) } else { None }).collect();
+        let (r, d) = (self.node.fillet_r, self.node.offset_d);
+        self.checkpoint();
+        let mut result: Result<String, String> = Err(String::new());
+        match what {
+            "fillet" => {
+                if pts.is_empty() {
+                    result = Err("Fillet: select corner points (where two lines meet)".into());
+                } else {
+                    // Highest index first so removing a corner point doesn't shift the others.
+                    let mut pts = pts.clone();
+                    pts.sort_unstable_by(|a, b| b.cmp(a));
+                    self.with_sketch(None, |s| {
+                        let mut n = 0;
+                        let mut err = None;
+                        for p in pts {
+                            match s.fillet_point(p, r) {
+                                Ok(_) => n += 1,
+                                Err(e) => err = Some(e),
+                            }
+                        }
+                        result = if n > 0 { Ok(format!("Rounded {n} corner(s)")) } else { Err(format!("Fillet: {}", err.unwrap_or_default())) };
+                    });
+                }
+            }
+            "mirror" => {
+                if cvs.len() < 2 {
+                    result = Err("Mirror: select the curves, then the mirror line last".into());
+                } else {
+                    let axis = *cvs.last().unwrap();
+                    let rest = cvs[..cvs.len() - 1].to_vec();
+                    self.with_sketch(None, |s| {
+                        result = s.mirror(&rest, axis).map(|n| format!("Mirrored {} curve(s) — the copies follow the originals", n.len())).map_err(|e| format!("Mirror: {e}"));
+                    });
+                }
+            }
+            _ => {
+                if cvs.is_empty() {
+                    result = Err("Offset: select lines, arcs or circles".into());
+                } else {
+                    self.with_sketch(None, |s| {
+                        result = s.offset_curves(&cvs, d).map(|n| format!("Offset {} new curve(s)", n.len())).map_err(|e| format!("Offset: {e}"));
+                    });
+                }
+            }
+        }
+        match result {
+            Ok(m) => {
+                self.node.sel.clear();
+                self.status(m);
+            }
+            Err(e) => {
+                self.do_undo();
+                self.status(e);
+            }
+        }
+    }
 
     pub fn apply_constraint(&mut self, what: &str) {
         let Some(id) = self.sketch_edit else { return };
@@ -729,6 +811,25 @@ impl App {
                     self.apply_constraint(key);
                 }
             }
+            ui.separator();
+            let u = self.doc.units;
+            if self.node.fillet_r <= 0.0 {
+                self.node.fillet_r = 0.25 * 25.4;
+            }
+            if self.node.offset_d == 0.0 {
+                self.node.offset_d = 0.25 * 25.4;
+            }
+            if ui.button(RichText::new("Fillet").strong()).on_hover_text("Round the selected corner point(s) — tangent arcs with a radius dimension").clicked() {
+                self.sketch_op("fillet");
+            }
+            crate::app::len_edit(ui, "r", &mut self.node.fillet_r, u);
+            if ui.button(RichText::new("Mirror").strong()).on_hover_text("Mirror the selected curves across the line you selected last. The copy stays symmetric when you edit.").clicked() {
+                self.sketch_op("mirror");
+            }
+            if ui.button(RichText::new("Offset").strong()).on_hover_text("Offset the selected curves (+ outward / left, − inward). Circles stay concentric.").clicked() {
+                self.sketch_op("offset");
+            }
+            crate::app::len_edit(ui, "", &mut self.node.offset_d, u);
             ui.separator();
             for (t, n) in [(Tool::Select, "Select"), (Tool::Line, "Line"), (Tool::Polyline, "Polyline"), (Tool::Rect, "Rect"), (Tool::Circle, "Circle"), (Tool::Arc, "Arc")] {
                 if ui.selectable_label(self.tool == t, n).clicked() {

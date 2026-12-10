@@ -101,6 +101,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "sketch_from_shapes", description: "Convert shapes into one constraint sketch (points shared by lines/arcs, H/V and tangent constraints added). Returns the sketch id and its info.", schema: || obj(json!({"ids": {"type": "array"}}), &["ids"]) },
         CommandInfo { name: "sketch_info", description: "A sketch's points [x,y], curves (line a b / arc c a b / circle c r), constraints with index and value, and degrees of freedom.", schema: || obj(json!({"id": {"type": "integer"}}), &["id"]) },
         CommandInfo { name: "sketch_constrain", description: "Add a constraint to sketch id. kind: horizontal|vertical (curve) · parallel|perpendicular|equal|tangent (curves a,b) · coincident (points a,b) · point_on_curve (point, curve) · midpoint (point, curve) · distance|hdistance|vdistance (points a,b, value) · length|radius (curve, value) · angle (curves a,b, value degrees) · symmetric (points a,b, curve = mirror line) · construction (curve; toggles reference geometry that is never cut) · fix (point). Lengths in doc units. Fails (and is not added) if it conflicts.", schema: || obj(json!({"id": {"type": "integer"}, "kind": {"type": "string"}, "a": {"type": "integer"}, "b": {"type": "integer"}, "point": {"type": "integer"}, "curve": {"type": "integer"}, "value": {"type": "number"}}), &["id", "kind"]) },
+        CommandInfo { name: "sketch_edit", description: "Edit sketch id. op: fillet (point, radius: rounds the corner where two lines meet, tangent + radius dimension) · mirror (curves [..], axis = line: copies tied by symmetry) · offset (curves [..], distance; + = outward/left, circles stay concentric). Lengths in doc units. Returns new curve indices.", schema: || obj(json!({"id": {"type": "integer"}, "op": {"type": "string", "enum": ["fillet", "mirror", "offset"]}, "point": {"type": "integer"}, "radius": {"type": "number"}, "curves": {"type": "array"}, "axis": {"type": "integer"}, "distance": {"type": "number"}}), &["id", "op"]) },
         CommandInfo { name: "sketch_set_dimension", description: "Change dimension number `index` of sketch id to value (doc units or degrees) and re-solve.", schema: || obj(json!({"id": {"type": "integer"}, "index": {"type": "integer"}, "value": {"type": "number"}}), &["id", "index", "value"]) },
         CommandInfo { name: "toolpath", description: "Generate toolpaths; returns cuts, pierces, lengths, time estimate and warnings.", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "post_gcode", description: "Post-process to G-code for the current machine. path = where to write the file (optional). dry_run=true disables the torch and THC (motion test). Returns the first lines and stats.", schema: || obj(json!({"path": {"type": "string"}, "max_lines": {"type": "integer"}, "dry_run": {"type": "boolean"}}), &[]) },
@@ -920,6 +921,24 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
         "sketch_info" => {
             let id = p.get("id").and_then(|v| v.as_u64()).ok_or("missing id")?;
             sketch_info(doc, id, u)
+        }
+        "sketch_edit" => {
+            let id = p.get("id").and_then(|v| v.as_u64()).ok_or("missing id")?;
+            let e = doc.entity_mut(id).ok_or("no such shape")?;
+            let Some(Prim::Sketch(sk)) = &mut e.prim else { return Err("not a sketch (use sketch_from_shapes)".into()) };
+            let curves: Vec<usize> = p.get("curves").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).map(|x| x as usize).collect()).unwrap_or_default();
+            let new = match s(p, "op").ok_or("missing op")? {
+                "fillet" => {
+                    let pt = p.get("point").and_then(|v| v.as_u64()).ok_or("missing point")? as usize;
+                    vec![sk.fillet_point(pt, mm(num(p, "radius").ok_or("missing radius")?))?]
+                }
+                "mirror" => sk.mirror(&curves, p.get("axis").and_then(|v| v.as_u64()).ok_or("missing axis")? as usize)?,
+                "offset" => sk.offset_curves(&curves, mm(num(p, "distance").ok_or("missing distance")?))?,
+                o => return Err(format!("unknown op {o}")),
+            };
+            let r = sk.solve(None);
+            e.contours = sk.contours();
+            Ok(json!({"new_curves": new, "dof": r.dof, "converged": r.converged}))
         }
         "sketch_constrain" | "sketch_set_dimension" => {
             use crate::sketch::Constraint as K;
