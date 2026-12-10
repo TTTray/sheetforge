@@ -162,6 +162,10 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             if let Some(b) = p.get("order").and_then(|v| v.as_bool()) {
                 app.show_order = b;
             }
+            if let Some(b) = p.get("holes").and_then(|v| v.as_bool()) {
+                app.show_holes = b;
+                app.refresh_toolpath();
+            }
             Ok(json!({"metal": app.show_metal, "toolpath": app.show_toolpath}))
         }
         "edit_sketch" => {

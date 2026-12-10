@@ -231,6 +231,9 @@ pub struct Entity {
     /// User-picked cut start points (the CAM starts the nearest contour there).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub start_hints: Vec<V2>,
+    /// This shape's own lead-in (overrides the operation's), e.g. none on a tight part.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lead_in: Option<crate::cam::Lead>,
 }
 
 impl Entity {
@@ -420,7 +423,7 @@ impl Document {
     }
     pub fn add_entity(&mut self, layer: Id, contours: Vec<Contour>, prim: Option<Prim>) -> Id {
         let id = self.new_id();
-        self.entities.push(Entity { id, layer, group: None, contours, prim, start_hints: vec![] });
+        self.entities.push(Entity { id, layer, group: None, contours, prim, start_hints: vec![], lead_in: None });
         id
     }
     pub fn add_group(&mut self, name: &str) -> Id {
@@ -509,6 +512,14 @@ impl Document {
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
     pub fn load_json(s: &str) -> Result<Document, String> {
-        serde_json::from_str(s).map_err(|e| e.to_string())
+        let mut d: Document = serde_json::from_str(s).map_err(|e| e.to_string())?;
+        d.upgrade();
+        Ok(d)
+    }
+    /// Update settings saved by older versions.
+    pub fn upgrade(&mut self) {
+        for op in &mut self.operations {
+            crate::cam::upgrade_hole_rules(&mut op.hole_rules);
+        }
     }
 }

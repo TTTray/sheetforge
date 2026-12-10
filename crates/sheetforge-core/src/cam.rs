@@ -107,6 +107,8 @@ pub enum HoleAction {
     /// Fire a spot at the centre (drill mark).
     Mark,
     Skip,
+    /// Round holes only: cut a smaller hole at the same centre (a pilot to drill or ream to size).
+    Undersize,
 }
 
 impl HoleAction {
@@ -117,6 +119,7 @@ impl HoleAction {
             HoleAction::OnLine => "On the line",
             HoleAction::Mark => "Drill mark",
             HoleAction::Skip => "Skip",
+            HoleAction::Undersize => "Cut undersize",
         }
     }
 }
@@ -147,6 +150,16 @@ pub struct HoleRule {
     /// Pierce in the middle and run a straight lead to the edge.
     pub center_pierce: bool,
     pub lead_out: bool,
+    /// Only applies to round holes (circles); other shapes fall through to the next group.
+    #[serde(default)]
+    pub circles_only: bool,
+    /// Cut undersize: the finished diameter to cut instead (mm).
+    #[serde(default = "default_undersize")]
+    pub undersize_d: f64,
+}
+
+fn default_undersize() -> f64 {
+    0.125 * 25.4
 }
 
 impl HoleRule {
@@ -156,6 +169,15 @@ impl HoleRule {
             SizeUnit::Kerf => self.limit * kerf,
             SizeUnit::Thickness => self.limit * thickness.max(0.1),
         }
+    }
+}
+
+/// Bring hole groups saved by an older version up to date: if they're still the old stock set,
+/// add the round-hole pilot group. Groups someone customised are left alone.
+pub fn upgrade_hole_rules(rules: &mut Vec<HoleRule>) {
+    let old = ["Smaller than the kerf", "Under 2× kerf", "Under material thickness", "Small holes"];
+    if rules.len() == old.len() && rules.iter().zip(old).all(|(r, n)| r.name == n) {
+        *rules = default_hole_rules();
     }
 }
 
@@ -170,11 +192,15 @@ pub fn default_hole_rules() -> Vec<HoleRule> {
         thc_off: true,
         center_pierce: true,
         lead_out: false,
+        circles_only: false,
+        undersize_d: default_undersize(),
     };
     vec![
         r("Smaller than the kerf", 1.0, SizeUnit::Kerf, HoleAction::Mark, 100.0),
         r("Under 2× kerf", 2.0, SizeUnit::Kerf, HoleAction::BestEffort, 40.0),
         r("Under material thickness", 1.0, SizeUnit::Thickness, HoleAction::BestEffort, 50.0),
+        // Plasma can't hold size on small round holes: cut a 1/8" pilot and drill to size.
+        HoleRule { circles_only: true, ..r("Round holes under 1/2\" (pilot)", 0.5 * 25.4, SizeUnit::Length, HoleAction::Undersize, 60.0) },
         r("Small holes", 1.5 * 25.4, SizeUnit::Length, HoleAction::Normal, 60.0),
     ]
 }
@@ -238,6 +264,32 @@ pub struct Operation {
     /// is cut as pieces that start in the existing kerf.
     #[serde(default)]
     pub common_line: bool,
+    /// Corner lock: turn torch height control off through sharp corners and tight arcs (the
+    /// machine slows there, arc voltage rises and the torch would dive), back on after.
+    /// Micro-joints only on parts smaller than this (largest side, mm). 0 = every part.
+    #[serde(default)]
+    pub tab_max_size: f64,
+    #[serde(default)]
+    pub corner_lock: bool,
+    /// Corners turning more than this (degrees) count as sharp.
+    #[serde(default = "default_lock_angle")]
+    pub corner_lock_angle: f64,
+    /// How far before and after a corner THC stays off (mm).
+    #[serde(default = "default_lock_dist")]
+    pub corner_lock_dist: f64,
+    /// Arcs tighter than this radius are locked as a whole (mm).
+    #[serde(default = "default_lock_radius")]
+    pub corner_lock_radius: f64,
+}
+
+fn default_lock_angle() -> f64 {
+    30.0
+}
+fn default_lock_dist() -> f64 {
+    0.25 * 25.4
+}
+fn default_lock_radius() -> f64 {
+    0.25 * 25.4
 }
 
 fn default_tab_width() -> f64 {
@@ -273,6 +325,11 @@ impl Default for Operation {
             tab_width: default_tab_width(),
             order: CutOrder::Optimized,
             common_line: false,
+            tab_max_size: 0.0,
+            corner_lock: false,
+            corner_lock_angle: default_lock_angle(),
+            corner_lock_dist: default_lock_dist(),
+            corner_lock_radius: default_lock_radius(),
         }
     }
 }
@@ -346,6 +403,9 @@ pub struct Cut {
     /// Starts in an existing kerf (common-line piece): no pierce delay needed.
     #[serde(default)]
     pub edge_start: bool,
+    /// Move index ranges [start, end) cut with torch height control locked (corner lock).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub thc_lock: Vec<(usize, usize)>,
 }
 
 impl Cut {
@@ -379,6 +439,24 @@ pub struct Toolpath {
     /// Good-to-know information (not problems).
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Every hole that fell into a size group, for the hole preview.
+    #[serde(default)]
+    pub holes: Vec<HoleInfo>,
+}
+
+/// A small hole and what will happen to it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HoleInfo {
+    pub entity: Id,
+    /// Centre (round holes) or bbox centre.
+    pub at: V2,
+    /// Largest dimension (diameter for round holes), mm.
+    pub size: f64,
+    pub round: bool,
+    pub group: String,
+    pub action: HoleAction,
+    /// For undersize cuts: the diameter actually cut (mm).
+    pub cut_d: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -393,6 +471,8 @@ pub enum AdjustKind {
     Skipped,
     /// A gap whose mouth is narrower than the kerf: its inside is cut, the mouth stays joined.
     NarrowGap,
+    /// A round hole cut smaller on purpose (pilot), per its size group.
+    Undersize,
 }
 
 impl AdjustKind {
@@ -403,6 +483,7 @@ impl AdjustKind {
             AdjustKind::Marked => "drill mark only".into(),
             AdjustKind::Skipped => "skipped".into(),
             AdjustKind::NarrowGap => "gap narrower than the kerf at its mouth: inside cut, mouth left joined".into(),
+            AdjustKind::Undersize => "cut undersize (pilot hole: drill or ream to size)".into(),
         }
     }
 }
@@ -509,6 +590,8 @@ struct Item {
     depth: usize,
     children: Vec<usize>,
     hint: Option<V2>,
+    /// The shape's own lead-in, if set.
+    lead: Option<Lead>,
 }
 
 /// Generate the full toolpath for every enabled operation.
@@ -535,6 +618,115 @@ fn generate_op(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, tp: &
             tp.notes.push(format!("{}: common-line cut {spans} shared edge(s) once, {} {} less cutting", op.name, u.fmt(saved), u.suffix()));
         }
     }
+    if op.corner_lock && op.tool.thc {
+        let mut n = 0;
+        for c in &mut tp.cuts[first..] {
+            n += corner_lock(c, op.corner_lock_angle, op.corner_lock_dist, op.corner_lock_radius);
+        }
+        if n > 0 {
+            tp.notes.push(format!("{}: THC locked through {n} sharp corner(s) / tight arc(s)", op.name));
+        }
+    }
+}
+
+/// Split a cut's moves so THC is locked within `dist` of each sharp corner and over tight arcs.
+/// Returns how many corners/arcs were locked.
+fn corner_lock(cut: &mut Cut, angle_deg: f64, dist: f64, min_r: f64) -> usize {
+    if !cut.thc || cut.mark || cut.moves.is_empty() || cut.profile_end <= cut.profile_start {
+        return 0;
+    }
+    let segs = cut.segs();
+    let mut cum = vec![0.0];
+    for sg in &segs {
+        cum.push(cum.last().unwrap() + sg.length());
+    }
+    let (p0, p1) = (cum[cut.profile_start], cum[cut.profile_end.min(segs.len())]);
+    let lim = angle_deg.to_radians();
+    let mut zones: Vec<(f64, f64)> = vec![];
+    let mut count = 0;
+    for i in cut.profile_start..cut.profile_end.min(segs.len()) {
+        if i > cut.profile_start {
+            let t0 = segs[i - 1].tangent(1.0);
+            let t1 = segs[i].tangent(0.0);
+            if t0.cross(t1).atan2(t0.dot(t1)).abs() > lim {
+                zones.push((cum[i] - dist, cum[i] + dist));
+                count += 1;
+            }
+        }
+        if let Seg::Arc { r, .. } = segs[i]
+            && r < min_r
+        {
+            zones.push((cum[i] - dist, cum[i + 1] + dist));
+            count += 1;
+        }
+    }
+    if zones.is_empty() {
+        return 0;
+    }
+    zones.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    let mut merged: Vec<(f64, f64)> = vec![];
+    for (a, b) in zones {
+        let (a, b) = (a.max(p0), b.min(p1));
+        if b - a < 1e-6 {
+            continue;
+        }
+        match merged.last_mut() {
+            Some(m) if a <= m.1 + 1e-6 => m.1 = m.1.max(b),
+            _ => merged.push((a, b)),
+        }
+    }
+    // Rebuild the moves, splitting at zone edges, and note which pieces are locked.
+    let locked_at = |s: f64| merged.iter().any(|z| s > z.0 + 1e-9 && s < z.1 - 1e-9);
+    let mut moves = vec![];
+    let mut flags = vec![];
+    let (mut ps, mut pe) = (cut.profile_start, cut.profile_end);
+    for (i, sg) in segs.iter().enumerate() {
+        if i == cut.profile_start {
+            ps = moves.len();
+        }
+        if i == cut.profile_end {
+            pe = moves.len();
+        }
+        let (s0, s1) = (cum[i], cum[i + 1]);
+        let mut cuts_at: Vec<f64> = merged.iter().flat_map(|z| [z.0, z.1]).filter(|&x| x > s0 + 1e-6 && x < s1 - 1e-6).collect();
+        cuts_at.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let mut rest = *sg;
+        let mut from = s0;
+        for x in cuts_at {
+            let len = rest.length();
+            let t = (x - from) / len.max(1e-12);
+            let (b1, b2) = rest.split_bulges(t);
+            let m = rest.at(t);
+            let first = Seg::new(rest.start(), m, b1);
+            flags.push(locked_at((from + x) * 0.5));
+            moves.push(seg_move(&first));
+            rest = Seg::new(m, rest.end(), b2);
+            from = x;
+        }
+        flags.push(locked_at((from + s1) * 0.5));
+        moves.push(seg_move(&rest));
+    }
+    if cut.profile_end >= segs.len() {
+        pe = moves.len();
+    }
+    let mut ranges = vec![];
+    let mut k = 0;
+    while k < flags.len() {
+        if flags[k] {
+            let st = k;
+            while k < flags.len() && flags[k] {
+                k += 1;
+            }
+            ranges.push((st, k));
+        } else {
+            k += 1;
+        }
+    }
+    cut.moves = moves;
+    cut.profile_start = ps;
+    cut.profile_end = pe;
+    cut.thc_lock = ranges;
+    count
 }
 
 /// Remove outline stretches that an earlier cut already ran along (both directions count).
@@ -704,7 +896,7 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
                 continue;
             }
             let hint = e.start_hints.iter().map(|h| (*h, c.distance(*h))).filter(|(_, d)| *d < 6.0).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|x| x.0);
-            items.push(Item { entity: e.id, contour: c, poly, bbox, area, parent: None, depth: 0, children: vec![], hint });
+            items.push(Item { entity: e.id, contour: c, poly, bbox, area, parent: None, depth: 0, children: vec![], hint, lead: e.lead_in });
         }
     }
 
@@ -943,11 +1135,12 @@ struct Treat {
     center_pierce: bool,
     lead_out: bool,
     small: bool,
+    undersize_d: f64,
 }
 
 impl Treat {
     fn normal() -> Treat {
-        Treat { group: String::new(), action: HoleAction::Normal, feed_pct: 100.0, thc_off: false, center_pierce: false, lead_out: true, small: false }
+        Treat { group: String::new(), action: HoleAction::Normal, feed_pct: 100.0, thc_off: false, center_pierce: false, lead_out: true, small: false, undersize_d: 0.0 }
     }
 }
 
@@ -986,7 +1179,7 @@ impl Ctx<'_> {
     }
 
     /// The size group (if any) for a hole of this size.
-    fn treat_for(&self, kind: CutKind, size: f64) -> Treat {
+    fn treat_for(&self, kind: CutKind, size: f64, round: bool) -> Treat {
         let op = self.op;
         if kind != CutKind::Hole {
             return Treat::normal();
@@ -995,7 +1188,7 @@ impl Ctx<'_> {
             let kerf = op.tool.kerf;
             let mut rules: Vec<&HoleRule> = op.hole_rules.iter().filter(|r| r.enabled).collect();
             rules.sort_by(|a, b| a.limit_mm(kerf, self.thickness).partial_cmp(&b.limit_mm(kerf, self.thickness)).unwrap());
-            if let Some(r) = rules.into_iter().find(|r| size <= r.limit_mm(kerf, self.thickness) + 1e-9) {
+            if let Some(r) = rules.into_iter().find(|r| size <= r.limit_mm(kerf, self.thickness) + 1e-9 && (round || !r.circles_only)) {
                 return Treat {
                     group: r.name.clone(),
                     action: r.action,
@@ -1004,6 +1197,7 @@ impl Ctx<'_> {
                     center_pierce: r.center_pierce,
                     lead_out: r.lead_out,
                     small: true,
+                    undersize_d: r.undersize_d,
                 };
             }
             return Treat::normal();
@@ -1015,10 +1209,10 @@ impl Ctx<'_> {
                 TinyHole::Mark => HoleAction::Mark,
                 TinyHole::Cut => HoleAction::BestEffort,
             };
-            return Treat { group: "Tiny holes".into(), action, feed_pct: op.hole.feed_pct, thc_off: op.hole.thc_off, center_pierce: true, lead_out: false, small: true };
+            return Treat { group: "Tiny holes".into(), action, feed_pct: op.hole.feed_pct, thc_off: op.hole.thc_off, center_pierce: true, lead_out: false, small: true, undersize_d: 0.0 };
         }
         if op.hole.enabled && size <= op.hole.max_size {
-            return Treat { group: "Small holes".into(), action: HoleAction::Normal, feed_pct: op.hole.feed_pct, thc_off: op.hole.thc_off, center_pierce: op.hole.center_pierce, lead_out: false, small: true };
+            return Treat { group: "Small holes".into(), action: HoleAction::Normal, feed_pct: op.hole.feed_pct, thc_off: op.hole.thc_off, center_pierce: op.hole.center_pierce, lead_out: false, small: true, undersize_d: 0.0 };
         }
         Treat::normal()
     }
@@ -1027,13 +1221,46 @@ impl Ctx<'_> {
         let op = self.op;
         let half = op.tool.kerf * 0.5;
         let size = item.bbox.w().max(item.bbox.h());
-        let mut treat = self.treat_for(kind, size);
+        let circle = if kind == CutKind::Hole { circle_of(&item.contour) } else { None };
+        let mut treat = self.treat_for(kind, size, circle.is_some());
         if treat.small {
             match tp.groups.iter_mut().find(|g| g.0 == treat.group) {
                 Some(g) => g.3 += 1,
                 None => tp.groups.push((treat.group.clone(), treat.action, treat.feed_pct, 1)),
             }
         }
+        if kind == CutKind::Hole && treat.small {
+            let target = if treat.action == HoleAction::Undersize { circle.map(|(_, r)| treat.undersize_d.min(r * 2.0)) } else { None };
+            tp.holes.push(HoleInfo { entity: item.entity, at: circle.map(|c| c.0).unwrap_or(item.bbox.center()), size, round: circle.is_some(), group: treat.group.clone(), action: treat.action, cut_d: target });
+        }
+        // Undersize: cut the smaller circle instead, at the same centre.
+        let undersized;
+        let item = if treat.action == HoleAction::Undersize
+            && let Some((c, r)) = circle
+        {
+            let tr = treat.undersize_d * 0.5;
+            treat.action = HoleAction::Normal;
+            treat.center_pierce = true;
+            treat.lead_out = false;
+            if tr < r - 1e-6 {
+                if tr - half < half * 0.5 {
+                    // Smaller than the torch can trace: a pierce hole (reported as a drill mark).
+                    treat.action = HoleAction::Mark;
+                } else {
+                    tp.adjusted.push(Adjustment { op: self.oi, entity: item.entity, at: c, size, kind: AdjustKind::Undersize, group: treat.group.clone(), bbox: item.bbox });
+                }
+                let cc = Contour::circle(c, tr);
+                undersized = Item { entity: item.entity, poly: cc.flatten(0.05), bbox: cc.bbox(), area: cc.area().abs(), contour: cc, parent: item.parent, depth: item.depth, children: vec![], hint: None, lead: None };
+                &undersized
+            } else {
+                item
+            }
+        } else {
+            if treat.action == HoleAction::Undersize {
+                treat.action = HoleAction::Normal; // not round: never reached (circles_only), but be safe
+            }
+            item
+        };
         let adjust = |tp: &mut Toolpath, kind_adj: AdjustKind, group: &str| {
             tp.adjusted.push(Adjustment { op: self.oi, entity: item.entity, at: item.bbox.center(), size, kind: kind_adj, group: group.to_string(), bbox: item.bbox });
         };
@@ -1045,7 +1272,7 @@ impl Ctx<'_> {
             HoleAction::Mark => {
                 let c = item.contour.centroid();
                 let c = if point_in_poly(&item.poly, c) { c } else { item.bbox.center() };
-                tp.cuts.push(Cut { op: self.oi, entity: item.entity, kind, pierce: c, moves: vec![], profile_start: 0, profile_end: 0, feed: op.tool.feed, thc: false, small_hole: true, mark: true, restart: false, pause_after: false, edge_start: false });
+                tp.cuts.push(Cut { op: self.oi, entity: item.entity, kind, pierce: c, moves: vec![], profile_start: 0, profile_end: 0, feed: op.tool.feed, thc: false, small_hole: true, mark: true, restart: false, pause_after: false, edge_start: false, thc_lock: vec![] });
                 adjust(tp, AdjustKind::Marked, &treat.group);
                 *cursor = c;
                 return;
@@ -1079,7 +1306,7 @@ impl Ctx<'_> {
             }
             if treat.action == HoleAction::Normal {
                 // Automatic fallback: treat it like a best-effort tiny hole.
-                treat = Treat { group: if treat.group.is_empty() { "Automatic (too small for kerf)".into() } else { treat.group.clone() }, action: HoleAction::BestEffort, feed_pct: treat.feed_pct.min(50.0), thc_off: true, center_pierce: true, lead_out: false, small: true };
+                treat = Treat { group: if treat.group.is_empty() { "Automatic (too small for kerf)".into() } else { treat.group.clone() }, action: HoleAction::BestEffort, feed_pct: treat.feed_pct.min(50.0), thc_off: true, center_pierce: true, lead_out: false, small: true, undersize_d: 0.0 };
             }
         }
         if comp.is_empty() {
@@ -1112,7 +1339,7 @@ impl Ctx<'_> {
             if pkind != kind {
                 // A pocket: its own little hole.
                 let poly = path.flatten(0.05);
-                let pocket = Item { entity: item.entity, contour: path.clone(), poly, bbox: path.bbox(), area: path.area().abs(), parent: None, depth: 1, children: vec![], hint: None };
+                let pocket = Item { entity: item.entity, contour: path.clone(), poly, bbox: path.bbox(), area: path.area().abs(), parent: None, depth: 1, children: vec![], hint: None, lead: None };
                 let want_ccw = !op.reverse;
                 if path.is_ccw() != want_ccw {
                     path.reverse();
@@ -1148,7 +1375,8 @@ impl Ctx<'_> {
                 self.fit_hole_start(&mut path, item, *cursor);
             }
             let cut = self.build_closed(item.entity, kind, path, item, &treat, centre_ok);
-            let pieces = if kind == CutKind::Outer && op.tabs > 0 { split_tabs(cut, op.tabs, op.tab_width) } else { vec![cut] };
+            let small_enough = op.tab_max_size <= 0.0 || item.bbox.w().max(item.bbox.h()) <= op.tab_max_size;
+            let pieces = if kind == CutKind::Outer && op.tabs > 0 && small_enough { split_tabs(cut, op.tabs, op.tab_width) } else { vec![cut] };
             for cut in pieces {
                 *cursor = cut.end();
                 tp.cuts.push(cut);
@@ -1305,7 +1533,7 @@ impl Ctx<'_> {
 
         // --- lead-in
         let mut pierce = s;
-        let lead_in = op.lead_in;
+        let lead_in = item.lead.unwrap_or(op.lead_in);
         let centre = item.contour.centroid();
         let mut done = false;
         if kind == CutKind::Hole && centre_ok && centre.dist(s) > 1e-6 {
@@ -1387,7 +1615,7 @@ impl Ctx<'_> {
                 len *= 0.5;
             }
         }
-        Cut { op: self.oi, entity, kind, pierce, moves, profile_start, profile_end, feed, thc, small_hole: small, mark: false, restart: false, pause_after: false, edge_start: false }
+        Cut { op: self.oi, entity, kind, pierce, moves, profile_start, profile_end, feed, thc, small_hole: small, mark: false, restart: false, pause_after: false, edge_start: false, thc_lock: vec![] }
     }
 
     fn open_cut(&self, entity: Id, c: Contour, _cursor: &mut V2) -> Option<Cut> {
@@ -1401,7 +1629,7 @@ impl Ctx<'_> {
             moves.push(seg_move(&seg));
         }
         let n = moves.len();
-        Some(Cut { op: self.oi, entity, kind: CutKind::Open, pierce, moves, profile_start: 0, profile_end: n, feed: op.tool.feed, thc: op.tool.thc, small_hole: false, mark: false, restart: false, pause_after: false, edge_start: false })
+        Some(Cut { op: self.oi, entity, kind: CutKind::Open, pierce, moves, profile_start: 0, profile_end: n, feed: op.tool.feed, thc: op.tool.thc, small_hole: false, mark: false, restart: false, pause_after: false, edge_start: false, thc_lock: vec![] })
     }
 }
 
@@ -1444,6 +1672,28 @@ fn lead_out_geom(kind: LeadKind, len: f64, angle_deg: f64, e: V2, t: V2, side: f
             (q, Move::Line { to: q })
         }
     }
+}
+
+/// The circle a closed contour is, if it is one: true arcs around one centre, or a polygon
+/// whose points all sit on a circle (DXF/SVG circles flattened to many short lines).
+pub fn circle_of(c: &Contour) -> Option<(V2, f64)> {
+    if !c.closed || c.verts.len() < 2 {
+        return None;
+    }
+    if is_round(c) {
+        let bb = c.bbox();
+        return Some((bb.center(), (bb.w() + bb.h()) * 0.25));
+    }
+    if c.verts.len() < 12 || c.verts.iter().any(|v| v.b.abs() > 1e-9) {
+        return None;
+    }
+    let bb = c.bbox();
+    let ctr = bb.center();
+    let r = (bb.w() + bb.h()) * 0.25;
+    if r <= 0.0 || (bb.w() - bb.h()).abs() > r * 0.04 {
+        return None;
+    }
+    c.verts.iter().all(|v| (v.p.dist(ctr) - r).abs() < r * 0.03).then_some((ctr, r))
 }
 
 fn is_round(c: &Contour) -> bool {
@@ -1740,5 +1990,83 @@ mod tests {
         // The pocket path stays half a kerf off the cavity walls.
         let bb = pockets[0].segs()[pockets[0].profile_start..pockets[0].profile_end].iter().fold(BBox::EMPTY, |b, s| b.union(&s.bbox()));
         assert!((bb.min.x - (45.0 + k / 2.0)).abs() < 0.05 && (bb.max.x - (55.0 - k / 2.0)).abs() < 0.05, "{bb:?}");
+    }
+
+    #[test]
+    fn small_round_holes_cut_undersize() {
+        let i = 25.4;
+        let plate = Contour::rect(V2 { x: 0.0, y: 0.0 }, V2 { x: 6.0 * i, y: 3.0 * i });
+        let round = Contour::circle(V2 { x: 1.0 * i, y: 1.5 * i }, 0.1875 * i); // 3/8"
+        // A 3/8" circle drawn as a 48-sided polygon (how many DXFs arrive).
+        let poly: Vec<V2> = (0..48).map(|k| {
+            let a = k as f64 / 48.0 * std::f64::consts::TAU;
+            V2 { x: 2.5 * i + 0.1875 * i * a.cos(), y: 1.5 * i + 0.1875 * i * a.sin() }
+        }).collect();
+        let square = Contour::rect(V2 { x: 3.8 * i, y: 1.3 * i }, V2 { x: 4.175 * i, y: 1.675 * i }); // 3/8" square
+        let big = Contour::circle(V2 { x: 5.2 * i, y: 1.5 * i }, 0.375 * i); // 3/4"
+        let mut d = Document::default();
+        let l = d.default_layer();
+        for c in [plate, round, Contour::polyline(&poly, true), square, big] {
+            d.add_entity(l, vec![c], None);
+        }
+        d.operations.push(Operation::default());
+        let tp = generate(&d);
+        let pilots: Vec<&HoleInfo> = tp.holes.iter().filter(|h| h.action == HoleAction::Undersize).collect();
+        assert_eq!(pilots.len(), 2, "both 3/8 round holes (arc and polygon), not the square: {:?}", tp.holes);
+        assert_eq!(tp.adjusted.iter().filter(|a| a.kind == AdjustKind::Undersize).count(), 2);
+        // The pilot cut path is a 1/8" hole: path radius = 1/16" - half kerf.
+        let k = d.operations[0].tool.kerf;
+        let want = 0.0625 * i - k / 2.0;
+        let near = |x: f64| tp.cuts.iter().find(|c| c.kind == CutKind::Hole && (c.pierce.x - x).abs() < 0.3 * i).unwrap();
+        let c = near(1.0 * i);
+        let r = c.segs()[c.profile_start..c.profile_end].iter().map(|s| s.start().dist(V2 { x: 1.0 * i, y: 1.5 * i })).fold(0.0, f64::max);
+        assert!((r - want).abs() < 0.05, "pilot path radius {r} vs {want}");
+        // The square and the 3/4" hole are cut normally.
+        assert!(tp.holes.iter().any(|h| !h.round && h.action == HoleAction::Normal));
+        assert!(!tp.holes.iter().any(|h| h.size > 0.7 * i && h.action == HoleAction::Undersize));
+    }
+
+    #[test]
+    fn corner_lock_turns_thc_off_at_corners() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        d.add_entity(l, vec![Contour::rect(V2 { x: 0.0, y: 0.0 }, V2 { x: 200.0, y: 100.0 })], None);
+        let mut op = Operation::default();
+        op.corner_lock = true;
+        op.tool.thc = true;
+        d.operations.push(op);
+        let tp = generate(&d);
+        let c = &tp.cuts[0];
+        // Four corners → locked ranges, each about 2 × 6.35 mm long, H0/H1 in the program.
+        let segs = c.segs();
+        let locked: f64 = c.thc_lock.iter().map(|r| segs[r.0..r.1].iter().map(|s| s.length()).sum::<f64>()).sum();
+        assert!(c.thc_lock.len() >= 3, "{:?}", c.thc_lock);
+        assert!(locked > 40.0 && locked < 70.0, "locked {locked}");
+        // The path itself is unchanged (same length).
+        let mut plain = d.clone();
+        plain.operations[0].corner_lock = false;
+        let l0 = generate(&plain).cuts[0].length();
+        assert!((l0 - c.length()).abs() < 1e-6);
+        let m = crate::library::builtin_machines().remove(0);
+        let post = crate::post::builtin_posts().into_iter().find(|p| p.name.contains("FireControl")).unwrap();
+        let g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" });
+        let h0 = g.lines().filter(|l| l.trim() == "H0").count();
+        let h1 = g.lines().filter(|l| l.trim() == "H1").count();
+        assert!(h0 >= 4 && h1 >= 4, "H0 {h0} H1 {h1}\n{g}");
+    }
+
+    #[test]
+    fn per_shape_lead_override() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        let a = d.add_entity(l, vec![Contour::rect(V2 { x: 0.0, y: 0.0 }, V2 { x: 50.0, y: 50.0 })], None);
+        d.add_entity(l, vec![Contour::rect(V2 { x: 100.0, y: 0.0 }, V2 { x: 150.0, y: 50.0 })], None);
+        d.operations.push(Operation::default());
+        d.entity_mut(a).unwrap().lead_in = Some(Lead { kind: LeadKind::None, length: 0.0, angle: 0.0 });
+        let tp = generate(&d);
+        let ca = tp.cuts.iter().find(|c| c.entity == a).unwrap();
+        let cb = tp.cuts.iter().find(|c| c.entity != a).unwrap();
+        assert_eq!(ca.profile_start, 0, "no lead on the overridden shape");
+        assert!(cb.profile_start > 0, "the other keeps the operation's lead");
     }
 }

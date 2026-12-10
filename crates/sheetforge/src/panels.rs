@@ -693,6 +693,76 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui) {
             app.explode_selection();
         }
     });
+    lead_editor(app, ui);
+}
+
+/// Per-shape lead-in and start point, for the selection.
+fn lead_editor(app: &mut App, ui: &mut egui::Ui) {
+    use sheetforge_core::cam::{Lead, LeadKind};
+    if app.sel.is_empty() {
+        return;
+    }
+    let u = app.doc.units;
+    let op_lead = app.doc.operations.first().map(|o| o.lead_in).unwrap_or(Lead::arc(0.15 * 25.4));
+    let first = app.sel.iter().find_map(|id| app.doc.entity(*id)).map(|e| e.lead_in);
+    let Some(cur) = first else { return };
+    let mixed = app.sel.iter().filter_map(|id| app.doc.entity(*id)).any(|e| e.lead_in != cur);
+    ui.add_space(8.0);
+    section_label(ui, "Lead-in & start");
+    let mut choice = match cur {
+        None => 0,
+        Some(l) => match l.kind {
+            LeadKind::Arc => 1,
+            LeadKind::Line => 2,
+            LeadKind::None => 3,
+        },
+    };
+    let before = choice;
+    let mut len = cur.map(|l| l.length).unwrap_or(op_lead.length);
+    let mut changed = false;
+    ui.horizontal(|ui| {
+        egui::ComboBox::from_id_salt("leadsel").width(110.0).selected_text(if mixed { "Mixed" } else { ["From operation", "Arc", "Line", "None (pierce on line)"][choice] }).show_ui(ui, |ui| {
+            for (i, n) in ["From operation", "Arc", "Line", "None (pierce on line)"].iter().enumerate() {
+                ui.selectable_value(&mut choice, i, *n);
+            }
+        });
+        if choice == 1 || choice == 2 {
+            changed |= len_edit(ui, "", &mut len, u).on_hover_text("Arc radius or line length").changed();
+        }
+    });
+    if choice != before || changed {
+        let new = match choice {
+            0 => None,
+            1 => Some(Lead { kind: LeadKind::Arc, length: len, angle: 90.0 }),
+            2 => Some(Lead { kind: LeadKind::Line, length: len, angle: if op_lead.kind == LeadKind::Line { op_lead.angle } else { 90.0 } }),
+            _ => Some(Lead { kind: LeadKind::None, length: 0.0, angle: 0.0 }),
+        };
+        app.checkpoint();
+        let ids = app.sel.clone();
+        for id in ids {
+            if let Some(e) = app.doc.entity_mut(id) {
+                e.lead_in = new;
+            }
+        }
+        app.show_toolpath = true;
+    }
+    let hints: usize = app.sel.iter().filter_map(|id| app.doc.entity(*id)).map(|e| e.start_hints.len()).sum();
+    ui.horizontal(|ui| {
+        if ui.button("Pick start point").on_hover_text("Click where the cut should start on each shape (right-click clears)").clicked() {
+            app.set_tool(crate::canvas::Tool::StartPoint);
+            app.show_toolpath = true;
+        }
+        if hints > 0 && ui.button("Auto start").on_hover_text("Forget picked start points").clicked() {
+            app.checkpoint();
+            let ids = app.sel.clone();
+            for id in ids {
+                if let Some(e) = app.doc.entity_mut(id) {
+                    e.start_hints.clear();
+                }
+            }
+        }
+    });
+    ui.label(RichText::new("Leads still never cross into the part or a neighbour: if one doesn't fit, it's shortened.").small().color(theme::TEXT_DIM));
 }
 
 fn angle_edit(ui: &mut egui::Ui, label: &str, rad: &mut f64) {
@@ -1020,6 +1090,34 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
             }
         });
         ui.end_row();
+        if op.tabs > 0 {
+            ui.label("Tabs only on");
+            ui.horizontal(|ui| {
+                let mut only_small = op.tab_max_size > 0.0;
+                if ui.checkbox(&mut only_small, "parts under").on_hover_text("Big parts can't tip into the slats; only small ones need holding").changed() {
+                    op.tab_max_size = if only_small { 6.0 * 25.4 } else { 0.0 };
+                }
+                if only_small {
+                    len_edit(ui, "", &mut op.tab_max_size, u);
+                }
+            });
+            ui.end_row();
+        }
+        ui.label("Corner lock");
+        ui.add_enabled(op.tool.thc, egui::Checkbox::new(&mut op.corner_lock, "THC off through corners"))
+            .on_hover_text("The machine slows in sharp corners and tight arcs; arc voltage rises and THC would dive the torch. This locks the height there (H0) and turns THC back on after (H1).");
+        ui.end_row();
+        if op.corner_lock && op.tool.thc {
+            ui.label("");
+            ui.horizontal(|ui| {
+                ui.add(egui::DragValue::new(&mut op.corner_lock_angle).range(5.0..=150.0).suffix("°")).on_hover_text("Corners turning more than this");
+                ui.label("±");
+                len_edit(ui, "", &mut op.corner_lock_dist, u).on_hover_text("Distance before and after the corner");
+                ui.label("arcs <");
+                len_edit(ui, "r", &mut op.corner_lock_radius, u).on_hover_text("Arcs tighter than this are locked all the way");
+            });
+            ui.end_row();
+        }
         ui.label("Common-line");
         ui.add_enabled(op.tabs == 0, egui::Checkbox::new(&mut op.common_line, "Cut shared edges once"))
             .on_hover_text("Parts placed exactly one kerf apart share a cut line. It's cut once; the rest of each part starts in that kerf (fewer pierces, less cutting). Array ▸ Common-line sets the gap for you.");
@@ -1085,15 +1183,29 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
                     });
                     ui.horizontal(|ui| {
                         egui::ComboBox::from_id_salt(("act", i)).width(110.0).selected_text(r.action.label()).show_ui(ui, |ui| {
-                            for a in [HoleAction::Normal, HoleAction::BestEffort, HoleAction::OnLine, HoleAction::Mark, HoleAction::Skip] {
-                                ui.selectable_value(&mut r.action, a, a.label());
+                            for a in [HoleAction::Normal, HoleAction::Undersize, HoleAction::BestEffort, HoleAction::OnLine, HoleAction::Mark, HoleAction::Skip] {
+                                ui.selectable_value(&mut r.action, a, a.label()).on_hover_text(match a {
+                                    HoleAction::Undersize => "Round holes: cut a smaller pilot at the same centre, then drill or ream to size",
+                                    HoleAction::BestEffort => "Reduce kerf compensation as far as needed so it still cuts",
+                                    HoleAction::OnLine => "Cut on the drawn line (about one kerf oversize)",
+                                    HoleAction::Mark => "Just fire at the centre: a dimple/pierce to drill from",
+                                    HoleAction::Skip => "Don't cut (listed in the report)",
+                                    _ => "Full kerf compensation and leads",
+                                });
                             }
                         });
-                        if matches!(r.action, HoleAction::Normal | HoleAction::BestEffort | HoleAction::OnLine) {
+                        if r.action == HoleAction::Undersize {
+                            r.circles_only = true;
+                            ui.label("cut Ø");
+                            len_edit(ui, "", &mut r.undersize_d, u);
+                        }
+                        if matches!(r.action, HoleAction::Normal | HoleAction::BestEffort | HoleAction::OnLine | HoleAction::Undersize) {
                             ui.add(egui::DragValue::new(&mut r.feed_pct).range(5.0..=100.0).suffix(" % feed"));
                         }
                     });
-                    if matches!(r.action, HoleAction::Normal | HoleAction::BestEffort | HoleAction::OnLine) {
+                    ui.add_enabled(r.action != HoleAction::Undersize, egui::Checkbox::new(&mut r.circles_only, "Round holes only"))
+                        .on_hover_text("Only circles use this group; slots, squares and other shapes fall through to the next group");
+                    if matches!(r.action, HoleAction::Normal | HoleAction::BestEffort | HoleAction::OnLine | HoleAction::Undersize) {
                         ui.horizontal(|ui| {
                             ui.checkbox(&mut r.thc_off, "THC off");
                             ui.checkbox(&mut r.center_pierce, "Centre pierce");
@@ -1122,6 +1234,8 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
                     thc_off: true,
                     center_pierce: true,
                     lead_out: false,
+                    circles_only: false,
+                    undersize_d: 0.125 * 25.4,
                 });
             }
             if ui.button("Reset to defaults").clicked() {

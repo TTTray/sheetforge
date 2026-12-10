@@ -59,6 +59,11 @@ pub struct Post {
     /// Torch back on after a tab gap (edge start, no probe/pierce). Empty = use pierce.
     #[serde(default)]
     pub restart: String,
+    /// Mid-cut torch height control off / on (corner lock). Empty = not supported.
+    #[serde(default)]
+    pub thc_lock: String,
+    #[serde(default)]
+    pub thc_unlock: String,
     #[serde(default)]
     pub footer: String,
     #[serde(default = "default_comment")]
@@ -299,7 +304,15 @@ impl Post {
             last_feed = None; // pierce block may have set its own feed (plunge)
             let feed_out = cut.feed * sc;
             let mut p = cut.pierce;
-            for mv in &cut.moves {
+            let lockable = cut.thc && !cut.mark && !self.thc_lock.is_empty();
+            for (mi, mv) in cut.moves.iter().enumerate() {
+                if lockable {
+                    if cut.thc_lock.iter().any(|r| r.0 == mi) {
+                        em.push_block(&expand(&self.thc_lock, &v, d));
+                    } else if cut.thc_lock.iter().any(|r| r.1 == mi) && !self.thc_unlock.is_empty() {
+                        em.push_block(&expand(&self.thc_unlock, &v, d));
+                    }
+                }
                 let pieces = self.split_move(p, mv);
                 for piece in pieces {
                     let fstr = if last_feed.is_none_or(|f| (f - feed_out).abs() > 1e-9) {
@@ -457,6 +470,8 @@ restart = """
 M3
 {?thc}H1{/thc}
 """
+thc_lock = "H0"
+thc_unlock = "H1"
 footer = """
 M5
 M30
@@ -485,6 +500,8 @@ arc_ccw = "G3 X{x} Y{y} I{i} J{j}{F}"
 cut_end = "M5 $0"
 cut_pause = "M5 $0"
 restart = "M3 $0 S1"
+thc_lock = "M62 P2 (THC off)"
+thc_unlock = "M63 P2 (THC on)"
 footer = """
 G0 X0 Y0
 M2

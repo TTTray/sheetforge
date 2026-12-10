@@ -398,6 +398,9 @@ impl App {
         if self.show_toolpath && self.sketch_edit.is_none() {
             self.draw_toolpath(&painter);
         }
+        if self.show_holes && self.sketch_edit.is_none() {
+            self.draw_hole_preview(&painter);
+        }
         if self.node_mode() || self.sketch_edit.is_some() {
             self.draw_nodes(&painter);
             self.dim_editor(ui);
@@ -804,6 +807,45 @@ impl App {
                     egui::FontId::proportional(11.0),
                     theme::ACCENT,
                 );
+            }
+        }
+    }
+
+    /// Hole preview: a coloured ring and a size label on every hole that a size group handles.
+    fn draw_hole_preview(&self, p: &egui::Painter) {
+        use sheetforge_core::cam::HoleAction;
+        let Some(tp) = &self.toolpath else { return };
+        let v = &self.view;
+        let u = self.doc.units;
+        let f = |mm: f64| { let t = u.fmt(mm); if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t } };
+        for h in &tp.holes {
+            let col = match h.action {
+                HoleAction::Undersize => theme::ORANGE,
+                HoleAction::Mark => Color32::from_rgb(236, 112, 190),
+                HoleAction::Skip => theme::ERR,
+                HoleAction::BestEffort | HoleAction::OnLine => theme::WARN,
+                HoleAction::Normal => theme::BLUE,
+            };
+            let c = v.w2s(h.at);
+            let r = ((h.size * 0.5) * v.scale) as f32 + 5.0;
+            p.circle_stroke(c, r.max(7.0), Stroke::new(2.0, col));
+            if let Some(d) = h.cut_d {
+                // The pilot that will actually be cut.
+                p.circle_filled(c, ((d * 0.5) * v.scale).max(1.5) as f32, col.gamma_multiply(0.6));
+            }
+            let what = match (h.action, h.cut_d) {
+                (HoleAction::Undersize, Some(d)) if d < h.size - 1e-6 => format!("Ø{} → {}", f(h.size), f(d)),
+                (HoleAction::Mark, _) => format!("Ø{} mark", f(h.size)),
+                (HoleAction::Skip, _) => format!("Ø{} skip", f(h.size)),
+                (a, _) => format!("{}{} {}", if h.round { "Ø" } else { "▢" }, f(h.size), if a == HoleAction::Normal { "" } else { a.label() }),
+            };
+            if v.scale > 1.5 {
+                let font = egui::FontId::proportional(11.0);
+                let galley = p.layout_no_wrap(what, font, col);
+                // Centred under the ring so a row of holes doesn't overlap.
+                let pos = c + vec2(-galley.size().x * 0.5, r.max(7.0) + 3.0);
+                p.rect_filled(Rect::from_min_size(pos - vec2(2.0, 1.0), galley.size() + vec2(4.0, 2.0)), 3.0, theme::PANEL.gamma_multiply(0.9));
+                p.galley(pos, galley, col);
             }
         }
     }

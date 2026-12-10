@@ -71,6 +71,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "join", description: "Join open paths whose ends touch (within tolerance, doc units) into longer paths / closed loops. ids omitted = all.", schema: || obj(json!({"ids": {"type": "array"}, "tolerance": {"type": "number"}}), &[]) },
         CommandInfo { name: "trim", description: "Trim at a point: removes the piece of the nearest line/arc around x,y back to where other shapes cross it (like CAD trim). Coordinates in doc units.", schema: || obj(json!({"x": {"type": "number"}, "y": {"type": "number"}}), &["x", "y"]) },
         CommandInfo { name: "remove_duplicates", description: "Delete shapes stacked exactly on top of others (common in downloaded DXFs; they'd be cut twice). ids omitted = all.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
+        CommandInfo { name: "set_lead", description: "Give shapes their own lead-in (overrides the operation's): kind arc|line|none|default, length in doc units (arc radius or line length). start = [x,y] sets where the cut starts (nearest point on the outline); start=false clears it.", schema: || obj(json!({"ids": {"type": "array"}, "kind": {"type": "string", "enum": ["arc", "line", "none", "default"]}, "length": {"type": "number"}, "start": {}}), &["ids"]) },
         CommandInfo { name: "array", description: "Grid copies of shapes: cols × rows with gap (doc units) between their bounding boxes. common_line=true sets the gap to one kerf and turns on common-line cutting so shared edges are cut once.", schema: || obj(json!({"ids": {"type": "array"}, "cols": {"type": "integer"}, "rows": {"type": "integer"}, "gap": {"type": "number"}, "common_line": {"type": "boolean"}}), &["cols"]) },
         CommandInfo { name: "duplicate", description: "Copy shapes, offset by [dx,dy] in doc units. Returns new ids.", schema: || obj(json!({"ids": {"type": "array"}, "offset": {"type": "array"}}), &["ids"]) },
         CommandInfo { name: "boolean", description: "Union / subtract / intersect closed shapes (first id is the base).", schema: || obj(json!({"ids": {"type": "array"}, "op": {"type": "string", "enum": ["union", "subtract", "intersect"]}}), &["ids", "op"]) },
@@ -89,7 +90,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "list_operations", description: "List cut operations with their settings (doc units).", schema: || obj(json!({}), &[]) },
         CommandInfo {
             name: "set_operation",
-            description: "Create or change a cut operation. index omitted = add new. Fields (doc units, feed per minute): name, enabled, side(auto/outside/inside/online), tool (cut chart name), kerf, feed, amps, pierce_height, cut_height, pierce_delay, thc, ihs, lead_in(none/line/arc), lead_in_length, lead_out, lead_out_length, overcut, layers [names], tabs (micro-joints per part), tab_width, common_line (cut shared edges of parts spaced one kerf apart only once), order (optimized/nearest/left_to_right/bottom_to_top), hole_rules (size groups: [{name, enabled, limit, unit Length|Kerf|Thickness, action Normal|BestEffort|OnLine|Mark|Skip, feed_pct, thc_off, center_pierce, lead_out}]).",
+            description: "Create or change a cut operation. index omitted = add new. Fields (doc units, feed per minute): name, enabled, side(auto/outside/inside/online), tool (cut chart name), kerf, feed, amps, pierce_height, cut_height, pierce_delay, thc, ihs, lead_in(none/line/arc), lead_in_length, lead_out, lead_out_length, overcut, layers [names], tabs (micro-joints per part), tab_width, tab_max_size (tabs only on parts smaller than this; 0 = all), corner_lock (THC off through sharp corners/tight arcs: H0…H1), corner_lock_angle (deg), corner_lock_dist, corner_lock_radius, common_line (cut shared edges of parts spaced one kerf apart only once), order (optimized/nearest/left_to_right/bottom_to_top), hole_rules (size groups: [{name, enabled, limit, unit Length|Kerf|Thickness, action Normal|Undersize|BestEffort|OnLine|Mark|Skip, feed_pct, thc_off, center_pierce, lead_out, circles_only (round holes only), undersize_d (cut diameter for Undersize, doc units)}]).",
             schema: || obj(json!({"index": {"type": "integer"}, "name": {"type": "string"}, "tool": {"type": "string"}, "side": {"type": "string"}, "kerf": {"type": "number"}, "feed": {"type": "number"}}), &[]),
         },
         CommandInfo { name: "remove_operation", description: "Remove an operation by index.", schema: || obj(json!({"index": {"type": "integer"}}), &["index"]) },
@@ -192,6 +193,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             d.machine = doc.machine.clone();
             d.sheet = doc.sheet.clone();
             d.operations.push(doc.operations.first().cloned().unwrap_or_default());
+            d.upgrade();
             *doc = d;
             Ok(json!({"ok": true}))
         }
@@ -508,6 +510,36 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
         "remove_duplicates" => {
             let ids = ids(doc, p);
             Ok(json!({"removed": doc.remove_duplicates(&ids)}))
+        }
+        "set_lead" => {
+            let ids = ids(doc, p);
+            let op_lead = doc.operations.first().map(|o| o.lead_in).unwrap_or(cam::Lead::arc(0.15 * 25.4));
+            let len = num(p, "length").map(mm).unwrap_or(op_lead.length);
+            let kind = s(p, "kind");
+            let start = pt(p, "start").map(|q| v2(mm(q.x), mm(q.y)));
+            let clear = p.get("start").and_then(|v| v.as_bool()) == Some(false);
+            for id in &ids {
+                let Some(e) = doc.entity_mut(*id) else { continue };
+                if let Some(k) = kind {
+                    e.lead_in = match k {
+                        "arc" => Some(cam::Lead { kind: cam::LeadKind::Arc, length: len, angle: 90.0 }),
+                        "line" => Some(cam::Lead { kind: cam::LeadKind::Line, length: len, angle: 90.0 }),
+                        "none" => Some(cam::Lead { kind: cam::LeadKind::None, length: 0.0, angle: 0.0 }),
+                        _ => None,
+                    };
+                }
+                if clear {
+                    e.start_hints.clear();
+                }
+                if let Some(w) = start
+                    && let Some(c) = e.contours.iter().min_by(|a, b| a.distance(w).partial_cmp(&b.distance(w)).unwrap()).cloned()
+                    && let Some((sg, t, _)) = c.closest(w)
+                {
+                    e.start_hints.retain(|h| c.distance(*h) > 6.0);
+                    e.start_hints.push(c.seg(sg).at(t));
+                }
+            }
+            Ok(json!({"ok": true, "shapes": ids.len()}))
         }
         "array" => {
             let ids = ids(doc, p);
@@ -872,6 +904,21 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             if let Some(v) = p.get("common_line").and_then(|v| v.as_bool()) {
                 op.common_line = v;
             }
+            if let Some(v) = num(p, "tab_max_size") {
+                op.tab_max_size = mm(v).max(0.0);
+            }
+            if let Some(v) = p.get("corner_lock").and_then(|v| v.as_bool()) {
+                op.corner_lock = v;
+            }
+            if let Some(v) = num(p, "corner_lock_angle") {
+                op.corner_lock_angle = v.clamp(1.0, 179.0);
+            }
+            if let Some(v) = num(p, "corner_lock_dist") {
+                op.corner_lock_dist = mm(v).max(0.0);
+            }
+            if let Some(v) = num(p, "corner_lock_radius") {
+                op.corner_lock_radius = mm(v).max(0.0);
+            }
             if let Some(v) = s(p, "order") {
                 op.order = match v {
                     "nearest" => cam::CutOrder::Nearest,
@@ -889,9 +936,15 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             if let Some(rules) = p.get("hole_rules").and_then(|v| v.as_array()) {
                 let mut out = vec![];
                 for r in rules {
-                    let mut rule: cam::HoleRule = serde_json::from_value(r.clone()).map_err(|e| format!("hole_rules: {e} (fields: name, enabled, limit, unit Length|Kerf|Thickness, action Normal|BestEffort|OnLine|Mark|Skip, feed_pct, thc_off, center_pierce, lead_out)"))?;
+                    let mut rule: cam::HoleRule = serde_json::from_value(r.clone()).map_err(|e| format!("hole_rules: {e} (fields: name, enabled, limit, unit Length|Kerf|Thickness, action Normal|Undersize|BestEffort|OnLine|Mark|Skip, feed_pct, thc_off, center_pierce, lead_out, circles_only, undersize_d)"))?;
                     if rule.unit == cam::SizeUnit::Length {
                         rule.limit = mm(rule.limit);
+                    }
+                    if r.get("undersize_d").is_some() {
+                        rule.undersize_d = mm(rule.undersize_d);
+                    }
+                    if rule.action == cam::HoleAction::Undersize {
+                        rule.circles_only = true;
                     }
                     out.push(rule);
                 }
@@ -1084,6 +1137,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 "warnings": tp.warnings,
                 "notes": tp.notes,
                 "adjusted": tp.adjusted.iter().map(|a| json!({"id": a.entity, "what": a.kind.describe(), "size": round(u.from_mm(a.size)), "group": a.group})).collect::<Vec<_>>(),
+                "small_holes": tp.holes.iter().map(|h| json!({"id": h.entity, "size": round(u.from_mm(h.size)), "round": h.round, "group": h.group, "action": h.action.label(), "cut_d": h.cut_d.map(|d| round(u.from_mm(d)))})).collect::<Vec<_>>(),
                 "hole_groups": tp.groups.iter().map(|g| json!({"group": g.0, "action": g.1.label(), "feed_pct": g.2, "holes": g.3})).collect::<Vec<_>>(),
             }))
         }
@@ -1223,7 +1277,7 @@ fn op_json(doc: &Document, i: usize, o: &Operation) -> Value {
         "lead_in": format!("{:?}", o.lead_in.kind).to_lowercase(), "lead_in_length": round(u.from_mm(o.lead_in.length)),
         "lead_out": format!("{:?}", o.lead_out.kind).to_lowercase(), "lead_out_length": round(u.from_mm(o.lead_out.length)),
         "overcut": round(u.from_mm(o.overcut)),
-        "tabs": o.tabs, "tab_width": round(u.from_mm(o.tab_width)), "common_line": o.common_line, "order": format!("{:?}", o.order).to_lowercase(),
+        "tabs": o.tabs, "tab_width": round(u.from_mm(o.tab_width)), "common_line": o.common_line, "tab_max_size": round(u.from_mm(o.tab_max_size)), "corner_lock": o.corner_lock, "corner_lock_angle": o.corner_lock_angle, "corner_lock_dist": round(u.from_mm(o.corner_lock_dist)), "corner_lock_radius": round(u.from_mm(o.corner_lock_radius)), "order": format!("{:?}", o.order).to_lowercase(),
     })
 }
 

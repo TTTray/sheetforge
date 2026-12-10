@@ -100,6 +100,8 @@ pub struct App {
     pub show_toolpath: bool,
     pub show_rapids: bool,
     pub show_order: bool,
+    /// Hole preview: ring every small hole with what will happen to it.
+    pub show_holes: bool,
     pub show_problems: bool,
     pub show_metal: bool,
     pub metal: Option<crate::canvas::MetalCache>,
@@ -276,6 +278,7 @@ impl App {
             show_toolpath: true,
             show_rapids: true,
             show_order: false,
+            show_holes: false,
             show_problems: true,
             show_metal: false,
             metal: None,
@@ -499,6 +502,7 @@ impl App {
         doc.units = self.doc.units;
         doc.sheet = self.doc.sheet.clone();
         doc.operations.push(self.doc.operations.first().cloned().unwrap_or_default());
+        doc.upgrade();
         self.checkpoint();
         self.doc = doc;
         self.saved_doc = self.doc.clone();
@@ -1465,6 +1469,14 @@ impl App {
                     }
                     if icons::big_button(ui, Icon::Save, "Save .nc", false, "Write the G-code file for your table").clicked() {
                         self.save_gcode_dialog();
+                    }
+                    if icons::big_button(ui, Icon::Circle, "Holes", self.show_holes, "Hole preview: rings every small hole with its size and how it will be cut (pilot, mark, slow cut…)").clicked() {
+                        self.show_holes = !self.show_holes;
+                        if self.show_holes {
+                            self.refresh_toolpath();
+                            let n = self.toolpath.as_ref().map(|t| t.holes.len()).unwrap_or(0);
+                            self.status(format!("Hole preview: {n} small hole(s). Change how sizes are handled in Operations ▸ Hole size groups"));
+                        }
                     }
                     if icons::big_button(ui, Icon::Line, "Start pt", self.tool == Tool::StartPoint, "Pick where each cut starts (pierce location)").clicked() {
                         self.set_tool(if self.tool == Tool::StartPoint { Tool::Select } else { Tool::StartPoint });
