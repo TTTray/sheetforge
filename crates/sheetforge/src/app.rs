@@ -552,6 +552,54 @@ impl App {
         }
     }
 
+    fn welcome_card(&mut self, ui: &mut egui::Ui) {
+        let rect = ui.max_rect();
+        let size = egui::vec2(460.0, 330.0);
+        let r = egui::Rect::from_center_size(rect.center(), size);
+        let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        egui::Frame::new().fill(theme::PANEL.gamma_multiply(0.97)).stroke(egui::Stroke::new(1.0, theme::BORDER)).corner_radius(12).inner_margin(18).show(&mut child, |ui| {
+            ui.set_width(size.x - 36.0);
+            ui.label(RichText::new("SheetForge").size(22.0).strong().color(theme::ACCENT));
+            ui.label(RichText::new("Plasma CAD/CAM — draw, nest, cut.").color(theme::TEXT_DIM));
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                if icons::big_button(ui, Icon::Import, "Import art", false, "DXF or SVG (or drag a file onto the window)").clicked() {
+                    self.import_dialog();
+                }
+                if icons::big_button(ui, Icon::Image, "Trace image", false, "Turn a PNG/JPG into cut paths").clicked()
+                    && let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_file()
+                {
+                    self.dialogs.open_trace(&p);
+                }
+                if icons::big_button(ui, Icon::Gear, "Make a part", false, "Flanges, gears, signs, mandalas…").clicked() {
+                    self.dialogs.generator_open = true;
+                    self.ribbon = Ribbon::Make;
+                }
+                if icons::big_button(ui, Icon::Text, "Text / sign", false, "Click to place text").clicked() {
+                    self.set_tool(Tool::Text);
+                }
+                if icons::big_button(ui, Icon::Open, "Open project", false, "Open a .sfg project").clicked() {
+                    self.open_dialog();
+                }
+            });
+            ui.add_space(8.0);
+            if !self.recent.is_empty() {
+                ui.label(RichText::new("RECENT").small().strong().color(theme::TEXT_DIM));
+                for r in self.recent.clone().into_iter().take(5) {
+                    let name = Path::new(&r).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(r.clone());
+                    if ui.link(name).on_hover_text(&r).clicked() {
+                        self.open_path(Path::new(&r));
+                    }
+                }
+            } else {
+                ui.label(RichText::new("Tip: drop DXF, SVG, PNG or .nc files anywhere on the window.").color(theme::TEXT_DIM));
+            }
+            ui.add_space(6.0);
+            let m = self.machine();
+            ui.label(RichText::new(format!("Machine: {} · post: {}", m.name, m.post)).small().color(theme::TEXT_DIM));
+        });
+    }
+
     pub fn export_job_sheet(&mut self) {
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "job".into());
         let Some(path) = rfd::FileDialog::new().add_filter("HTML", &["html"]).set_file_name(format!("{stem}-job-sheet.html")).save_file() else { return };
@@ -1565,6 +1613,9 @@ impl eframe::App for App {
         });
         egui::CentralPanel::no_frame().show(ui, |ui| {
             self.canvas_ui(ui);
+            if self.doc.entities.is_empty() && self.tool == Tool::Select && self.gcode_preview.is_none() {
+                self.welcome_card(ui);
+            }
             if let Some(g) = &self.gcode_preview {
                 crate::panels::draw_gcode_preview(&self.view, ui.painter(), g);
             }
