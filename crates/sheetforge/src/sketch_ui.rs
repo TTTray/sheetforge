@@ -183,8 +183,37 @@ impl App {
         self.checkpoint();
         let tol = (3.0 / self.view.scale).max(1e-6);
         let cs = contours.to_vec();
-        // Lines drawn within 3° of level/plumb get H/V constraints.
-        self.with_sketch(None, move |s| s.append_drawn(&cs, tol, 3.0));
+        let dims = self.ix.pending_dims.take();
+        // Lines drawn within 3° of level/plumb get H/V constraints; typed values become dimensions.
+        self.with_sketch(None, move |s| {
+            let new = s.append_drawn(&cs, tol, 3.0);
+            let Some((tool, v)) = dims else { return };
+            match tool {
+                Tool::Line => {
+                    if let (Some(l), Some(&c)) = (v[0], new.first()) {
+                        s.constraints.push(Constraint::Length(c, l));
+                    }
+                }
+                Tool::Rect if new.len() == 4 => {
+                    if let Some(w) = v[0] {
+                        s.constraints.push(Constraint::Length(new[0], w));
+                    }
+                    if let Some(h) = v[1] {
+                        s.constraints.push(Constraint::Length(new[1], h));
+                    }
+                }
+                Tool::Circle => {
+                    if let Some(d) = v[0] {
+                        for &c in &new {
+                            if matches!(s.curves[c], Curve::Circle { .. }) {
+                                s.constraints.push(Constraint::Radius(c, d / 2.0));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        });
         true
     }
 
@@ -528,6 +557,26 @@ impl App {
         }
     }
 
+    /// Add a dimension for the selection and start typing its value right away (D).
+    pub fn dimension_and_edit(&mut self) {
+        let Some(id) = self.sketch_edit else { return };
+        let before = self.sketch_of(id).map(|s| s.constraints.len()).unwrap_or(0);
+        self.apply_constraint("dimension");
+        let Some(s) = self.sketch_of(id) else { return };
+        if s.constraints.len() <= before {
+            return;
+        }
+        let ki = s.constraints.len() - 1;
+        let u = self.doc.units;
+        let k = s.constraints[ki];
+        let val = k.value().unwrap_or(0.0);
+        let circle = matches!(k, Constraint::Radius(ci, _) if matches!(s.curves.get(ci), Some(Curve::Circle { .. })));
+        let text = if k.is_angle() { format!("{val:.2}") } else { u.fmt(if circle { val * 2.0 } else { val }) };
+        let pos = constraint_labels(s, &self.view, u).into_iter().find(|l| l.0 == ki).map(|l| l.2).unwrap_or(self.view.rect.center());
+        self.node.edit_dim = Some((ki, text, pos, true));
+        self.status("Type the value and press Enter".into());
+    }
+
     pub fn apply_constraint(&mut self, what: &str) {
         let Some(id) = self.sketch_edit else { return };
         let Some(s) = self.sketch_of(id) else { return };
@@ -672,6 +721,30 @@ impl App {
         let sel = |r: NodeRef| self.node.sel.contains(&r);
         let hov = |r: NodeRef| self.node.hover == Some(r);
         if let Some(Prim::Sketch(s)) = &e.prim {
+            // Closed profiles shaded (what will be cut out as a part).
+            let mut tmp = sheetforge_core::Document::default();
+            let l = tmp.default_layer();
+            tmp.add_entity(l, e.contours.clone(), None);
+            for (verts, idx) in crate::canvas::build_metal(&tmp) {
+                let mut mesh = egui::Mesh::default();
+                for q in &verts {
+                    mesh.colored_vertex(v.w2s(*q), theme::ACCENT.gamma_multiply(0.10));
+                }
+                for t in idx.chunks(3) {
+                    if t.len() == 3 {
+                        mesh.add_triangle(t[0], t[1], t[2]);
+                    }
+                }
+                p.add(Shape::mesh(mesh));
+            }
+            // Curves: white once nothing can move (fully constrained), blue while free.
+            let full = self.node.report.is_some_and(|r| r.converged && r.dof == 0);
+            let col = if full { egui::Color32::WHITE } else { theme::BLUE };
+            for (i, c) in s.curves.iter().enumerate() {
+                if !s.construction.contains(&i) {
+                    p.add(Shape::line(curve_points(s, c, v), Stroke::new(1.6, col)));
+                }
+            }
             // Curves (highlight selection / hover).
             for (i, c) in s.curves.iter().enumerate() {
                 let r = NodeRef::Cv(i);

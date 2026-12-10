@@ -61,7 +61,7 @@
 ### Draw and edit
 - Line, polyline, rectangle, circle, arc, polygon, star, slot, ellipse, and **text in any system font**, including text bent around an arc.
 - **Points mode** (Torchmate-style): drag points, bend segments into arcs, add or delete points, and fillet or chamfer single corners.
-- **Constraint sketches** (Fusion-style): H/V, parallel, perpendicular, tangent, equal, coincident, midpoint, symmetric and fix constraints, plus driving dimensions you can type as `1-1/2` or `25mm`. Sketches also do **fillet**, **mirror** and **offset**, and show a live degrees-of-freedom count.
+- **Constraint sketches** (Fusion-style): H/V, parallel, perpendicular, tangent, equal, coincident, midpoint, symmetric and fix constraints, plus driving dimensions you can type as `1-1/2` or `25mm`. Sketches also do **fillet**, **mirror** and **offset**, and show a live degrees-of-freedom count. SolidCraft-style drawing: **type sizes in boxes at the cursor** (Tab, Enter) and they become dimensions, lines chain, **D** dimensions and types the value, profiles are shaded and the sketch turns white when fully constrained.
 - Trim, join, booleans, offset, weld, arrays, **pattern fill** (grilles), **bridges**, **backing plates** and simplify.
 - **Make**: parametric flanges, gussets, brackets, involute gears, sprockets, signs, mandalas, bolt circles and kerf test coupons.
 - **Scripting**: a built-in Rhai console for generative art.
@@ -69,7 +69,9 @@
 ### CAM that knows plasma
 - Inside/outside detection, true-arc kerf compensation, and arc or line leads that stay in scrap and never pierce a neighboring part.
 - Inside-first ordering (islands before the holes that free them) and an optimized cut order.
-- **Hole size groups**: each size range gets its own action (normal, best effort, on the line, drill mark or skip), feed %, THC off and centre pierce. Every adjusted detail is listed and ringed on the drawing.
+- **Hole size groups**: each size range gets its own action (normal, **cut undersize** as a pilot to drill, best effort, on the line, drill mark or skip), feed %, THC off and centre pierce, optionally for round holes only. Small round holes get a 1/8″ pilot by default. A **hole preview** rings every small hole with what will happen to it, and every adjusted detail is listed.
+- **Corner lock**: THC off (`H0`) through sharp corners and tight arcs so the torch doesn't dive, back on (`H1`) after.
+- **Per-shape lead-ins** and start points, and micro-joints only on parts small enough to tip.
 - **Narrow gaps** (mouth narrower than the kerf) are cut as pockets instead of gouging the part.
 - **Micro-joint tabs**, **common-line cutting** (shared edges cut once), start-point picking, and etch/mark operations.
 - A design check, a kerf calibration wizard, and a printable job sheet.
@@ -137,6 +139,10 @@ Try asking:
 | `crates/sheetforge-mcp` | The MCP server |
 | `integrations/` | SolidCraft plugin and Fusion add-in |
 | `packaging/` | Icons, desktop entry, PKGBUILD, CI workflow |
+
+## Thanks
+
+The sketching workflow (value boxes at the cursor, chained lines, D to dimension, white when fully constrained) follows [SolidCraft](https://github.com/tangency-labs/solidcraft), an open-source parametric CAD app.
 
 ## License
 

@@ -144,6 +144,11 @@ pub struct Interaction {
     pub hover: Option<Id>,
     pub snap: Option<(V2, SnapKind)>,
     pub cursor: V2,
+    /// Value boxes that follow the cursor while placing a shape (SolidCraft-style): typed text.
+    pub inline: [String; 2],
+    pub inline_focus: usize,
+    /// Typed values of the shape just placed, turned into dimensions when it goes into a sketch.
+    pub pending_dims: Option<(Tool, [Option<f64>; 2])>,
 }
 
 /// Triangulated "finished metal" preview: world-space triangles per part region.
@@ -996,8 +1001,11 @@ impl App {
                 Prim::Arc { r, sweep, .. } => format!("R {}  {:.1}°", u.fmt(*r), sweep.to_degrees()),
                 Prim::Text(_) | Prim::Sketch(_) => String::new(),
             };
-            p.text(v.w2s(cur) + vec2(14.0, -14.0), egui::Align2::LEFT_BOTTOM, label, egui::FontId::proportional(12.0), theme::ACCENT);
+            if self.inline_fields().is_empty() {
+                p.text(v.w2s(cur) + vec2(14.0, -14.0), egui::Align2::LEFT_BOTTOM, label, egui::FontId::proportional(12.0), theme::ACCENT);
+            }
         }
+        self.draw_inline(p, cur);
         if self.tool == Tool::Polyline || self.tool == Tool::Arc {
             let mut pts: Vec<Pos2> = self.ix.pts.iter().map(|p| v.w2s(*p)).collect();
             if self.tool == Tool::Polyline {
@@ -1020,16 +1028,30 @@ impl App {
         let cur = self.constrain(a, cur);
         Some(match self.tool {
             Tool::Line => {
-                let b = if o.exact_a > 0.0 { a + (cur - a).norm() * o.exact_a } else { cur };
+                let iv = self.inline_values();
+                let d = cur - a;
+                let dir = match iv[1] {
+                    Some(deg) => V2::from_angle(deg.to_radians()),
+                    None if d.len() > 1e-9 => d.norm(),
+                    None => v2(1.0, 0.0),
+                };
+                let len = iv[0].or((o.exact_a > 0.0).then_some(o.exact_a));
+                let b = match len {
+                    Some(l) => a + dir * l,
+                    None if iv[1].is_some() => a + dir * d.dot(dir).max(0.0),
+                    None => cur,
+                };
                 Prim::Line { a, b }
             }
             Tool::Rect => {
+                let iv = self.inline_values();
                 let mut b = cur;
-                if o.exact_a > 0.0 {
-                    b.x = a.x + o.exact_a * if cur.x < a.x { -1.0 } else { 1.0 };
+                let (w, h) = (iv[0].unwrap_or(o.exact_a), iv[1].unwrap_or(o.exact_b));
+                if w > 0.0 {
+                    b.x = a.x + w * if cur.x < a.x { -1.0 } else { 1.0 };
                 }
-                if o.exact_b > 0.0 {
-                    b.y = a.y + o.exact_b * if cur.y < a.y { -1.0 } else { 1.0 };
+                if h > 0.0 {
+                    b.y = a.y + h * if cur.y < a.y { -1.0 } else { 1.0 };
                 }
                 if o.from_center {
                     let d = b - a;
@@ -1039,7 +1061,11 @@ impl App {
                 }
             }
             Tool::Circle => {
-                let r = if o.exact_a > 0.0 { o.exact_a / 2.0 } else { a.dist(cur) };
+                let r = match self.inline_values()[0] {
+                    Some(dia) => dia / 2.0,
+                    None if o.exact_a > 0.0 => o.exact_a / 2.0,
+                    None => a.dist(cur),
+                };
                 if r < 1e-6 {
                     return None;
                 }
@@ -1519,12 +1545,10 @@ impl App {
                         if one_click
                             && let Some(prim) = self.preview_prim(cur + v2(1.0, 1.0))
                         {
-                            let cs = prim.build(None);
-                            self.add_shape(cs, Some(prim));
+                            self.place_prim(prim);
                         }
                     } else if let Some(prim) = self.preview_prim(cur) {
-                        let cs = prim.build(None);
-                        self.add_shape(cs, Some(prim));
+                        self.place_prim(prim);
                     }
                 }
             }
@@ -1609,6 +1633,156 @@ impl App {
         let step = 15f64.to_radians();
         let ang = (d.angle() / step).round() * step;
         a + V2::from_angle(ang) * d.len()
+    }
+
+    /// The value boxes the current tool shows once its first point is down.
+    pub fn inline_fields(&self) -> &'static [&'static str] {
+        if self.ix.pts.len() != 1 {
+            return &[];
+        }
+        match self.tool {
+            Tool::Line => &["Length", "Angle °"],
+            Tool::Rect => &["Width", "Height"],
+            Tool::Circle => &["Ø"],
+            _ => &[],
+        }
+    }
+
+    /// Typed values (mm; the line's angle in degrees). None = follow the cursor.
+    pub fn inline_values(&self) -> [Option<f64>; 2] {
+        let n = self.inline_fields().len();
+        let u = self.doc.units;
+        let mut out = [None, None];
+        for (i, slot) in out.iter_mut().enumerate().take(n.min(2)) {
+            let t = self.ix.inline[i].trim();
+            if t.is_empty() {
+                continue;
+            }
+            *slot = if self.tool == Tool::Line && i == 1 {
+                t.trim_end_matches('°').trim().parse::<f64>().ok()
+            } else {
+                sheetforge_core::sketch::parse_length(t, u.scale()).filter(|v| *v > 1e-9)
+            };
+        }
+        out
+    }
+
+    /// Place a previewed shape, remembering typed values so a sketch can dimension them.
+    pub fn place_prim(&mut self, prim: Prim) {
+        let tool = self.tool;
+        let vals = self.inline_values();
+        self.ix.pending_dims = Some((tool, vals));
+        let end = if let Prim::Line { b, .. } = prim { Some(b) } else { None };
+        let cs = prim.build(None);
+        self.add_shape(cs, Some(prim));
+        self.ix.inline = Default::default();
+        self.ix.inline_focus = 0;
+        self.ix.pending_dims = None;
+        // In a sketch, Line keeps going from where the last one ended (right-click or Esc ends).
+        if tool == Tool::Line
+            && self.sketch_edit.is_some()
+            && let Some(b) = end
+        {
+            self.ix.pts = vec![b];
+        }
+    }
+
+    /// Keyboard for the value boxes. Returns true if it used the keys.
+    pub fn inline_keys(&mut self, ctx: &egui::Context) -> bool {
+        use egui::{Event, Key};
+        let n = self.inline_fields().len();
+        if n == 0 {
+            return false;
+        }
+        let events = ctx.input(|i| i.events.clone());
+        let mut used = false;
+        let mut place = false;
+        for ev in events {
+            let f = self.ix.inline_focus.min(n - 1);
+            match ev {
+                Event::Text(t) => {
+                    let starts = t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-');
+                    if !self.ix.inline[f].is_empty() || starts {
+                        self.ix.inline[f].push_str(&t);
+                        used = true;
+                    }
+                }
+                Event::Key { key, pressed: true, modifiers, .. } => match key {
+                    Key::Tab => {
+                        self.ix.inline_focus = if modifiers.shift { (f + n - 1) % n } else { (f + 1) % n };
+                        used = true;
+                    }
+                    Key::Backspace if !self.ix.inline[f].is_empty() => {
+                        self.ix.inline[f].pop();
+                        used = true;
+                    }
+                    Key::Enter if self.ix.inline.iter().any(|t| !t.is_empty()) => {
+                        place = true;
+                        used = true;
+                    }
+                    Key::Escape if self.ix.inline.iter().any(|t| !t.is_empty()) => {
+                        self.ix.inline = Default::default();
+                        self.ix.inline_focus = 0;
+                        used = true;
+                    }
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        if used {
+            // Tab is ours here: don't let egui move keyboard focus into a toolbar field.
+            ctx.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+            // Don't let these keys also switch tools or nudge the selection.
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Text(_) | Event::Key { .. })));
+        }
+        if place {
+            let cur = self.ix.cursor;
+            if let Some(prim) = self.preview_prim(cur) {
+                self.place_prim(prim);
+            }
+        }
+        used
+    }
+
+    /// Draw the value boxes beside the cursor.
+    fn draw_inline(&self, p: &egui::Painter, cur: V2) {
+        let fields = self.inline_fields();
+        if fields.is_empty() {
+            return;
+        }
+        let u = self.doc.units;
+        // Live values shown greyed until something is typed.
+        let live: [String; 2] = match self.preview_prim(cur) {
+            Some(Prim::Line { a, b }) => [u.fmt(a.dist(b)), format!("{:.1}", (b - a).angle().to_degrees())],
+            Some(Prim::Rect { a, b, .. }) => [u.fmt((b.x - a.x).abs()), u.fmt((b.y - a.y).abs())],
+            Some(Prim::Circle { r, .. }) => [u.fmt(r * 2.0), String::new()],
+            _ => [String::new(), String::new()],
+        };
+        // Below the cursor's coordinate readout.
+        let mut pos = self.view.w2s(cur) + vec2(16.0, 36.0);
+        for (i, name) in fields.iter().enumerate() {
+            let typed = &self.ix.inline[i];
+            let focus = i == self.ix.inline_focus.min(fields.len() - 1);
+            let (text, col) = if typed.is_empty() { (live[i].clone(), theme::TEXT_DIM) } else { (typed.clone(), theme::TEXT) };
+            let font = egui::FontId::proportional(12.0);
+            let lab = p.layout_no_wrap(format!("{name} "), egui::FontId::proportional(10.5), theme::TEXT_DIM);
+            let val = p.layout_no_wrap(text, font, col);
+            let w = (val.size().x + 10.0).max(58.0);
+            let r = Rect::from_min_size(pos + vec2(lab.size().x, 0.0), vec2(w, 19.0));
+            p.galley(pos + vec2(0.0, 3.0), lab, theme::TEXT_DIM);
+            p.rect_filled(r, 3.0, theme::PANEL);
+            p.rect_stroke(r, 3.0, Stroke::new(if focus { 1.5 } else { 1.0 }, if focus { theme::ACCENT } else { theme::ACCENT_DIM }), egui::StrokeKind::Middle);
+            p.galley(r.min + vec2(5.0, 2.0), val, col);
+            if focus && !typed.is_empty() {
+                let x = r.min.x + 5.0 + p.layout_no_wrap(typed.clone(), egui::FontId::proportional(12.0), col).size().x + 1.0;
+                p.line_segment([pos2(x, r.min.y + 3.0), pos2(x, r.max.y - 3.0)], Stroke::new(1.0, theme::TEXT));
+            }
+            pos.y += 23.0;
+        }
+        if self.ix.inline.iter().all(|t| t.is_empty()) {
+            p.text(pos + vec2(0.0, 2.0), egui::Align2::LEFT_TOP, "type a value · Tab next · Enter place", egui::FontId::proportional(10.0), theme::TEXT_DIM);
+        }
     }
 
     fn add_shape(&mut self, contours: Vec<Contour>, prim: Option<Prim>) {

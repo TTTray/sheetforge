@@ -97,7 +97,7 @@ fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
         .iter()
         .map(|e| {
             let bb = e.bbox();
-            (e.id, e.group, e.kind_name(), format!("{}×{}", u.fmt(bb.w()), u.fmt(bb.h())))
+            (e.id, e.group, e.kind_name(), if bb.is_empty() { "(empty)".to_string() } else { format!("{}×{}", u.fmt(bb.w()), u.fmt(bb.h())) })
         })
         .collect();
     let max_rows = 400;

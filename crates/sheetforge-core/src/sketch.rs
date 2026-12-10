@@ -640,7 +640,7 @@ impl Sketch {
 
     /// Add freshly drawn contours: like `append_contours`, but lines drawn within a few degrees of
     /// level or plumb get a Horizontal/Vertical constraint (and are straightened by the solve).
-    pub fn append_drawn(&mut self, cs: &[Contour], tol: f64, snap_deg: f64) {
+    pub fn append_drawn(&mut self, cs: &[Contour], tol: f64, snap_deg: f64) -> Vec<usize> {
         let before = self.curves.len();
         self.append_contours(cs, tol);
         let lim = snap_deg.to_radians().tan();
@@ -664,6 +664,7 @@ impl Sketch {
         if self.curves.len() > before {
             self.solve(None);
         }
+        (before..self.curves.len()).collect()
     }
 
     /// Round the corner at point `pi` where two lines meet with an arc of radius `r`. The lines are

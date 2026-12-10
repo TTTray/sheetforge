@@ -63,6 +63,10 @@ Imported art lands at the sheet corner as one **group**: click it to select it a
 - The bar shows how many **degrees of freedom** are left. *Fully constrained* means nothing can move by accident.
 - Drag points to try the sketch: it stays solved. Constraints that conflict are refused.
 - While a sketch is open, the Line, Polyline, Rect, Circle and Arc tools draw into it.
+- **Type sizes as you draw** (like SolidCraft): after the first click, value boxes follow the cursor. Line has *Length* and *Angle*, Rect *Width* and *Height*, Circle *Ø*. Type a number (fractions and units work: `1-1/2`, `25mm`), **Tab** to the next box, **Enter** to place it. In a sketch every typed value becomes a dimension, so a rectangle typed as 6 Tab 3 Enter is already dimensioned.
+- **Line keeps going** in a sketch: each click adds the next segment from the last end. Right-click or Esc ends the chain.
+- **Keys in a sketch:** **D** dimensions the selection and lets you type its value right away, **O** offsets, and with something selected **H** horizontal, **V** vertical, **E** equal, **T** tangent, **X** construction. L, R, C, A, P pick the drawing tools as usual.
+- Closed profiles are shaded while you sketch, and the curves turn **white** once the sketch is fully constrained (blue while something can still move).
 - Double-click a sketch later to edit it again. **Finish sketch** (or Esc) closes it.
 
 ## 2. Make it cuttable
@@ -88,10 +92,17 @@ Open the **Operations** tab (left panel):
    - under the material thickness → best effort at 50% feed,
    - up to 1.5″ → normal cut at 60% feed with THC off.
 
+   **Round holes under ½″ (pilot)** is on by default: plasma can't hold size on small round holes, so it cuts a 1/8″ pilot at the same centre for you to drill or ream to size. Untick the group to cut them full size, or change the pilot diameter. A group can be set to **Round holes only**, so slots, squares and other shapes fall through to the next group. Circles from DXFs drawn as many short lines count as round too.
+
+   **Cut ▸ Holes** shows a hole preview: every small hole gets a coloured ring with its size and what will happen to it (orange = pilot, with the pilot size drawn inside; pink = drill mark; yellow = best effort; blue = normal cut).
+
    Nothing gets skipped silently. Where two parts of an outline nearly touch (a gap whose mouth is narrower than the kerf, common between traced feathers or petals), the inside of the gap is cut like a small hole and the mouth stays joined, because cutting it would burn into both sides. These are listed as *Narrow gaps*. If a detail is too small for full kerf compensation, it's cut best-effort (compensation reduced as far as needed). A **"Some cuts were adjusted"** popup then lists every one, and pink boxes mark them on the drawing.
 5. **Tabs**: micro-joints keep parts from tipping into the slats.
-6. **Common-line**: parts butted together exactly one kerf apart share a cut. With *Cut shared edges once* on, each shared edge is cut only once and the rest of each part starts in that kerf (no pierce delay). The easy way: **Modify ▸ Array ▸ Common-line (gap = kerf)** sets the gap and turns it on. Good for strips, squares and blanks; not for parts that need lead-ins on every edge.
-7. **Start pt** (Cut ribbon): click a part's edge to choose exactly where it pierces.
+6. **Corner lock** (needs THC on): the machine slows in sharp corners and tight arcs, arc voltage rises and the torch height control would dive the torch into the plate. With *THC off through corners* on, the program turns THC off (`H0`) a short way before each sharp corner and tight arc and back on (`H1`) after. Set the corner angle, the distance and the arc radius in the operation.
+7. **Tabs only on small parts**: big parts can't tip into the slats, so you can limit micro-joints to parts under a size.
+8. **Lead-in per shape**: select shapes and, under *Lead-in & start* in the properties panel, give them their own lead (Arc, Line or None) and length, or pick their start point. Leads are still shortened automatically if they would hit the part or a neighbour.
+9. **Common-line**: parts butted together exactly one kerf apart share a cut. With *Cut shared edges once* on, each shared edge is cut only once and the rest of each part starts in that kerf (no pierce delay). The easy way: **Modify ▸ Array ▸ Common-line (gap = kerf)** sets the gap and turns it on. Good for strips, squares and blanks; not for parts that need lead-ins on every edge.
+10. **Start pt** (Cut ribbon): click a part's edge to choose exactly where it pierces.
 
 Run the **Kerf wizard** once with your torch and consumables, then save the result as your own cut chart entry.
 

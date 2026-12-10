@@ -1185,6 +1185,9 @@ impl App {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        if self.inline_keys(ctx) {
+            return;
+        }
         if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::A))) {
             self.select_all();
         }
@@ -1216,6 +1219,25 @@ impl App {
                 self.tool = Tool::Select;
             } else {
                 self.sel.clear();
+            }
+        }
+        // Sketch keys (SolidCraft-style): D dimension, O offset, and with a selection X / H / V.
+        if self.sketch_edit.is_some() {
+            if pressed(Key::D) {
+                self.dimension_and_edit();
+                return;
+            }
+            if pressed(Key::O) {
+                self.sketch_op("offset");
+                return;
+            }
+            if !self.node.sel.is_empty() {
+                for (k, what) in [(Key::X, "construction"), (Key::H, "horizontal"), (Key::V, "vertical"), (Key::E, "equal"), (Key::T, "tangent")] {
+                    if pressed(k) {
+                        self.apply_constraint(what);
+                        return;
+                    }
+                }
             }
         }
         let tools = [

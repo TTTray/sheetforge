@@ -215,7 +215,8 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 fn adjust_window(app: &mut App, ctx: &egui::Context) {
     let Some(tp) = &app.toolpath else { return };
     let key: Vec<(Id, String)> = tp.adjusted.iter().map(|a| (a.entity, format!("{:?}", a.kind))).collect();
-    if !key.is_empty() && key != app.dialogs.adjust_ack && !app.dialogs.adjust_open && app.show_toolpath {
+    // Not while sketching: it would pop up on every stroke. It shows once the sketch is finished.
+    if !key.is_empty() && key != app.dialogs.adjust_ack && !app.dialogs.adjust_open && app.show_toolpath && app.sketch_edit.is_none() {
         app.dialogs.adjust_open = true;
     }
     if !app.dialogs.adjust_open {
