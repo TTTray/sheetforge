@@ -417,7 +417,7 @@ impl App {
             ("Center on sheet", |a| a.align_selection("center")),
             ("Group", |a| a.group_selection()),
             ("Ungroup", |a| a.ungroup_selection()),
-            ("Join open paths", |a| a.join_selection(0.1)),
+            ("Weld overlaps", |a| a.weld_selection()),
             ("Explode", |a| a.explode_selection()),
         ];
         for (i, (label, f)) in items.iter().enumerate() {

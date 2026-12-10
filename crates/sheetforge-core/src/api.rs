@@ -66,6 +66,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "offset", description: "Offset outlines by distance (doc units, positive = grow). keep=true keeps originals.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}, "keep": {"type": "boolean"}}), &["ids", "distance"]) },
         CommandInfo { name: "fillet", description: "Round (or chamfer=true) sharp line-line corners of shapes. radius in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "radius": {"type": "number"}, "chamfer": {"type": "boolean"}}), &["radius"]) },
         CommandInfo { name: "simplify", description: "Re-fit dense paths (traced/downloaded art) into fewer lines and arcs within tolerance (doc units). Returns vertex counts.", schema: || obj(json!({"ids": {"type": "array"}, "tolerance": {"type": "number"}}), &[]) },
+        CommandInfo { name: "weld", description: "Merge overlapping shapes (script text, layered art) into one clean outline set so overlaps aren't cut through.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
         CommandInfo { name: "backing_plate", description: "Make a solid plate around art: offsets the selected shapes' outlines by distance (doc units) and merges them. Great for turning letters or silhouettes into one connected piece.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}}), &["distance"]) },
         CommandInfo { name: "add_bridges", description: "Stencil bridges so islands (letter centres) stay attached. width in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "width": {"type": "number"}, "vertical": {"type": "boolean"}}), &["ids"]) },
         CommandInfo { name: "nest", description: "True-shape nest shapes onto the sheet. spacing/margin in doc units, rotation_step degrees (0 = none).", schema: || obj(json!({"ids": {"type": "array"}, "spacing": {"type": "number"}, "margin": {"type": "number"}, "rotation_step": {"type": "number"}}), &[]) },
@@ -423,6 +424,20 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 }
             }
             Ok(json!({"vertices_before": before, "vertices_after": after}))
+        }
+        "weld" => {
+            let ids = ids(doc, p);
+            let ents: Vec<_> = ids.iter().filter_map(|i| doc.entity(*i).cloned()).collect();
+            let cs: Vec<Contour> = ents.iter().flat_map(|e| e.contours.clone()).collect();
+            let out = crate::generators::weld(&cs, 0.01);
+            if out.is_empty() {
+                return Err("nothing to weld".into());
+            }
+            let layer = ents[0].layer;
+            doc.remove_entities(&ids);
+            let n = out.len();
+            let id = doc.add_entity(layer, out, None);
+            Ok(json!({"id": id, "contours": n}))
         }
         "backing_plate" => {
             let ids = ids(doc, p);

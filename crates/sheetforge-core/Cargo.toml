@@ -15,3 +15,4 @@ ttf-parser = "0.25"
 fontdb = "0.24"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
 vtracer = "1.0"
+i_overlay = "9"

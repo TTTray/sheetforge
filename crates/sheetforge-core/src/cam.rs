@@ -591,6 +591,11 @@ struct Ctx<'a> {
 }
 
 impl Ctx<'_> {
+    /// Which side of travel the scrap is on: left normally, right when the direction is reversed.
+    fn side(&self) -> f64 {
+        if self.op.reverse { -1.0 } else { 1.0 }
+    }
+
     fn kind_of(&self, depth: usize) -> CutKind {
         match self.op.side {
             CutSide::Outside => CutKind::Outer,
@@ -750,7 +755,7 @@ impl Ctx<'_> {
         let fits = |p: &Contour, len: f64| -> bool {
             let s = p.start();
             let t = p.seg(0).tangent(0.0);
-            let (pierce, _) = lead_in_geom(lead.kind, len, lead.angle, s, t);
+            let (pierce, _) = lead_in_geom(lead.kind, len, lead.angle, s, t, self.side());
             item.contour.contains(pierce) && p.distance(pierce) >= min_clear.min(len * 0.9)
         };
         if fits(path, lead.length) {
@@ -804,7 +809,7 @@ impl Ctx<'_> {
         if !done && lead_in.kind != LeadKind::None && lead_in.length > 1e-6 {
             let mut len = lead_in.length;
             for _ in 0..6 {
-                let (p, m) = lead_in_geom(lead_in.kind, len, lead_in.angle, s, t_in);
+                let (p, m) = lead_in_geom(lead_in.kind, len, lead_in.angle, s, t_in, self.side());
                 let ok = match kind {
                     CutKind::Hole => item.contour.contains(p) && path.distance(p) > len * 0.3,
                     CutKind::Outer => !item.contour.contains(p) && !self.inside_other(item, p),
@@ -859,7 +864,7 @@ impl Ctx<'_> {
         if lo.kind != LeadKind::None && lo.length > 1e-6 && !(small && round) {
             let mut len = lo.length;
             for _ in 0..4 {
-                let (q, m) = lead_out_geom(lo.kind, len, lo.angle, end, t_out);
+                let (q, m) = lead_out_geom(lo.kind, len, lo.angle, end, t_out, self.side());
                 let ok = match kind {
                     CutKind::Hole => item.contour.contains(q),
                     _ => !item.contour.contains(q),
@@ -896,15 +901,16 @@ fn seg_move(s: &Seg) -> Move {
     }
 }
 
-/// Lead-in that ends at `s` travelling along `t`, coming from the left (scrap) side.
-fn lead_in_geom(kind: LeadKind, len: f64, angle_deg: f64, s: V2, t: V2) -> (V2, Move) {
-    let n = t.perp();
+/// Lead-in that ends at `s` travelling along `t`, coming from the scrap side: left of travel
+/// for `side = 1`, right for `side = -1` (reversed cut direction).
+fn lead_in_geom(kind: LeadKind, len: f64, angle_deg: f64, s: V2, t: V2, side: f64) -> (V2, Move) {
+    let n = t.perp() * side;
     let a = angle_deg.to_radians();
     match kind {
         LeadKind::Arc => {
             let c = s + n * len;
-            let p = c + (s - c).rot(-a);
-            (p, Move::Arc { to: s, c, ccw: true })
+            let p = c + (s - c).rot(-a * side);
+            (p, Move::Arc { to: s, c, ccw: side > 0.0 })
         }
         _ => {
             let p = s - t * (len * a.cos()) + n * (len * a.sin());
@@ -913,14 +919,14 @@ fn lead_in_geom(kind: LeadKind, len: f64, angle_deg: f64, s: V2, t: V2) -> (V2, 
     }
 }
 
-fn lead_out_geom(kind: LeadKind, len: f64, angle_deg: f64, e: V2, t: V2) -> (V2, Move) {
-    let n = t.perp();
+fn lead_out_geom(kind: LeadKind, len: f64, angle_deg: f64, e: V2, t: V2, side: f64) -> (V2, Move) {
+    let n = t.perp() * side;
     let a = angle_deg.to_radians();
     match kind {
         LeadKind::Arc => {
             let c = e + n * len;
-            let q = c + (e - c).rot(a);
-            (q, Move::Arc { to: q, c, ccw: true })
+            let q = c + (e - c).rot(a * side);
+            (q, Move::Arc { to: q, c, ccw: side > 0.0 })
         }
         _ => {
             let q = e + t * (len * a.cos()) + n * (len * a.sin());
@@ -989,6 +995,27 @@ mod tests {
         assert!((bb.w() - (100.0 + k)).abs() < 1e-6);
         // Pierce is outside the part.
         assert!(!Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)).contains(outer.pierce));
+    }
+
+    #[test]
+    fn reversed_direction_keeps_leads_in_scrap() {
+        let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)), Contour::rect(v2(30.0, 30.0), v2(70.0, 70.0))]);
+        d.operations[0].reverse = true;
+        d.operations[0].hole.enabled = false;
+        let tp = generate(&d);
+        let outer = Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0));
+        let hole = Contour::rect(v2(30.0, 30.0), v2(70.0, 70.0));
+        for c in &tp.cuts {
+            let material = |p: V2| outer.contains(p) && !hole.contains(p);
+            assert!(!material(c.pierce), "pierce on material: {:?} ({:?})", c.pierce, c.kind);
+            let last = c.end();
+            assert!(!material(last) || outer.distance(last) < 0.5 || hole.distance(last) < 0.5, "lead-out ends on material: {last:?}");
+        }
+        // Outer goes CCW when reversed.
+        let o = tp.cuts.iter().find(|c| c.kind == CutKind::Outer).unwrap();
+        let segs = o.segs();
+        let area: f64 = segs[o.profile_start..o.profile_end].iter().map(|s| s.start().cross(s.end()) * 0.5).sum();
+        assert!(area > 0.0);
     }
 
     #[test]

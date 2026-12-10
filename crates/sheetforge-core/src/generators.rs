@@ -386,6 +386,45 @@ pub fn add_bridges(contours: &[Contour], width: f64, vertical: bool, cutout_dept
     out
 }
 
+/// Weld overlapping shapes (script lettering, layered art) into clean outlines with holes.
+/// Uses nesting depth to tell holes from fills, so it works for any imported art.
+pub fn weld(contours: &[Contour], tol: f64) -> Vec<Contour> {
+    use i_overlay::core::fill_rule::FillRule;
+    use i_overlay::float::simplify::SimplifyShape;
+    let closed: Vec<&Contour> = contours.iter().filter(|c| c.closed && c.area().abs() > 1e-9).collect();
+    let polys: Vec<Vec<V2>> = closed.iter().map(|c| c.flatten(tol * 0.5)).collect();
+    let mut paths: Vec<Vec<[f64; 2]>> = vec![];
+    for (i, c) in closed.iter().enumerate() {
+        let probe = c.start();
+        let depth = closed
+            .iter()
+            .enumerate()
+            .filter(|(j, o)| *j != i && o.area().abs() > c.area().abs() && o.bbox().contains_box(&c.bbox()) && point_in_poly(&polys[*j], probe))
+            .count();
+        let mut pts: Vec<V2> = polys[i].clone();
+        pts.pop(); // flatten repeats the first point
+        let ccw = c.area() > 0.0;
+        if ccw != (depth % 2 == 0) {
+            pts.reverse();
+        }
+        paths.push(pts.iter().map(|p| [p.x, p.y]).collect());
+    }
+    let shapes = paths.simplify_shape(FillRule::NonZero);
+    let mut out = vec![];
+    for shape in shapes {
+        for contour in shape {
+            let pts: Vec<V2> = contour.iter().map(|p| v2(p[0], p[1])).collect();
+            if pts.len() >= 3 {
+                let c = crate::curves::fit_arcs(&pts, true, tol);
+                if c.verts.len() >= 2 && c.area().abs() > 1e-9 {
+                    out.push(c);
+                }
+            }
+        }
+    }
+    out
+}
+
 /// A solid backing plate around art: offset every outer loop outward by `dist`, then merge the
 /// overlapping results into as few outlines as possible (holes inside are filled).
 pub fn outline(contours: &[Contour], dist: f64, corner_round: bool) -> Vec<Contour> {
@@ -454,6 +493,17 @@ mod tests {
         let cs = generate("Sign", &defaults("Sign"), V2::ZERO);
         // plate + 4 border pieces + 2 mounting holes
         assert_eq!(cs.len(), 7, "{}", cs.len());
+    }
+
+    #[test]
+    fn weld_overlapping_squares() {
+        let a = Contour::rect(v2(0.0, 0.0), v2(10.0, 10.0));
+        let b = Contour::rect(v2(5.0, 5.0), v2(15.0, 15.0)).reversed();
+        let hole = Contour::rect(v2(1.0, 1.0), v2(3.0, 3.0));
+        let w = weld(&[a, b, hole], 0.01);
+        assert_eq!(w.len(), 2);
+        let total: f64 = w.iter().map(|c| c.area()).sum::<f64>().abs();
+        assert!((total - (175.0 - 4.0)).abs() < 1e-6, "{total}");
     }
 
     #[test]

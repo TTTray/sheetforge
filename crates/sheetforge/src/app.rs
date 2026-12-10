@@ -773,6 +773,23 @@ impl App {
         self.status("Boolean done".into());
     }
 
+    pub fn weld_selection(&mut self) {
+        let ents: Vec<Entity> = self.doc.entities.iter().filter(|e| self.sel.contains(&e.id)).cloned().collect();
+        let cs: Vec<Contour> = ents.iter().flat_map(|e| e.contours.clone()).collect();
+        let out = sheetforge_core::generators::weld(&cs, 0.01);
+        if out.is_empty() {
+            self.error("Select closed shapes to weld".into());
+            return;
+        }
+        self.checkpoint();
+        self.doc.remove_entities(&self.sel.clone());
+        let n = out.len();
+        let id = self.doc.add_entity(ents[0].layer, out, None);
+        self.doc.entity_mut(id).unwrap().group = ents[0].group;
+        self.sel = vec![id];
+        self.status(format!("Welded into {n} outlines"));
+    }
+
     pub fn offset_selection(&mut self, dist: f64, keep_original: bool) {
         let ents: Vec<Entity> = self.doc.entities.iter().filter(|e| self.sel.contains(&e.id)).cloned().collect();
         if ents.is_empty() {
@@ -1097,6 +1114,9 @@ impl App {
                         }
                         if icons::big_button(ui, Icon::Intersect, "Intersect", false, "Keep the overlap").clicked() {
                             self.boolean_selection(BoolOp::Intersect);
+                        }
+                        if icons::big_button(ui, Icon::Union, "Weld", false, "Merge overlapping shapes (script letters, layered art) so overlaps aren't cut through").clicked() {
+                            self.weld_selection();
                         }
                     });
                     group_sep(ui);
