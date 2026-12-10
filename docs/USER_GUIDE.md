@@ -24,6 +24,10 @@ From art to a cut part in five steps, plus the tools that make plasma art easier
 | **Edges** | Photos | Lines where the picture changes sharply |
 | **Halftone** | Photos | A grid of holes sized by brightness |
 
+**Artwork width** is the width of the traced shapes, not of the whole photo, so a 24″ setting gives a 24″ part even when the picture has a wall around it. The window shows the size it will come out.
+
+**Main piece only** (Outline) keeps the biggest piece and its holes and drops everything else: wall texture, mortar lines, shadows, and islands that would fall out when cut. Use it for photos of finished metal art. Without it, the window tells you how many loose bits and islands it found.
+
 **Quality** sets how hard it works: *Fast* traces the image as it is; *Fine* (default) doubles the resolution and smooths it first, which gives cleaner curves and fewer jaggies; *Max* triples it and is the slowest. Tracing runs in the background, so the window stays usable. Use **Adaptive** for photos of paper with uneven light, **Speckle** to drop specks, **Smooth** for fewer, rounder moves.
 
 **Use as reference image** puts the picture under the drawing instead (set its opacity under Sheet & machine) so you can trace over it by hand with Points, Polyline or a Sketch.
@@ -84,7 +88,7 @@ Open the **Operations** tab (left panel):
    - under the material thickness → best effort at 50% feed,
    - up to 1.5″ → normal cut at 60% feed with THC off.
 
-   Nothing gets skipped silently. If a detail is too small for full kerf compensation, it's cut best-effort (compensation reduced as far as needed). A **"Some cuts were adjusted"** popup then lists every one, and pink boxes mark them on the drawing.
+   Nothing gets skipped silently. Where two parts of an outline nearly touch (a gap whose mouth is narrower than the kerf, common between traced feathers or petals), the inside of the gap is cut like a small hole and the mouth stays joined, because cutting it would burn into both sides. These are listed as *Narrow gaps*. If a detail is too small for full kerf compensation, it's cut best-effort (compensation reduced as far as needed). A **"Some cuts were adjusted"** popup then lists every one, and pink boxes mark them on the drawing.
 5. **Tabs**: micro-joints keep parts from tipping into the slats.
 6. **Common-line**: parts butted together exactly one kerf apart share a cut. With *Cut shared edges once* on, each shared edge is cut only once and the rest of each part starts in that kerf (no pierce delay). The easy way: **Modify ▸ Array ▸ Common-line (gap = kerf)** sets the gap and turns it on. Good for strips, squares and blanks; not for parts that need lead-ins on every edge.
 7. **Start pt** (Cut ribbon): click a part's edge to choose exactly where it pierces.

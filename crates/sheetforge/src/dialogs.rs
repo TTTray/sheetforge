@@ -756,16 +756,25 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
                         ui.label("Path smoothing");
                         changed |= len_edit(ui, "", &mut o.smooth, u).on_hover_text("Re-fit tolerance: bigger = smoother paths and shorter G-code").changed();
                         ui.end_row();
-                        ui.label("Width");
+                        ui.label("Artwork width").on_hover_text("Width of the traced shapes themselves, not the whole picture");
                         changed |= len_edit(ui, "", &mut o.width_mm, u).changed();
                         ui.end_row();
                     });
                     if o.mode == TraceMode::Outline {
                         changed |= ui.checkbox(&mut o.adaptive, "Adaptive (uneven lighting)").changed();
+                        changed |= ui
+                            .checkbox(&mut o.main_only, "Main piece only")
+                            .on_hover_text("Keep the biggest piece and its holes. Drops background specks (wall texture, shadows) and islands that would fall out when cut. Best for photos of finished metal art.")
+                            .changed();
                     }
                     changed |= ui.checkbox(&mut o.invert, "Invert (light parts are metal)").changed();
-                    let h = o.width_mm * img.height() as f64 / img.width() as f64;
-                    ui.label(RichText::new(format!("Height {} {}", u.fmt(h), u.suffix())).color(theme::TEXT_DIM));
+                    let size = st.result.as_ref().map(|r| r.layers.iter().flat_map(|l| l.1.iter()).fold(sheetforge_core::geom::BBox::EMPTY, |b, c| b.union(&c.bbox())));
+                    match size {
+                        Some(bb) if !bb.is_empty() => {
+                            ui.label(RichText::new(format!("Comes out {} × {} {}", u.fmt(bb.w()), u.fmt(bb.h()), u.suffix())).color(theme::TEXT_DIM));
+                        }
+                        _ => {}
+                    }
                     if changed {
                         st.dirty = true;
                     }
@@ -799,6 +808,9 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
                     let n = r.count();
                     let layers = r.layers.len();
                     ui.label(format!("{n} paths{}", if layers > 1 { format!(" on {layers} layers") } else { String::new() }));
+                    for w in r.warnings.iter().skip(1) {
+                        ui.label(RichText::new(w).small().color(theme::WARN));
+                    }
                     if ui.add_enabled(st.job.is_none(), egui::Button::new(RichText::new("Add to drawing").strong())).clicked() {
                         add = st.result.take();
                     }
@@ -819,8 +831,9 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
                     ui.painter().image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::from_white_alpha(70));
                 }
                 if let Some(res) = &st.result {
-                    let wmm = if st.halftone { st.ht.width_mm } else { st.ro.width_mm };
-                    let full_h = wmm * aspect as f64;
+                    // Traced paths are scaled to the artwork; the picture's size in mm comes back with them.
+                    let wmm = res.image_mm.map(|s| s.x).unwrap_or(if st.halftone { st.ht.width_mm } else { st.ro.width_mm });
+                    let full_h = res.image_mm.map(|s| s.y).unwrap_or(wmm * aspect as f64);
                     let sx = w as f64 / wmm;
                     let colors = [theme::ORANGE, theme::BLUE, theme::OK, theme::PURPLE, theme::WARN, theme::ERR];
                     for (li, (_, cs)) in res.layers.iter().enumerate() {

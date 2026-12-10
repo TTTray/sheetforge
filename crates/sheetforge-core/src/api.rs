@@ -49,8 +49,8 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "import_file", description: "Import a DXF or SVG file (absolute path). Shapes are grouped and placed at the sheet corner unless place=false.", schema: || obj(json!({"path": {"type": "string"}, "place": {"type": "boolean"}}), &["path"]) },
         CommandInfo {
             name: "trace_image",
-            description: "Turn a PNG/JPG into cut paths. mode: outline (dark shapes → closed cuts, default) | posterize (levels 2-6 tones, one layer each: stacked/layered art) | centerline (line drawings → single open paths down the middle of each stroke: etch/score) | edges (photo → edge lines). quality: fast | fine (default, 2× upscale + smoothing) | max (3×, slowest, smoothest). threshold 0-255 (dark = metal), adaptive=true for uneven lighting/photos of paper, invert to cut the light parts, width in doc units, smooth = curve-fit tolerance (doc units), speckle = ignore blobs under N px, edge = edge sensitivity 0-100.",
-            schema: || obj(json!({"path": {"type": "string"}, "mode": {"type": "string", "enum": ["outline", "posterize", "centerline", "edges"]}, "quality": {"type": "string", "enum": ["fast", "fine", "max"]}, "threshold": {"type": "integer"}, "adaptive": {"type": "boolean"}, "width": {"type": "number"}, "invert": {"type": "boolean"}, "speckle": {"type": "integer"}, "smooth": {"type": "number"}, "levels": {"type": "integer"}, "edge": {"type": "integer"}}), &["path"]),
+            description: "Turn a PNG/JPG into cut paths. mode: outline (dark shapes → closed cuts, default) | posterize (levels 2-6 tones, one layer each: stacked/layered art) | centerline (line drawings → single open paths down the middle of each stroke: etch/score) | edges (photo → edge lines). quality: fast | fine (default, 2× upscale + smoothing) | max (3×, slowest, smoothest). threshold 0-255 (dark = metal), adaptive=true for uneven lighting/photos of paper, invert to cut the light parts, width = width of the traced artwork in doc units (fit_width=false: of the whole picture), main_only=true keeps just the biggest piece and its holes (drops background specks and islands that would fall out; best for photos of finished metal art), smooth = curve-fit tolerance (doc units), speckle = ignore blobs under N px, edge = edge sensitivity 0-100.",
+            schema: || obj(json!({"path": {"type": "string"}, "mode": {"type": "string", "enum": ["outline", "posterize", "centerline", "edges"]}, "quality": {"type": "string", "enum": ["fast", "fine", "max"]}, "threshold": {"type": "integer"}, "adaptive": {"type": "boolean"}, "width": {"type": "number"}, "invert": {"type": "boolean"}, "speckle": {"type": "integer"}, "smooth": {"type": "number"}, "levels": {"type": "integer"}, "edge": {"type": "integer"}, "main_only": {"type": "boolean"}, "fit_width": {"type": "boolean"}}), &["path"]),
         },
         CommandInfo {
             name: "halftone_image",
@@ -326,6 +326,12 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             }
             if let Some(a) = p.get("adaptive").and_then(|v| v.as_bool()) {
                 o.adaptive = a;
+            }
+            if let Some(a) = p.get("main_only").and_then(|v| v.as_bool()) {
+                o.main_only = a;
+            }
+            if let Some(a) = p.get("fit_width").and_then(|v| v.as_bool()) {
+                o.fit_width = a;
             }
             if let Some(sp) = num(p, "speckle") {
                 o.speckle = sp.max(0.0) as usize;

@@ -391,6 +391,8 @@ pub enum AdjustKind {
     Marked,
     /// Not cut at all.
     Skipped,
+    /// A gap whose mouth is narrower than the kerf: its inside is cut, the mouth stays joined.
+    NarrowGap,
 }
 
 impl AdjustKind {
@@ -400,6 +402,7 @@ impl AdjustKind {
             AdjustKind::OnLine => "cut on the line (about one kerf oversize)".into(),
             AdjustKind::Marked => "drill mark only".into(),
             AdjustKind::Skipped => "skipped".into(),
+            AdjustKind::NarrowGap => "gap narrower than the kerf at its mouth: inside cut, mouth left joined".into(),
         }
     }
 }
@@ -1091,8 +1094,34 @@ impl Ctx<'_> {
                 adjust(tp, AdjustKind::ReducedComp((factor * 100.0).round() as u8), &treat.group);
             }
         }
-        for mut path in comp {
-            if !path.closed || path.verts.len() < 2 {
+        // Growing an outline can leave extra loops: pockets inside gaps whose mouth is narrower
+        // than the kerf. They're scrap-side loops, so cut them like holes (lead inside the
+        // pocket), before the outline, and report them.
+        let mut paths: Vec<(Contour, CutKind)> = comp.into_iter().filter(|c| c.closed && c.verts.len() >= 2).map(|c| (c, kind)).collect();
+        if kind == CutKind::Outer && paths.len() > 1 {
+            let main = (0..paths.len()).max_by(|&a, &b| paths[a].0.area().abs().partial_cmp(&paths[b].0.area().abs()).unwrap()).unwrap();
+            let m = paths.remove(main);
+            for (c, k) in paths.iter_mut() {
+                *k = CutKind::Hole;
+                let bb = c.bbox();
+                tp.adjusted.push(Adjustment { op: self.oi, entity: item.entity, at: bb.center(), size: bb.w().max(bb.h()), kind: AdjustKind::NarrowGap, group: "Narrow gaps".into(), bbox: bb });
+            }
+            paths.push(m);
+        }
+        for (mut path, pkind) in paths {
+            if pkind != kind {
+                // A pocket: its own little hole.
+                let poly = path.flatten(0.05);
+                let pocket = Item { entity: item.entity, contour: path.clone(), poly, bbox: path.bbox(), area: path.area().abs(), parent: None, depth: 1, children: vec![], hint: None };
+                let want_ccw = !op.reverse;
+                if path.is_ccw() != want_ccw {
+                    path.reverse();
+                }
+                self.choose_start(&mut path, *cursor);
+                let pocket_treat = Treat { lead_out: false, ..treat.clone() };
+                let cut = self.build_closed(item.entity, CutKind::Hole, path, &pocket, &pocket_treat, false);
+                *cursor = cut.end();
+                tp.cuts.push(cut);
                 continue;
             }
             // Natural direction: CW for outer (part on the right), CCW for holes.
@@ -1673,5 +1702,43 @@ mod tests {
             let on_earlier = cl.cuts.iter().take_while(|o| !std::ptr::eq(*o, c)).any(|o| o.segs().iter().any(|s| s.closest(start).1 < 0.05));
             assert!(on_earlier, "piece at {start:?} doesn't start in a kerf");
         }
+    }
+
+    #[test]
+    fn narrow_mouth_gap_cut_as_pocket() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        let op = Operation::default();
+        let k = op.tool.kerf;
+        let m = k * 0.3; // half the mouth: mouth is 0.6 × kerf
+        let pts = [
+            V2 { x: 0.0, y: 0.0 },
+            V2 { x: 100.0, y: 0.0 },
+            V2 { x: 100.0, y: 100.0 },
+            V2 { x: 50.0 + m, y: 100.0 },
+            V2 { x: 50.0 + m, y: 95.0 },
+            V2 { x: 55.0, y: 95.0 },
+            V2 { x: 55.0, y: 85.0 },
+            V2 { x: 45.0, y: 85.0 },
+            V2 { x: 45.0, y: 95.0 },
+            V2 { x: 50.0 - m, y: 95.0 },
+            V2 { x: 50.0 - m, y: 100.0 },
+            V2 { x: 0.0, y: 100.0 },
+        ];
+        d.add_entity(l, vec![Contour::polyline(&pts, true)], None);
+        d.operations.push(op);
+        let tp = generate(&d);
+        let outers: Vec<&Cut> = tp.cuts.iter().filter(|c| c.kind == CutKind::Outer).collect();
+        let pockets: Vec<&Cut> = tp.cuts.iter().filter(|c| c.kind == CutKind::Hole).collect();
+        assert_eq!(outers.len(), 1, "one outline");
+        assert_eq!(pockets.len(), 1, "one pocket in the cavity");
+        // Pocket first, and its pierce sits in the cavity (scrap), not in the part.
+        assert_eq!(tp.cuts[0].kind, CutKind::Hole);
+        let p = pockets[0].pierce;
+        assert!(p.x > 45.0 && p.x < 55.0 && p.y > 85.0 && p.y < 95.0, "{p:?}");
+        assert!(tp.adjusted.iter().any(|a| a.kind == AdjustKind::NarrowGap));
+        // The pocket path stays half a kerf off the cavity walls.
+        let bb = pockets[0].segs()[pockets[0].profile_start..pockets[0].profile_end].iter().fold(BBox::EMPTY, |b, s| b.union(&s.bbox()));
+        assert!((bb.min.x - (45.0 + k / 2.0)).abs() < 0.05 && (bb.max.x - (55.0 - k / 2.0)).abs() < 0.05, "{bb:?}");
     }
 }

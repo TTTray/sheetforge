@@ -9,6 +9,9 @@ use std::collections::HashMap;
 pub struct Imported {
     pub layers: Vec<(String, Vec<Contour>)>,
     pub warnings: Vec<String>,
+    /// For traced pictures: the whole picture's size in the output units (mm), so a preview can
+    /// lay the paths over the image.
+    pub image_mm: Option<V2>,
 }
 
 impl Imported {

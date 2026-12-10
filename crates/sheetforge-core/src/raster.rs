@@ -366,6 +366,11 @@ pub struct RasterOpts {
     pub levels: usize,
     /// Edge sensitivity 0..100.
     pub edge: u8,
+    /// `width_mm` is the width of the traced artwork (true) or of the whole picture (false).
+    pub fit_width: bool,
+    /// Outline mode: keep only the biggest piece and its holes; drop loose bits (background
+    /// specks, mortar lines) and islands that would fall out when cut.
+    pub main_only: bool,
 }
 
 impl Default for RasterOpts {
@@ -382,33 +387,88 @@ impl Default for RasterOpts {
             smooth: 0.1,
             levels: 3,
             edge: 50,
+            fit_width: true,
+            main_only: false,
         }
     }
 }
 
-/// Trace an image per `o`. Output in mm, bottom-left at the origin, one layer per tone/mode.
+/// Sort closed loops into pieces: which loop is inside which (by area, then containment).
+/// Returns each loop's parent (the smallest loop containing it).
+fn loop_parents(cs: &[Contour]) -> Vec<Option<usize>> {
+    let polys: Vec<Vec<V2>> = cs.iter().map(|c| c.flatten(0.5)).collect();
+    let bbs: Vec<crate::geom::BBox> = cs.iter().map(|c| c.bbox()).collect();
+    let areas: Vec<f64> = cs.iter().map(|c| if c.closed { c.area().abs() } else { 0.0 }).collect();
+    let mut order: Vec<usize> = (0..cs.len()).collect();
+    order.sort_by(|&a, &b| areas[b].partial_cmp(&areas[a]).unwrap());
+    let mut parent = vec![None; cs.len()];
+    for (k, &i) in order.iter().enumerate() {
+        let probe = match polys[i].first() {
+            Some(p) => *p,
+            None => continue,
+        };
+        // Smallest earlier (bigger) closed loop that contains it.
+        for &j in order[..k].iter().rev() {
+            if cs[j].closed && bbs[j].contains_box(&bbs[i]) && crate::geom::point_in_poly(&polys[j], probe) {
+                parent[i] = Some(j);
+                break;
+            }
+        }
+    }
+    parent
+}
+
+/// Loose bits and islands around the biggest piece: (main loop, loose pieces, islands).
+fn piece_report(cs: &[Contour], parent: &[Option<usize>]) -> Option<(usize, usize, usize)> {
+    let depth = |mut i: usize| {
+        let mut d = 0;
+        while let Some(p) = parent[i] {
+            i = p;
+            d += 1;
+        }
+        d
+    };
+    let main = (0..cs.len()).filter(|&i| parent[i].is_none() && cs[i].closed).max_by(|&a, &b| cs[a].area().abs().partial_cmp(&cs[b].area().abs()).unwrap())?;
+    let loose = (0..cs.len()).filter(|&i| i != main && parent[i].is_none()).count();
+    let islands = (0..cs.len()).filter(|&i| depth(i) % 2 == 0 && depth(i) >= 2).count();
+    Some((main, loose, islands))
+}
+
+/// Trace an image per `o`. Output in mm, one layer per tone/mode.
 pub fn trace(img: &image::RgbaImage, o: &RasterOpts) -> Result<Imported, String> {
     let g = prepare(img, o.invert, o.quality, 4000);
-    let mm_per_px = o.width_mm / g.w as f64;
-    let to_mm = Xform::scale(mm_per_px, mm_per_px);
     let speck = ((o.speckle as f64) * o.quality.scale()).round() as usize;
-    let finish = |c: Contour| -> Contour {
-        let c = c.transformed(&to_mm);
-        if o.smooth > 0.0 { simplify(&c, o.smooth) } else { c }
-    };
     let mut out = Imported::default();
+    // 1. Trace in picture pixels.
+    let mut px_layers: Vec<(String, Vec<Contour>)> = vec![];
+    let mut skeleton: Vec<(Vec<V2>, bool)> = vec![];
     match o.mode {
         TraceMode::Outline => {
-            let cs = outline_px(&g, o.threshold, speck, o.corner, o.adaptive)?;
-            out.layers.push(("Traced".into(), cs.into_iter().map(finish).filter(|c| c.verts.len() >= 2).collect()));
+            let mut cs = outline_px(&g, o.threshold, speck, o.corner, o.adaptive)?;
+            let parent = loop_parents(&cs);
+            if let Some((main, loose, islands)) = piece_report(&cs, &parent) {
+                if o.main_only {
+                    // Keep the main outline and the holes directly in it.
+                    let keep: Vec<bool> = (0..cs.len()).map(|i| i == main || parent[i] == Some(main)).collect();
+                    let mut k = keep.iter();
+                    cs.retain(|_| *k.next().unwrap());
+                    if loose + islands > 0 {
+                        out.warnings.push(format!("Main piece only: dropped {loose} loose bit(s) and {islands} island(s)"));
+                    }
+                } else if loose + islands > 0 {
+                    out.warnings.push(format!(
+                        "{loose} loose bit(s) outside the main piece and {islands} island(s) inside holes (they'd fall out). Tick \"Main piece only\" to drop them."
+                    ));
+                }
+            }
+            px_layers.push(("Traced".into(), cs));
         }
         TraceMode::Posterize => {
             let n = o.levels.clamp(2, 8);
             for k in 1..n {
                 // Darkest tone first: tone k covers everything darker than its threshold.
                 let t = (255.0 * k as f64 / n as f64).round() as u8;
-                let cs = outline_px(&g, t, speck, o.corner, false)?;
-                out.layers.push((format!("Tone {k}"), cs.into_iter().map(finish).filter(|c| c.verts.len() >= 2).collect()));
+                px_layers.push((format!("Tone {k}"), outline_px(&g, t, speck, o.corner, false)?));
             }
         }
         TraceMode::Centerline | TraceMode::Edges => {
@@ -416,22 +476,51 @@ pub fn trace(img: &image::RgbaImage, o: &RasterOpts) -> Result<Imported, String>
             thin(&mut m, g.w, g.h);
             let min_len = speck.max(3);
             let paths = skeleton_paths(&m, g.w, g.h, 2);
-            let paths = prune_and_join(paths, min_len as f64, 1.9);
-            let tol_px = (o.smooth.max(0.05) / mm_per_px).max(0.6);
-            let mut cs = vec![];
-            for (pts, closed) in paths {
-                let sm = smooth_pts(&pts, closed, 2);
-                let c = fit_arcs(&sm, closed, tol_px);
-                if c.verts.len() >= 2 {
-                    cs.push(c.transformed(&to_mm));
-                }
-            }
-            let layer = if o.mode == TraceMode::Edges { "Edges" } else { "Centerline" };
-            out.layers.push((layer.into(), cs));
+            skeleton = prune_and_join(paths, min_len as f64, 1.9);
         }
     }
+    // 2. Scale: the artwork (or the whole picture) comes out `width_mm` wide.
+    let mut bb = crate::geom::BBox::EMPTY;
+    for (_, cs) in &px_layers {
+        for c in cs {
+            bb = bb.union(&c.bbox());
+        }
+    }
+    for (pts, _) in &skeleton {
+        for p in pts {
+            bb.add(*p);
+        }
+    }
+    let span = if o.fit_width && !bb.is_empty() && bb.w() > 1.0 { bb.w() } else { g.w as f64 };
+    let mm_per_px = o.width_mm / span;
+    let to_mm = Xform::scale(mm_per_px, mm_per_px);
+    out.image_mm = Some(v2(g.w as f64 * mm_per_px, g.h as f64 * mm_per_px));
+    for (name, cs) in px_layers {
+        let cs: Vec<Contour> = cs
+            .into_iter()
+            .map(|c| {
+                let c = c.transformed(&to_mm);
+                if o.smooth > 0.0 { simplify(&c, o.smooth) } else { c }
+            })
+            .filter(|c| c.verts.len() >= 2)
+            .collect();
+        out.layers.push((name, cs));
+    }
+    if matches!(o.mode, TraceMode::Centerline | TraceMode::Edges) {
+        let tol_px = (o.smooth.max(0.05) / mm_per_px).max(0.6);
+        let mut cs = vec![];
+        for (pts, closed) in skeleton {
+            let sm = smooth_pts(&pts, closed, 2);
+            let c = fit_arcs(&sm, closed, tol_px);
+            if c.verts.len() >= 2 {
+                cs.push(c.transformed(&to_mm));
+            }
+        }
+        let layer = if o.mode == TraceMode::Edges { "Edges" } else { "Centerline" };
+        out.layers.push((layer.into(), cs));
+    }
     let n = out.count();
-    out.warnings.push(format!("{n} paths"));
+    out.warnings.insert(0, format!("{n} paths"));
     Ok(out)
 }
 
@@ -454,7 +543,7 @@ mod tests {
     fn outline_quality_smoother() {
         let img = disc_image();
         for q in [TraceQuality::Fast, TraceQuality::Fine, TraceQuality::Max] {
-            let r = trace(&img, &RasterOpts { quality: q, width_mm: 120.0, ..Default::default() }).unwrap();
+            let r = trace(&img, &RasterOpts { quality: q, width_mm: 120.0, fit_width: false, ..Default::default() }).unwrap();
             let cs = &r.layers[0].1;
             assert_eq!(cs.len(), 1, "{q:?}");
             let area = cs[0].area().abs();
@@ -472,7 +561,7 @@ mod tests {
                 *p = image::Rgba([0, 0, 0, 255]);
             }
         }
-        let r = trace(&img, &RasterOpts { mode: TraceMode::Centerline, quality: TraceQuality::Fast, width_mm: 200.0, ..Default::default() }).unwrap();
+        let r = trace(&img, &RasterOpts { mode: TraceMode::Centerline, quality: TraceQuality::Fast, width_mm: 200.0, fit_width: false, ..Default::default() }).unwrap();
         let cs = &r.layers[0].1;
         let longest = cs.iter().map(|c| c.length()).fold(0.0, f64::max);
         assert!(longest > 130.0 && longest < 170.0, "{longest} ({} paths)", cs.len());
@@ -495,9 +584,40 @@ mod tests {
 
     #[test]
     fn edges_of_a_disc() {
-        let r = trace(&disc_image(), &RasterOpts { mode: TraceMode::Edges, quality: TraceQuality::Fast, width_mm: 120.0, ..Default::default() }).unwrap();
+        let r = trace(&disc_image(), &RasterOpts { mode: TraceMode::Edges, quality: TraceQuality::Fast, width_mm: 120.0, fit_width: false, ..Default::default() }).unwrap();
         let total: f64 = r.layers[0].1.iter().map(|c| c.length()).sum();
         let circ = std::f64::consts::TAU * 40.0;
         assert!(total > circ * 0.7 && total < circ * 2.6, "{total} vs {circ}");
+    }
+
+    #[test]
+    fn artwork_width_and_main_piece() {
+        // A ring (disc with a hole), a dot inside the hole, and a speck off to the side.
+        let mut img = image::RgbaImage::from_pixel(200, 120, image::Rgba([255, 255, 255, 255]));
+        for (x, y, p) in img.enumerate_pixels_mut() {
+            let (dx, dy) = (x as f64 - 60.0, y as f64 - 60.0);
+            let r = (dx * dx + dy * dy).sqrt();
+            let ring = r < 40.0 && r > 20.0;
+            let dot = r < 8.0;
+            let speck = (160..172).contains(&x) && (20..32).contains(&y);
+            if ring || dot || speck {
+                *p = image::Rgba([0, 0, 0, 255]);
+            }
+        }
+        let base = RasterOpts { quality: TraceQuality::Fast, width_mm: 300.0, speckle: 4, ..Default::default() };
+        let r = trace(&img, &base).unwrap();
+        let cs = &r.layers[0].1;
+        assert_eq!(cs.len(), 4, "ring outer, ring hole, dot, speck");
+        // Artwork (ring to speck) is 300 mm wide, not the picture.
+        let bb = cs.iter().fold(crate::geom::BBox::EMPTY, |b, c| b.union(&c.bbox()));
+        assert!((bb.w() - 300.0).abs() < 1.0, "{}", bb.w());
+        assert!(r.warnings.iter().any(|w| w.contains("1 loose") && w.contains("1 island")), "{:?}", r.warnings);
+        let r = trace(&img, &RasterOpts { main_only: true, ..base }).unwrap();
+        let cs = &r.layers[0].1;
+        assert_eq!(cs.len(), 2, "just the ring and its hole");
+        let bb = cs.iter().fold(crate::geom::BBox::EMPTY, |b, c| b.union(&c.bbox()));
+        assert!((bb.w() - 300.0).abs() < 1.0, "the main piece alone is now 300 wide: {}", bb.w());
+        let im = r.image_mm.unwrap();
+        assert!(im.x > 600.0, "whole picture in mm for the preview: {im:?}");
     }
 }
