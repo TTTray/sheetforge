@@ -84,6 +84,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "export", description: "Export the drawing as DXF or SVG to path.", schema: || obj(json!({"path": {"type": "string"}, "format": {"type": "string", "enum": ["dxf", "svg"]}}), &["path"]) },
         CommandInfo { name: "save_project", description: "Save the project (.sfg JSON) to path.", schema: || obj(json!({"path": {"type": "string"}}), &["path"]) },
         CommandInfo { name: "open_project", description: "Open a .sfg project from path.", schema: || obj(json!({"path": {"type": "string"}}), &["path"]) },
+        CommandInfo { name: "job_sheet", description: "Write a printable HTML job sheet (preview, machine, cut settings, time, pierces, consumable use) to path.", schema: || obj(json!({"path": {"type": "string"}, "title": {"type": "string"}}), &["path"]) },
         CommandInfo { name: "preview_svg", description: "Render the drawing (and toolpath) to an SVG file at path for a quick look.", schema: || obj(json!({"path": {"type": "string"}, "toolpath": {"type": "boolean"}}), &["path"]) },
     ]
 }
@@ -634,6 +635,12 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             *doc = d;
             Ok(json!({"shapes": doc.entities.len()}))
         }
+        "job_sheet" => {
+            let path = s(p, "path").ok_or("missing path")?;
+            let title = s(p, "title").unwrap_or("SheetForge job");
+            std::fs::write(path, job_sheet_html(doc, ctx, title)).map_err(|e| e.to_string())?;
+            Ok(json!({"written": path}))
+        }
         "preview_svg" => {
             let path = s(p, "path").ok_or("missing path")?;
             let with_tp = p.get("toolpath").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -714,6 +721,71 @@ pub fn design_check(doc: &Document, ctx: &ApiCtx) -> Vec<String> {
         out.push("No problems found".into());
     }
     out
+}
+
+/// Printable HTML job sheet.
+pub fn job_sheet_html(doc: &Document, ctx: &ApiCtx, title: &str) -> String {
+    use std::fmt::Write;
+    let u = doc.units;
+    let tp = cam::generate(doc);
+    let m = machine_of(doc, ctx);
+    let st = m.map(|m| tp.stats(doc, m.rapid, m.ihs_time)).unwrap_or_default();
+    let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    let mut h = String::new();
+    let _ = write!(
+        h,
+        r#"<!doctype html><html><head><meta charset="utf-8"><title>{t}</title><style>
+body{{font-family:system-ui,sans-serif;margin:24px;color:#222}} h1{{margin:0 0 4px}} .sub{{color:#666;margin-bottom:16px}}
+.grid{{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin:16px 0}} .card{{border:1px solid #ddd;border-radius:8px;padding:10px}}
+.card b{{display:block;font-size:20px}} table{{border-collapse:collapse;width:100%;margin-top:8px}} td,th{{border-bottom:1px solid #eee;padding:4px 8px;text-align:left}}
+.pv{{background:#1d2129;border-radius:8px;padding:8px}} .pv svg{{width:100%;height:auto}} .warn{{color:#b05000}} @media print{{.pv{{break-inside:avoid}}}}
+</style></head><body><h1>{t}</h1><div class="sub">{date} · {machine} · {mat} {thick} {us}</div>"#,
+        t = esc(title),
+        date = crate::util::now_string(),
+        machine = esc(&doc.machine),
+        mat = esc(&doc.sheet.material),
+        thick = u.fmt(doc.sheet.thickness),
+        us = u.suffix()
+    );
+    let _ = write!(
+        h,
+        r#"<div class="grid"><div class="card">Est. time<b>{}</b></div><div class="card">Pierces<b>{}</b></div><div class="card">Cut length<b>{} {}</b></div><div class="card">Sheet<b>{} × {} {}</b></div></div>"#,
+        crate::util::fmt_duration(st.seconds),
+        st.pierces,
+        u.fmt(st.cut_length),
+        u.suffix(),
+        u.fmt(doc.sheet.w),
+        u.fmt(doc.sheet.h),
+        u.suffix()
+    );
+    let _ = write!(h, r#"<div class="pv">{}</div>"#, preview_svg(doc, true));
+    h.push_str("<h2>Operations</h2><table><tr><th>#</th><th>Name</th><th>Side</th><th>Cut chart</th><th>Amps</th><th>Kerf</th><th>Feed</th><th>Pierce H / delay</th><th>Cut H</th><th>THC</th></tr>");
+    for (i, o) in doc.operations.iter().enumerate().filter(|(_, o)| o.enabled) {
+        let _ = write!(
+            h,
+            "<tr><td>{}</td><td>{}</td><td>{:?}</td><td>{}</td><td>{}</td><td>{}</td><td>{} {}</td><td>{} / {}s</td><td>{}</td><td>{}</td></tr>",
+            i + 1,
+            esc(&o.name),
+            o.side,
+            esc(&o.tool.name),
+            o.tool.amps,
+            u.fmt(o.tool.kerf),
+            u.from_mm(o.tool.feed).round(),
+            u.feed_suffix(),
+            u.fmt(o.tool.pierce_height),
+            o.tool.pierce_delay,
+            u.fmt(o.tool.cut_height),
+            if o.tool.thc { "on" } else { "off" }
+        );
+    }
+    h.push_str("</table>");
+    let checks = design_check(doc, ctx);
+    h.push_str("<h2>Checks</h2><ul>");
+    for c in checks {
+        let _ = write!(h, "<li class=\"{}\">{}</li>", if c.starts_with("No problems") { "" } else { "warn" }, esc(&c));
+    }
+    h.push_str("</ul><p style=\"color:#888\">Generated by SheetForge. Test new programs on scrap first.</p></body></html>");
+    h
 }
 
 /// Quick SVG render of the document and toolpath (for agents and reports).

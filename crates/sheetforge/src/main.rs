@@ -26,8 +26,17 @@ fn main() -> eframe::Result<()> {
             other => open = Some(PathBuf::from(other)),
         }
     }
+    let icon = image::load_from_memory(include_bytes!("../../../packaging/sheetforge-256.png")).ok().map(|i| {
+        let i = i.to_rgba8();
+        let (w, h) = i.dimensions();
+        std::sync::Arc::new(egui::IconData { rgba: i.into_raw(), width: w, height: h })
+    });
+    let mut viewport = egui::ViewportBuilder::default();
+    if let Some(icon) = icon {
+        viewport = viewport.with_icon(icon);
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: viewport
             .with_title("SheetForge")
             .with_app_id("sheetforge")
             .with_inner_size([1440.0, 900.0])

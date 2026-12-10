@@ -552,6 +552,18 @@ impl App {
         }
     }
 
+    pub fn export_job_sheet(&mut self) {
+        let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "job".into());
+        let Some(path) = rfd::FileDialog::new().add_filter("HTML", &["html"]).set_file_name(format!("{stem}-job-sheet.html")).save_file() else { return };
+        let fonts = self.fonts.clone();
+        let ctx = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), machines: &self.lib.machines, posts: &self.lib.posts, tools: &self.lib.tools };
+        let html = sheetforge_core::api::job_sheet_html(&self.doc, &ctx, &stem);
+        match std::fs::write(&path, html) {
+            Ok(_) => self.status(format!("Job sheet written to {}", path.display())),
+            Err(e) => self.error(e.to_string()),
+        }
+    }
+
     pub fn save_gcode_dialog(&mut self) {
         match self.post_gcode() {
             Ok(g) => {
@@ -1347,6 +1359,9 @@ impl App {
                 }
                 if ui.button("Write G-code…").clicked() {
                     self.save_gcode_dialog();
+                }
+                if ui.button("Export job sheet (HTML)…").clicked() {
+                    self.export_job_sheet();
                 }
                 ui.separator();
                 if ui.button("Quit").clicked() {
