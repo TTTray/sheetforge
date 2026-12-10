@@ -94,7 +94,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "save_part", description: "Save shapes (ids) to the user's parts library under name.", schema: || obj(json!({"ids": {"type": "array"}, "name": {"type": "string"}}), &["ids", "name"]) },
         CommandInfo { name: "sketch_from_shapes", description: "Convert shapes into one constraint sketch (points shared by lines/arcs, H/V and tangent constraints added). Returns the sketch id and its info.", schema: || obj(json!({"ids": {"type": "array"}}), &["ids"]) },
         CommandInfo { name: "sketch_info", description: "A sketch's points [x,y], curves (line a b / arc c a b / circle c r), constraints with index and value, and degrees of freedom.", schema: || obj(json!({"id": {"type": "integer"}}), &["id"]) },
-        CommandInfo { name: "sketch_constrain", description: "Add a constraint to sketch id. kind: horizontal|vertical (curve) · parallel|perpendicular|equal|tangent (curves a,b) · coincident (points a,b) · point_on_curve (point, curve) · midpoint (point, curve) · distance|hdistance|vdistance (points a,b, value) · length|radius (curve, value) · angle (curves a,b, value degrees) · fix (point). Lengths in doc units. Fails (and is not added) if it conflicts.", schema: || obj(json!({"id": {"type": "integer"}, "kind": {"type": "string"}, "a": {"type": "integer"}, "b": {"type": "integer"}, "point": {"type": "integer"}, "curve": {"type": "integer"}, "value": {"type": "number"}}), &["id", "kind"]) },
+        CommandInfo { name: "sketch_constrain", description: "Add a constraint to sketch id. kind: horizontal|vertical (curve) · parallel|perpendicular|equal|tangent (curves a,b) · coincident (points a,b) · point_on_curve (point, curve) · midpoint (point, curve) · distance|hdistance|vdistance (points a,b, value) · length|radius (curve, value) · angle (curves a,b, value degrees) · symmetric (points a,b, curve = mirror line) · construction (curve; toggles reference geometry that is never cut) · fix (point). Lengths in doc units. Fails (and is not added) if it conflicts.", schema: || obj(json!({"id": {"type": "integer"}, "kind": {"type": "string"}, "a": {"type": "integer"}, "b": {"type": "integer"}, "point": {"type": "integer"}, "curve": {"type": "integer"}, "value": {"type": "number"}}), &["id", "kind"]) },
         CommandInfo { name: "sketch_set_dimension", description: "Change dimension number `index` of sketch id to value (doc units or degrees) and re-solve.", schema: || obj(json!({"id": {"type": "integer"}, "index": {"type": "integer"}, "value": {"type": "number"}}), &["id", "index", "value"]) },
         CommandInfo { name: "toolpath", description: "Generate toolpaths; returns cuts, pierces, lengths, time estimate and warnings.", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "post_gcode", description: "Post-process to G-code for the current machine. path = where to write the file (optional). dry_run=true disables the torch and THC (motion test). Returns the first lines and stats.", schema: || obj(json!({"path": {"type": "string"}, "max_lines": {"type": "integer"}, "dry_run": {"type": "boolean"}}), &[]) },
@@ -803,6 +803,21 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                     "length" => K::Length(need(a)?, lenv()?),
                     "radius" => K::Radius(need(a)?, lenv()?),
                     "angle" => K::Angle(need(a)?, need(b)?, val.ok_or("missing value")?),
+                    "symmetric" => K::Symmetric(need(a)?, need(b)?, need(gi("curve"))?),
+                    "construction" => {
+                        let ci = need(gi("curve").or(a))?;
+                        if ci >= sk.curves.len() {
+                            return Err("no such curve".into());
+                        }
+                        if let Some(i) = sk.construction.iter().position(|&x| x == ci) {
+                            sk.construction.remove(i);
+                        } else {
+                            sk.construction.push(ci);
+                        }
+                        let r = sk.solve(None);
+                        e.contours = sk.contours();
+                        return Ok(json!({"dof": r.dof, "construction": sk.construction}));
+                    }
                     "fix" => {
                         let pi = need(a)?;
                         sk.points.get_mut(pi).ok_or("no such point")?.fixed = true;

@@ -60,6 +60,8 @@ pub enum Constraint {
     Length(usize, f64),
     Radius(usize, f64),
     Angle(usize, usize, f64),
+    /// Two points mirror each other across a line.
+    Symmetric(usize, usize, usize),
 }
 
 impl Constraint {
@@ -80,6 +82,7 @@ impl Constraint {
             Constraint::Length(..) => "Length",
             Constraint::Radius(..) => "Radius",
             Constraint::Angle(..) => "Angle",
+            Constraint::Symmetric(..) => "Symmetric",
         }
     }
     /// The dimension value (mm or degrees), if this is a dimension.
@@ -103,7 +106,7 @@ impl Constraint {
         match *self {
             Constraint::Horizontal(c) | Constraint::Vertical(c) | Constraint::Length(c, _) | Constraint::Radius(c, _) => vec![c],
             Constraint::Parallel(a, b) | Constraint::Perpendicular(a, b) | Constraint::Equal(a, b) | Constraint::Tangent(a, b) | Constraint::Angle(a, b, _) => vec![a, b],
-            Constraint::PointOnCurve(_, c) | Constraint::Midpoint(_, c) => vec![c],
+            Constraint::PointOnCurve(_, c) | Constraint::Midpoint(_, c) | Constraint::Symmetric(_, _, c) => vec![c],
             _ => vec![],
         }
     }
@@ -114,6 +117,9 @@ pub struct Sketch {
     pub points: Vec<SPoint>,
     pub curves: Vec<Curve>,
     pub constraints: Vec<Constraint>,
+    /// Curves used only as references (centre lines etc.): solved, drawn dashed, never cut.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub construction: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -278,6 +284,14 @@ impl Sketch {
                 Constraint::VDistance(p, q, v) => out.push((x[q].y - x[p].y).abs() - v),
                 Constraint::Length(c, v) => out.push(self.radius_of(x, radii, c) - v),
                 Constraint::Radius(c, v) => out.push(self.radius_of(x, radii, c) - v),
+                Constraint::Symmetric(p, q, l) => {
+                    if let Curve::Line { a, b } = self.curves[l] {
+                        let d = x[b] - x[a];
+                        let m = (x[p] + x[q]) * 0.5;
+                        out.push(d.cross(m - x[a]) / d.len().max(1e-9));
+                        out.push((x[q] - x[p]).dot(d) / d.len().max(1e-9));
+                    }
+                }
                 Constraint::Angle(c1, c2, deg) => {
                     if let (Some(d1), Some(d2)) = (self.dir(x, c1), self.dir(x, c2)) {
                         let ang = d1.cross(d2).atan2(d1.dot(d2)).abs();
@@ -492,9 +506,16 @@ impl Sketch {
     pub fn contours(&self) -> Vec<Contour> {
         let mut out = vec![];
         let mut used = vec![false; self.curves.len()];
+        for &c in &self.construction {
+            if c < used.len() {
+                used[c] = true;
+            }
+        }
         // Circles are their own loops.
         for (i, c) in self.curves.iter().enumerate() {
-            if let Curve::Circle { c, r } = *c {
+            if let Curve::Circle { c, r } = *c
+                && !used[i]
+            {
                 out.push(Contour::circle(self.points[c].p, r));
                 used[i] = true;
             }
@@ -715,6 +736,12 @@ impl Sketch {
     pub fn remove_curve(&mut self, ci: usize) {
         self.constraints.retain(|k| !k.curves().contains(&ci));
         self.curves.remove(ci);
+        self.construction.retain(|&c| c != ci);
+        for c in &mut self.construction {
+            if *c > ci {
+                *c -= 1;
+            }
+        }
         for k in &mut self.constraints {
             remap_curves(k, ci);
         }
@@ -725,6 +752,7 @@ fn constraint_points(k: &Constraint) -> Vec<usize> {
     match *k {
         Constraint::Coincident(a, b) | Constraint::Distance(a, b, _) | Constraint::HDistance(a, b, _) | Constraint::VDistance(a, b, _) => vec![a, b],
         Constraint::PointOnCurve(p, _) | Constraint::Midpoint(p, _) => vec![p],
+        Constraint::Symmetric(p, q, _) => vec![p, q],
         _ => vec![],
     }
 }
@@ -736,6 +764,10 @@ fn remap_points(k: &mut Constraint, f: &dyn Fn(&mut usize)) {
             f(b);
         }
         Constraint::PointOnCurve(p, _) | Constraint::Midpoint(p, _) => f(p),
+        Constraint::Symmetric(p, q, _) => {
+            f(p);
+            f(q);
+        }
         _ => {}
     }
 }
@@ -752,9 +784,50 @@ fn remap_curves(k: &mut Constraint, removed: usize) {
             fix(a);
             fix(b);
         }
-        Constraint::PointOnCurve(_, c) | Constraint::Midpoint(_, c) => fix(c),
+        Constraint::PointOnCurve(_, c) | Constraint::Midpoint(_, c) | Constraint::Symmetric(_, _, c) => fix(c),
         _ => {}
     }
+}
+
+/// Parse a length typed by a person: "1.25", "3/4", "1 1/2", "1-1/2", "25mm", "2in", "1.5\"",
+/// "-0.5". Plain numbers are in `default_mm_per_unit` units. Returns millimetres.
+pub fn parse_length(text: &str, default_mm_per_unit: f64) -> Option<f64> {
+    let t = text.trim().to_lowercase().replace(',', ".");
+    if t.is_empty() {
+        return None;
+    }
+    let (num, scale) = if let Some(x) = t.strip_suffix("mm") {
+        (x.trim().to_string(), 1.0)
+    } else if let Some(x) = t.strip_suffix("cm") {
+        (x.trim().to_string(), 10.0)
+    } else if let Some(x) = t.strip_suffix("in").or_else(|| t.strip_suffix('"')) {
+        (x.trim().to_string(), 25.4)
+    } else if let Some(x) = t.strip_suffix("ft").or_else(|| t.strip_suffix('\'')) {
+        (x.trim().to_string(), 304.8)
+    } else {
+        (t.clone(), default_mm_per_unit)
+    };
+    let (neg, num) = match num.strip_prefix('-') {
+        Some(r) => (true, r.trim().to_string()),
+        None => (false, num),
+    };
+    let frac = |f: &str| -> Option<f64> {
+        match f.split_once('/') {
+            Some((a, b)) => {
+                let (a, b) = (a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?);
+                if b == 0.0 { None } else { Some(a / b) }
+            }
+            None => f.trim().parse::<f64>().ok(),
+        }
+    };
+    let v = if num.contains('/') && (num.contains(' ') || num.contains('-')) {
+        let (whole, f) = num.split_once([' ', '-'])?;
+        whole.trim().parse::<f64>().ok()? + frac(f)?
+    } else {
+        frac(&num)?
+    };
+    let v = v * scale;
+    Some(if neg { -v } else { v })
 }
 
 /// Gaussian elimination with partial pivoting. `a` is n×n row-major (destroyed).
@@ -930,6 +1003,33 @@ mod tests {
 #[cfg(test)]
 mod dof_tests {
     use super::*;
+
+    #[test]
+    fn parse_lengths() {
+        let close = |t: &str, d: f64, want: f64| (parse_length(t, d).unwrap() - want).abs() < 1e-9;
+        assert!(close("3/4", 25.4, 19.05));
+        assert!(close("1 1/2", 25.4, 38.1));
+        assert!(close("1-1/2", 25.4, 38.1));
+        assert!(close("25mm", 25.4, 25.0));
+        assert!(close("2in", 1.0, 50.8));
+        assert!((parse_length("0.125", 25.4).unwrap() - 3.175).abs() < 1e-9);
+        assert_eq!(parse_length("abc", 25.4), None);
+    }
+
+    #[test]
+    fn construction_and_symmetry() {
+        let mut s = Sketch::default();
+        let axis = s.add_line(v2(10.0, -5.0), v2(10.0, 25.0), 1e-6);
+        s.construction.push(axis);
+        let p = s.add_point(v2(3.0, 4.0));
+        let q = s.add_point(v2(18.0, 6.0));
+        s.constraints.push(Constraint::Symmetric(p, q, axis));
+        s.constraints.push(Constraint::Vertical(axis));
+        assert!(s.solve(None).converged);
+        assert!(((s.points[p].p.x + s.points[q].p.x) / 2.0 - s.points[0].p.x).abs() < 1e-6);
+        assert!((s.points[p].p.y - s.points[q].p.y).abs() < 1e-6);
+        assert!(s.contours().is_empty(), "construction lines are never cut");
+    }
     #[test]
     fn rounded_rect_has_eight_dof() {
         // Position (2) + width + height + 4 corner radii.

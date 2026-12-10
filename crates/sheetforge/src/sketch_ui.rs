@@ -35,6 +35,45 @@ pub struct NodeState {
     pub drag: Option<NodeRef>,
     pub hover: Option<NodeRef>,
     pub report: Option<SolveReport>,
+    /// In-place dimension editor: (constraint index, text, screen position, just opened).
+    pub edit_dim: Option<(usize, String, Pos2, bool)>,
+}
+
+/// Where each constraint's label goes: (constraint index, text, centre, is a dimension).
+pub fn constraint_labels(s: &Sketch, v: &crate::canvas::View, u: sheetforge_core::Units) -> Vec<(usize, String, Pos2, bool)> {
+    let mut out = vec![];
+    let mut stack: std::collections::HashMap<usize, f32> = Default::default();
+    for (ki, k) in s.constraints.iter().enumerate() {
+        let (text, curve) = match *k {
+            Constraint::Horizontal(c) => ("H".to_string(), c),
+            Constraint::Vertical(c) => ("V".to_string(), c),
+            Constraint::Parallel(a, _) => ("∥".to_string(), a),
+            Constraint::Perpendicular(a, _) => ("⊥".to_string(), a),
+            Constraint::Equal(a, _) => ("=".to_string(), a),
+            Constraint::Tangent(a, _) => ("T".to_string(), a),
+            Constraint::Symmetric(_, _, l) => ("Sym".to_string(), l),
+            Constraint::Length(c, val) => (u.fmt(val), c),
+            Constraint::Radius(c, val) => (if matches!(s.curves.get(c), Some(Curve::Circle { .. })) { format!("Ø{}", u.fmt(val * 2.0)) } else { format!("R{}", u.fmt(val)) }, c),
+            Constraint::Angle(a, _, deg) => (format!("{deg:.1}°"), a),
+            Constraint::Distance(a, b, val) | Constraint::HDistance(a, b, val) | Constraint::VDistance(a, b, val) => {
+                let (pa, pb) = (s.points[a].p, s.points[b].p);
+                out.push((ki, u.fmt(val), v.w2s(pa.lerp(pb, 0.5)) + vec2(0.0, -10.0), true));
+                continue;
+            }
+            _ => continue,
+        };
+        let Some(c) = s.curves.get(curve) else { continue };
+        let (mid, normal) = curve_mid(s, c);
+        let off = stack.entry(curve).or_insert(0.0);
+        let pos = v.w2s(mid) + vec2(normal.x as f32, -normal.y as f32) * (12.0 + *off);
+        *off += 13.0;
+        out.push((ki, text, pos, k.value().is_some()));
+    }
+    out
+}
+
+fn label_rect(text: &str, pos: Pos2) -> Rect {
+    Rect::from_center_size(pos, vec2(text.chars().count() as f32 * 7.0 + 8.0, 16.0))
 }
 
 const PINK: Color32 = Color32::from_rgb(236, 112, 190);
@@ -217,6 +256,20 @@ impl App {
         if resp.double_clicked()
             && let Some(p) = pointer
         {
+            if let Some(id) = self.sketch_edit
+                && let Some(s) = self.sketch_of(id)
+            {
+                let u = self.doc.units;
+                let hit = constraint_labels(s, &self.view, u).into_iter().find(|(_, t, c, dim)| *dim && label_rect(t, *c).contains(p));
+                if let Some((ki, _, c, _)) = hit {
+                    let k = s.constraints[ki];
+                    let val = k.value().unwrap_or(0.0);
+                    let circle = matches!(k, Constraint::Radius(ci, _) if matches!(s.curves.get(ci), Some(Curve::Circle { .. })));
+                    let text = if k.is_angle() { format!("{val:.2}") } else { u.fmt(if circle { val * 2.0 } else { val }) };
+                    self.node.edit_dim = Some((ki, text, c, true));
+                    return;
+                }
+            }
             self.node_insert(p);
             return;
         }
@@ -425,6 +478,21 @@ impl App {
             }
             "midpoint" if pts.len() == 1 && lines.len() == 1 => add.push(Constraint::Midpoint(pts[0], lines[0])),
             "fix" => toggle_fix = !pts.is_empty(),
+            "symmetric" if pts.len() == 2 && lines.len() == 1 => add.push(Constraint::Symmetric(pts[0], pts[1], lines[0])),
+            "construction" if !cvs.is_empty() => {
+                let cvs2 = cvs.clone();
+                self.checkpoint();
+                self.with_sketch(None, move |s| {
+                    for c in cvs2 {
+                        if let Some(i) = s.construction.iter().position(|&x| x == c) {
+                            s.construction.remove(i);
+                        } else {
+                            s.construction.push(c);
+                        }
+                    }
+                });
+                return;
+            }
             "dimension" => {
                 if lines.len() == 2 {
                     let d1 = line_dir(s, lines[0]);
@@ -453,6 +521,8 @@ impl App {
                 "tangent" => "Select a line and an arc/circle, or two arcs".into(),
                 "coincident" => "Select two points, or a point and a curve".into(),
                 "midpoint" => "Select a point and a line".into(),
+                "symmetric" => "Select two points and the line to mirror across".into(),
+                "construction" => "Select curves to make them construction geometry".into(),
                 "fix" => "Select points to fix in place".into(),
                 _ => "Dimension: select a line (length), circle/arc (radius), two points (distance) or two lines (angle)".into(),
             });
@@ -528,40 +598,31 @@ impl App {
                     p.add(Shape::line(pts, Stroke::new(if sel(r) { 3.0 } else { 2.0 }, if sel(r) { PINK } else { theme::HOVER })));
                 }
             }
-            // Constraint glyphs at curve midpoints, stacked.
-            let mut stack: std::collections::HashMap<usize, f32> = Default::default();
-            let u = self.doc.units;
+            // Construction curves: dashed.
+            for &ci in &s.construction {
+                if let Some(c) = s.curves.get(ci) {
+                    let pts = curve_points(s, c, v);
+                    p.add(Shape::dashed_line(&pts, Stroke::new(1.2, theme::TEXT_DIM), 6.0, 4.0));
+                }
+            }
+            // Dimension guide lines between points.
             for k in &s.constraints {
-                let (text, curve) = match *k {
-                    Constraint::Horizontal(c) => ("H".to_string(), Some(c)),
-                    Constraint::Vertical(c) => ("V".to_string(), Some(c)),
-                    Constraint::Parallel(a, _) => ("∥".to_string(), Some(a)),
-                    Constraint::Perpendicular(a, _) => ("⊥".to_string(), Some(a)),
-                    Constraint::Equal(a, _) => ("=".to_string(), Some(a)),
-                    Constraint::Tangent(a, _) => ("T".to_string(), Some(a)),
-                    Constraint::Length(c, val) => (u.fmt(val), Some(c)),
-                    Constraint::Radius(c, val) => (if matches!(s.curves.get(c), Some(Curve::Circle { .. })) { format!("Ø{}", u.fmt(val * 2.0)) } else { format!("R{}", u.fmt(val)) }, Some(c)),
-                    Constraint::Angle(a, _, deg) => (format!("{deg:.1}°"), Some(a)),
-                    Constraint::Distance(a, b, val) | Constraint::HDistance(a, b, val) | Constraint::VDistance(a, b, val) => {
-                        let (pa, pb) = (s.points[a].p, s.points[b].p);
-                        let m = v.w2s(pa.lerp(pb, 0.5));
-                        p.line_segment([v.w2s(pa), v.w2s(pb)], Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.5)));
-                        p.text(m + vec2(4.0, -4.0), egui::Align2::LEFT_BOTTOM, u.fmt(val), egui::FontId::proportional(11.0), theme::ACCENT);
-                        continue;
-                    }
-                    _ => continue,
-                };
-                let Some(ci) = curve else { continue };
-                let Some(c) = s.curves.get(ci) else { continue };
-                let (mid, normal) = curve_mid(s, c);
-                let off = stack.entry(ci).or_insert(0.0);
-                let pos = v.w2s(mid) + vec2(normal.x as f32, -normal.y as f32) * (12.0 + *off);
-                *off += 13.0;
-                let dim = k.value().is_some();
+                if let Constraint::Distance(a, b, _) | Constraint::HDistance(a, b, _) | Constraint::VDistance(a, b, _) = *k {
+                    p.line_segment([v.w2s(s.points[a].p), v.w2s(s.points[b].p)], Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.5)));
+                }
+            }
+            // Constraint glyphs and dimension values (double-click a value to edit it).
+            for (ki, text, pos, dim) in constraint_labels(s, v, self.doc.units) {
+                if self.node.edit_dim.as_ref().is_some_and(|e| e.0 == ki) {
+                    continue;
+                }
                 let font = egui::FontId::proportional(if dim { 11.5 } else { 10.5 });
                 let galley = p.layout_no_wrap(text, font, if dim { theme::ACCENT } else { theme::OK });
                 let r = Rect::from_center_size(pos, galley.size() + vec2(6.0, 2.0));
                 p.rect_filled(r, 3.0, theme::PANEL.gamma_multiply(0.9));
+                if dim {
+                    p.rect_stroke(r, 3.0, Stroke::new(1.0, theme::ACCENT_DIM), egui::StrokeKind::Middle);
+                }
                 p.galley(r.min + vec2(3.0, 1.0), galley, theme::TEXT);
             }
             for (i, pt) in s.points.iter().enumerate() {
@@ -593,6 +654,49 @@ impl App {
 
     // ----------------------------------------------------------------------------------- panels
 
+    /// The in-place editor for a dimension value (opened by double-clicking it).
+    pub fn dim_editor(&mut self, ui: &mut egui::Ui) {
+        let Some((ki, mut text, pos, first)) = self.node.edit_dim.take() else { return };
+        let mut done: Option<bool> = None; // Some(true) = apply, Some(false) = cancel
+        egui::Area::new(egui::Id::NULL.with("dim_editor")).fixed_pos(pos - vec2(45.0, 11.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+            egui::Frame::new().fill(theme::PANEL_HI).stroke(Stroke::new(1.0, theme::ACCENT)).corner_radius(4).inner_margin(3).show(ui, |ui| {
+                let r = ui.add(egui::TextEdit::singleline(&mut text).desired_width(90.0).font(egui::TextStyle::Monospace));
+                if first {
+                    r.request_focus();
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    done = Some(true);
+                } else if ui.input(|i| i.key_pressed(egui::Key::Escape)) || (r.lost_focus() && !first) {
+                    done = Some(r.lost_focus() && !ui.input(|i| i.key_pressed(egui::Key::Escape)) && !first);
+                }
+            });
+        });
+        match done {
+            None => self.node.edit_dim = Some((ki, text, pos, false)),
+            Some(false) => {}
+            Some(true) => {
+                let Some(id) = self.sketch_edit else { return };
+                let Some(k) = self.sketch_of(id).and_then(|s| s.constraints.get(ki).copied()) else { return };
+                let circle = matches!(k, Constraint::Radius(ci, _) if matches!(self.sketch_of(id).and_then(|s| s.curves.get(ci)), Some(Curve::Circle { .. })));
+                let val = if k.is_angle() { text.trim().trim_end_matches('°').parse::<f64>().ok() } else { sheetforge_core::sketch::parse_length(&text, self.doc.units.scale()).map(|v| if circle { v / 2.0 } else { v }) };
+                match val {
+                    Some(v) => {
+                        let before = self.doc.clone();
+                        self.with_sketch(None, |s| s.constraints[ki].set_value(v));
+                        if self.node.report.is_some_and(|r| !r.converged) {
+                            self.doc = before;
+                            self.status("That value can't be reached with the other constraints".into());
+                        } else {
+                            self.undo.push(before);
+                            self.redo.clear();
+                        }
+                    }
+                    None => self.status(format!("Couldn't read \"{text}\" — try 2.5, 3/4, 1 1/2, 25mm")),
+                }
+            }
+        }
+    }
+
     pub fn sketch_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("SKETCH").strong().color(theme::ACCENT));
@@ -616,6 +720,8 @@ impl App {
                 ("equal", "=", "Equal length or radius"),
                 ("coincident", "⦿", "Coincident: merge two points, or put a point on a curve"),
                 ("midpoint", "Mid", "Midpoint: point + line"),
+                ("symmetric", "Sym", "Symmetric: two points mirrored across a line"),
+                ("construction", "Constr", "Toggle construction (reference) geometry — solved and shown dashed, never cut"),
                 ("fix", "Fix", "Lock selected points in place (toggle)"),
                 ("dimension", "Dim", "Dimension: line length, radius, point distance, or angle between lines"),
             ] {

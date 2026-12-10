@@ -392,6 +392,7 @@ impl App {
         }
         if self.node_mode() || self.sketch_edit.is_some() {
             self.draw_nodes(&painter);
+            self.dim_editor(ui);
         }
         self.draw_preview(&painter, snapped);
         if let Some(start) = self.ix.box_start

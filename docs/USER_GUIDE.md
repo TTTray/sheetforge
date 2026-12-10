@@ -31,6 +31,8 @@ Imported art lands at the sheet corner as one **group**: click it to select it a
 - In a sketch, lines and arcs share their end points. Axis-aligned lines get horizontal/vertical constraints, and smooth joins get tangency, automatically.
 - Click points or curves (Shift adds more), then a constraint on the sketch bar: **H, V, ∥ (parallel), ⊥, T (tangent), = (equal), ⦿ (coincident), Mid, Fix**.
 - **Dim** adds a dimension: a line gives its length, a circle or arc its radius, two points their distance, two lines their angle. Change any value in the side panel and the sketch re-solves.
+- **Double-click a dimension on the drawing** to type a new value right there. You can type `2.5`, `3/4`, `1 1/2`, `1-1/2`, `25mm` or `2in`.
+- **Sym** mirrors two points across a line. **Constr** turns curves into construction (reference) geometry: it's solved and shown dashed, but never cut.
 - The bar shows how many **degrees of freedom** are left. *Fully constrained* means nothing can move by accident.
 - Drag points to try the sketch: it stays solved. Constraints that conflict are refused.
 - While a sketch is open, the Line, Polyline, Rect, Circle and Arc tools draw into it.
