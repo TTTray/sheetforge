@@ -24,6 +24,7 @@
   - **Langmuir FireControl** (CrossFire / PRO / XR): IHS probing, H0/H1 THC control, `(PS…)` program-speed line, half-circle splitting, 4-decimal rounding, all per Langmuir's post guide.
   - LinuxCNC QtPlasmaC, GRBL (no Z), and a generic Z + G31 template for home-built tables.
 - **Machine profiles and cut charts:** PrimeWeld CUT60 and generic 45 A starter charts, all editable.
+- **CAD integrations:** a **SolidCraft plugin** (flat patterns, sketches, top views) and a **Fusion add-in** (sketches, flat patterns, planar faces) send parts with one click. There's also an inbox folder SheetForge watches, and `sheetforge send file.dxf` for scripts. See [integrations/README.md](integrations/README.md).
 - **MCP server:** lets Claude or any MCP client drive SheetForge, either headless or live in the running app. Agents can draw, import, trace, nest, set up cuts, post G-code, take screenshots, and even click through the UI.
 
 ## Build

@@ -1,0 +1,6 @@
+{
+  "entry": "top-view",
+  "design": "plate.sc",
+  "params": {"name": "plate"},
+  "expect": {"files": ["inbox/plate.dxf"]}
+}

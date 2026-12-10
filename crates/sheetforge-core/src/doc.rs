@@ -57,6 +57,23 @@ pub struct Layer {
     pub color: [u8; 3],
     pub visible: bool,
     pub locked: bool,
+    /// False for reference layers (bend lines, notes, centre lines): shown, never cut unless an
+    /// operation names the layer explicitly.
+    #[serde(default = "yes")]
+    pub cut: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+/// Layer names CAD programs use for things that must not be cut: bend lines, notes,
+/// centre/construction lines, dimensions, title blocks. (SolidCraft and Fusion flat patterns
+/// put bend lines on BEND_UP / BEND_DOWN / BEND / BEND_EXTENT layers.)
+pub fn is_reference_layer_name(name: &str) -> bool {
+    let n = name.to_ascii_uppercase();
+    const KEYS: [&str; 14] = ["BEND", "NOTE", "HARDWARE", "FORM_UP", "FORM_DOWN", "CENTER", "CENTRE", "CONSTRUCTION", "DIM", "ANNOT", "TITLE", "EXTENT", "TANGENT", "DEFPOINTS"];
+    KEYS.iter().any(|k| n.contains(k))
 }
 
 /// Parametric description of a drawn shape, kept so the properties panel can edit it.
@@ -334,7 +351,9 @@ impl Document {
     pub fn add_layer(&mut self, name: &str) -> Id {
         let id = self.new_id();
         let color = LAYER_COLORS[self.layers.len() % LAYER_COLORS.len()];
-        self.layers.push(Layer { id, name: name.to_string(), color, visible: true, locked: false });
+        let cut = !is_reference_layer_name(name);
+        let color = if cut { color } else { [120, 128, 140] };
+        self.layers.push(Layer { id, name: name.to_string(), color, visible: true, locked: false, cut });
         id
     }
     pub fn layer(&self, id: Id) -> Option<&Layer> {

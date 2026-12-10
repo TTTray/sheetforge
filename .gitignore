@@ -2,3 +2,5 @@
 *.png.tmp
 .DS_Store
 /dist
+__pycache__/
+integrations/fusion360/SendToSheetForge/settings.json

@@ -471,7 +471,10 @@ fn generate_op(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, tp: &
     let mut items: Vec<Item> = vec![];
     let mut opens: Vec<(Id, Contour)> = vec![];
     for e in &doc.entities {
-        if !op.layers.is_empty() && !op.layers.contains(&e.layer) {
+        // All-layers operations skip reference layers (bend lines, notes…); naming a layer
+        // explicitly cuts it anyway.
+        let layer_cut = doc.layer(e.layer).is_none_or(|l| l.cut);
+        if (op.layers.is_empty() && !layer_cut) || (!op.layers.is_empty() && !op.layers.contains(&e.layer)) {
             continue;
         }
         for c in &e.contours {
@@ -1318,6 +1321,20 @@ mod tests {
                 assert!(!l.contains(q) || l.distance(q) < 1.0, "lead point {q:?} inside the part");
             }
         }
+    }
+
+    #[test]
+    fn reference_layers_not_cut() {
+        let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 50.0))]);
+        let bend = d.layer_named("BEND_UP");
+        assert!(!d.layer(bend).unwrap().cut);
+        d.add_entity(bend, vec![Contour::line(v2(50.0, 0.0), v2(50.0, 50.0))], None);
+        let tp = generate(&d);
+        assert_eq!(tp.cuts.len(), 1, "bend line must not be cut");
+        // Naming the layer in the operation cuts it on purpose (e.g. an etch op).
+        d.operations[0].layers = vec![bend];
+        assert_eq!(generate(&d).cuts.len(), 1);
+        assert_eq!(generate(&d).cuts[0].kind, CutKind::Open);
     }
 
     #[test]

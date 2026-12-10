@@ -61,6 +61,11 @@ fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
             if ui.toggle_value(&mut locked, "🔒").on_hover_text("Lock").changed() {
                 app.doc.layers[i].locked = locked;
             }
+            let mut cut = l.cut;
+            let (label, was) = (if l.cut { "✂" } else { "ref" }, l.cut);
+            if ui.toggle_value(&mut cut, label).on_hover_text(if was { "Cut this layer (click to make it reference only: shown, not cut)" } else { "Reference only — not cut (bend lines, notes…). Click to cut it." }).changed() {
+                app.doc.layers[i].cut = cut;
+            }
             if nlayers > 1 && count == 0 && ui.small_button("×").clicked() {
                 delete_layer = Some(l.id);
             }

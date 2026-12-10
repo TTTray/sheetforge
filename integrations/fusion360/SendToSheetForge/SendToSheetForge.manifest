@@ -1,0 +1,14 @@
+{
+	"autodeskProduct":	"Fusion",
+	"type":	"addin",
+	"id":	"7d3d2f6e-5b8a-4f0e-9c1d-5f0a3e2b8c41",
+	"author":	"SheetForge contributors",
+	"description":	{
+		"":	"Send to SheetForge: export the selected sketch, sheet-metal flat pattern or planar face as DXF and open it in SheetForge (free plasma CAM)."
+	},
+	"version":	"0.1.0",
+	"runOnStartup":	true,
+	"supportedOS":	"windows|mac",
+	"editEnabled":	true,
+	"iconFilename": "resources/SendToSheetForge/32x32.png"
+}

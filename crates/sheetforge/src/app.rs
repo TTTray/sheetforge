@@ -120,6 +120,9 @@ pub struct App {
     pub input_waiter: Option<(std::sync::mpsc::Sender<Result<serde_json::Value, String>>, u32)>,
     pub recent: Vec<String>,
     pub node: crate::sketch_ui::NodeState,
+    pub inbox: Option<PathBuf>,
+    inbox_seen: std::collections::HashMap<PathBuf, u64>,
+    last_inbox_poll: f64,
     pub sketch_edit: Option<Id>,
     last_autosave: f64,
     autosaved_doc: Option<Document>,
@@ -137,6 +140,20 @@ struct Settings {
     show_rapids: Option<bool>,
     show_order: bool,
     last_op: Option<Operation>,
+    #[serde(default)]
+    inbox: Option<String>,
+    #[serde(default)]
+    inbox_off: bool,
+}
+
+/// Files dropped here (by the SolidCraft plugin, the Fusion add-in, a script or a shared folder)
+/// are imported automatically. ~/SheetForge/Inbox unless changed.
+pub fn default_inbox() -> PathBuf {
+    if let Ok(x) = std::env::var("SHEETFORGE_INBOX") {
+        return PathBuf::from(x);
+    }
+    let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")).unwrap_or_else(|_| ".".into());
+    PathBuf::from(home).join("SheetForge").join("Inbox")
 }
 
 pub fn autosave_path() -> PathBuf {
@@ -276,6 +293,9 @@ impl App {
             input_waiter: None,
             recent: vec![],
             node: Default::default(),
+            inbox: Some(default_inbox()),
+            inbox_seen: Default::default(),
+            last_inbox_poll: 0.0,
             sketch_edit: None,
             last_autosave: 0.0,
             autosaved_doc: None,
@@ -307,6 +327,7 @@ impl App {
             if let Some(op) = st.last_op {
                 app.doc.operations = vec![op];
             }
+            app.inbox = if st.inbox_off { None } else { Some(st.inbox.map(PathBuf::from).unwrap_or_else(default_inbox)) };
             app.saved_doc = app.doc.clone();
         }
         if let Some(p) = open {
@@ -517,8 +538,8 @@ impl App {
         }
         if place {
             let bb = imp.bbox();
-            let margin = 0.5 * 25.4;
-            imp.transform(&Xform::translate(v2(margin, margin) - bb.min));
+            let at = sheetforge_core::api::placement_for(&self.doc, bb.size());
+            imp.transform(&Xform::translate(at - bb.min));
         }
         self.checkpoint();
         let group = self.doc.add_group(name);
@@ -974,6 +995,50 @@ impl App {
             }
         }
         self.status(format!("Simplified {before} → {after} vertices"));
+    }
+
+    /// Import new files that appear in the inbox folder, then move them to Inbox/imported.
+    pub fn poll_inbox(&mut self) {
+        let Some(dir) = self.inbox.clone() else { return };
+        if self.time - self.last_inbox_poll < 1.0 {
+            return;
+        }
+        self.last_inbox_poll = self.time;
+        let _ = std::fs::create_dir_all(&dir);
+        let Ok(rd) = std::fs::read_dir(&dir) else { return };
+        let mut ready = vec![];
+        let mut sizes = std::collections::HashMap::new();
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if !p.is_file() || name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".part") {
+                continue;
+            }
+            let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+            if !matches!(ext.as_str(), "dxf" | "svg" | "sfg" | "nc" | "tap" | "png" | "jpg" | "jpeg") {
+                continue;
+            }
+            let size = e.metadata().map(|m| m.len()).unwrap_or(0);
+            // Import once the size has been stable for a poll (the writer has finished).
+            if size > 0 && self.inbox_seen.get(&p) == Some(&size) {
+                ready.push(p.clone());
+            }
+            sizes.insert(p, size);
+        }
+        self.inbox_seen = sizes;
+        for p in ready {
+            self.inbox_seen.remove(&p);
+            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let before = self.doc.entities.len();
+            self.open_path(&p);
+            let done = dir.join("imported");
+            let _ = std::fs::create_dir_all(&done);
+            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let _ = std::fs::rename(&p, done.join(format!("{stamp}-{name}")));
+            let added = self.doc.entities.len().saturating_sub(before);
+            self.status(format!("Inbox: imported {name} ({added} shapes)"));
+            self.dialogs.log.push(format!("Inbox: imported {name}"));
+        }
     }
 
     pub fn push_recent(&mut self, p: &Path) {
@@ -1557,6 +1622,27 @@ impl App {
                     self.export_job_sheet();
                 }
                 ui.separator();
+                ui.menu_button("Inbox folder", |ui| {
+                    let mut on = self.inbox.is_some();
+                    if ui.checkbox(&mut on, "Import files dropped in the inbox").changed() {
+                        self.inbox = if on { Some(default_inbox()) } else { None };
+                    }
+                    if let Some(dir) = self.inbox.clone() {
+                        ui.label(RichText::new(dir.display().to_string()).small().color(theme::TEXT_DIM));
+                        if ui.button("Open inbox folder").clicked() {
+                            let _ = std::fs::create_dir_all(&dir);
+                            let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+                            let _ = std::process::Command::new(opener).arg(&dir).spawn();
+                        }
+                        if ui.button("Choose folder…").clicked()
+                            && let Some(p) = rfd::FileDialog::new().set_directory(&dir).pick_folder()
+                        {
+                            self.inbox = Some(p);
+                        }
+                    }
+                    ui.label(RichText::new("The SolidCraft plugin and Fusion add-in drop parts here.").small().color(theme::TEXT_DIM));
+                });
+                ui.separator();
                 if ui.button("Quit").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
                 }
@@ -1664,6 +1750,8 @@ impl eframe::App for App {
             show_rapids: Some(self.show_rapids),
             show_order: self.show_order,
             last_op: self.doc.operations.first().cloned(),
+            inbox: self.inbox.as_ref().map(|p| p.display().to_string()),
+            inbox_off: self.inbox.is_none(),
         };
         eframe::set_value(storage, "settings", &st);
     }
@@ -1720,6 +1808,10 @@ impl eframe::App for App {
             ctx.request_repaint();
         }
         crate::control::pump(self, ctx);
+        self.poll_inbox();
+        if self.inbox.is_some() {
+            ctx.request_repaint_after(std::time::Duration::from_millis(1100));
+        }
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {

@@ -268,6 +268,10 @@ fn contour_screen(view: &View, c: &Contour, xf: Option<&Xform>) -> Vec<Pos2> {
     }
 }
 
+fn p_dashed(shapes: &mut Vec<Shape>, pts: &[Pos2], st: Stroke) {
+    shapes.extend(Shape::dashed_line(pts, st, 6.0, 4.0));
+}
+
 fn seg_screen(view: &View, s: &Seg, out: &mut Vec<Pos2>) {
     let tol = (0.6 / view.scale).max(1e-4);
     if out.is_empty() {
@@ -675,6 +679,11 @@ impl App {
                     base
                 };
                 let w = if selected || hovered { 2.0 } else { 1.3 };
+                if !layer.cut && !selected {
+                    // Reference layer: dashed, never cut.
+                    p_dashed(&mut shapes, &pts, Stroke::new(1.0, col.gamma_multiply(0.7)));
+                    continue;
+                }
                 if selected {
                     sel_shapes.push(Shape::line(pts.clone(), Stroke::new(5.0, theme::SELECT.gamma_multiply(0.18))));
                 }

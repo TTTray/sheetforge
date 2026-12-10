@@ -1,0 +1,6 @@
+{
+  "entry": "sketch",
+  "design": "plate.sc",
+  "params": {"name": "profile", "sketch": "Sketch1"},
+  "expect": {"files": ["inbox/profile.dxf"]}
+}

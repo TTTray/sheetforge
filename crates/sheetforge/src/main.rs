@@ -17,6 +17,17 @@ fn main() -> eframe::Result<()> {
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
+            "send" => {
+                // `sheetforge send file.dxf`: hand files to the running app (or the inbox).
+                let mut code = 0;
+                for f in args.by_ref() {
+                    if let Err(e) = send_file(&PathBuf::from(&f)) {
+                        eprintln!("{f}: {e}");
+                        code = 1;
+                    }
+                }
+                std::process::exit(code);
+            }
             "--control" => control = args.next().and_then(|p| p.parse().ok()),
             "--no-control" => control = None,
             "--help" | "-h" => {
@@ -26,6 +37,13 @@ fn main() -> eframe::Result<()> {
             }
             other => open = Some(PathBuf::from(other)),
         }
+    }
+    // Single instance: if SheetForge is already open, give it the file and get out of the way.
+    if let Some(p) = &open
+        && control == Some(control::DEFAULT_PORT)
+        && forward_to_running(p).is_ok()
+    {
+        return Ok(());
     }
     let icon = image::load_from_memory(include_bytes!("../../../packaging/sheetforge-256.png")).ok().map(|i| {
         let i = i.to_rgba8();
@@ -49,4 +67,37 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native("SheetForge", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, control, open)))))
+}
+
+/// Ask a running SheetForge to open `path`. Err if none is listening.
+fn forward_to_running(path: &std::path::Path) -> Result<(), String> {
+    use std::io::{BufRead, BufReader, Write};
+    let abs = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
+    let addr = std::net::SocketAddr::from(([127, 0, 0, 1], control::DEFAULT_PORT));
+    let mut s = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).map_err(|e| e.to_string())?;
+    s.set_read_timeout(Some(std::time::Duration::from_secs(60))).ok();
+    let msg = serde_json::json!({"id": 1, "method": "open_file", "params": {"path": abs}});
+    writeln!(s, "{msg}").map_err(|e| e.to_string())?;
+    let mut line = String::new();
+    BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;
+    let v: serde_json::Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
+    match v.get("error") {
+        Some(e) => Err(e.to_string()),
+        None => Ok(()),
+    }
+}
+
+/// Send a file to SheetForge: straight into the running app, else into the inbox folder so it's
+/// imported the next time SheetForge runs.
+fn send_file(path: &std::path::Path) -> Result<(), String> {
+    if forward_to_running(path).is_ok() {
+        println!("sent {} to SheetForge", path.display());
+        return Ok(());
+    }
+    let inbox = app::default_inbox();
+    std::fs::create_dir_all(&inbox).map_err(|e| e.to_string())?;
+    let name = path.file_name().ok_or("not a file")?;
+    std::fs::copy(path, inbox.join(name)).map_err(|e| e.to_string())?;
+    println!("SheetForge isn't running: queued {} in {}", path.display(), inbox.display());
+    Ok(())
 }

@@ -151,7 +151,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 "units": if u == Units::Inch { "inch" } else { "mm" },
                 "sheet": {"w": round(u.from_mm(doc.sheet.w)), "h": round(u.from_mm(doc.sheet.h)), "material": doc.sheet.material, "thickness": round(u.from_mm(doc.sheet.thickness))},
                 "machine": doc.machine,
-                "layers": doc.layers.iter().map(|l| json!({"name": l.name, "shapes": doc.entities.iter().filter(|e| e.layer == l.id).count()})).collect::<Vec<_>>(),
+                "layers": doc.layers.iter().map(|l| json!({"name": l.name, "cut": l.cut, "shapes": doc.entities.iter().filter(|e| e.layer == l.id).count()})).collect::<Vec<_>>(),
                 "shapes": doc.entities.len(),
                 "bbox": bbox_json(u, &doc.bbox()),
                 "operations": doc.operations.iter().map(|o| o.name.clone()).collect::<Vec<_>>(),
@@ -985,11 +985,25 @@ fn layer_for(doc: &mut Document, p: &Value) -> Id {
     }
 }
 
+/// Where to put newly imported art: the sheet corner, or beside what's already there.
+pub fn placement_for(doc: &Document, size: V2) -> V2 {
+    let existing = doc.bbox();
+    if existing.is_empty() {
+        return v2(12.7, 12.7);
+    }
+    let right = v2(existing.max.x + 12.7, 12.7);
+    if right.x + size.x <= doc.sheet.w {
+        return right;
+    }
+    v2(12.7, existing.max.y + 12.7)
+}
+
 pub fn add_imported(doc: &mut Document, mut imp: crate::import::Imported, name: &str, place: bool) -> Vec<Id> {
     if place {
         let bb = imp.bbox();
         if !bb.is_empty() {
-            imp.transform(&Xform::translate(v2(12.7, 12.7) - bb.min));
+            let at = placement_for(doc, bb.size());
+            imp.transform(&Xform::translate(at - bb.min));
         }
     }
     let g = doc.add_group(name);

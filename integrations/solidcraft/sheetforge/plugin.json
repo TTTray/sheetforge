@@ -1,0 +1,50 @@
+{
+  "id": "sheetforge",
+  "name": "Send to SheetForge",
+  "version": "0.1.0",
+  "description": "Sends sheet-metal flat patterns, sketches and plate outlines to SheetForge (free plasma CAM) as arc-only DXF through your SheetForge inbox folder.",
+  "capabilities": ["commands@0.2"],
+  "runtime": {
+    "module": "sheetforge.wasm",
+    "commands": ["sheet.export_dxf", "sketch.export_dxf", "file.export_view_dxf"],
+    "permissions": {
+      "files": [{"name": "inbox", "read": true, "write": true}],
+      "command_groups": ["file"]
+    },
+    "entries": [
+      {
+        "name": "flat-pattern",
+        "effect": "edit",
+        "input_schema": {"type": "object", "properties": {
+          "name": {"type": "string", "title": "File name", "default": "flat-pattern"},
+          "body": {"type": "string", "title": "Sheet body (blank = last one)", "default": ""},
+          "all_bodies": {"type": "boolean", "title": "Every sheet body (one file each)", "default": false},
+          "units": {"type": "string", "title": "Units", "enum": ["inches", "mm"], "default": "inches"},
+          "bend_lines": {"type": "boolean", "title": "Include bend lines (SheetForge won't cut them)", "default": false},
+          "text": {"type": "string", "title": "Lettering", "enum": ["cut", "etch"], "default": "cut"}
+        }},
+        "slots": [{"kind": "ribbon", "name": "Sheet Metal"}, {"kind": "menu", "name": "File"}]
+      },
+      {
+        "name": "sketch",
+        "effect": "edit",
+        "input_schema": {"type": "object", "properties": {
+          "name": {"type": "string", "title": "File name", "default": "sketch"},
+          "sketch": {"type": "string", "title": "Sketch (blank = active)", "default": ""},
+          "units": {"type": "string", "title": "Units", "enum": ["in", "mm"], "default": "in"}
+        }},
+        "slots": [{"kind": "ribbon", "name": "Sketch"}, {"kind": "menu", "name": "File"}]
+      },
+      {
+        "name": "top-view",
+        "effect": "edit",
+        "input_schema": {"type": "object", "properties": {
+          "name": {"type": "string", "title": "File name", "default": "plate"},
+          "tolerance": {"type": "number", "title": "Curve tolerance", "default": 0.01, "minimum": 0.0001, "maximum": 1, "unit": "mm"}
+        }},
+        "slots": [{"kind": "ribbon", "name": "Solid"}, {"kind": "menu", "name": "File"}]
+      }
+    ],
+    "limits": {"fuel": 2000000000, "memory_mib": 64, "deadline_ms": 20000}
+  }
+}

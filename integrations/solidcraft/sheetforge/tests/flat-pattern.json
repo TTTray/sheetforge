@@ -1,0 +1,6 @@
+{
+  "entry": "flat-pattern",
+  "design": "sheet-part.sc",
+  "params": {"name": "bracket", "units": "inches"},
+  "expect": {"files": ["inbox/bracket.dxf"], "reply": {"result": {"sent": "bracket.dxf"}}}
+}
