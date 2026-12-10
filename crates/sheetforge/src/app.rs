@@ -57,6 +57,7 @@ pub struct Sim {
 pub enum LeftTab {
     Objects,
     Operations,
+    Parts,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -68,6 +69,7 @@ pub enum Ribbon {
 }
 
 pub struct Library {
+    pub parts: Vec<library::LibraryPart>,
     pub machines: Vec<Machine>,
     pub posts: Vec<Post>,
     pub tools: Vec<cam::Tool>,
@@ -183,7 +185,8 @@ impl Library {
             .and_then(|s| serde_json::from_str::<Vec<cam::Tool>>(&s).ok())
             .filter(|v| !v.is_empty())
             .unwrap_or_else(library::builtin_tools);
-        Library { machines, posts, tools }
+        let parts = library::load_parts(&dir);
+        Library { parts, machines, posts, tools }
     }
     pub fn save(&self) -> Result<(), String> {
         let dir = config_dir();
@@ -621,11 +624,46 @@ impl App {
         });
     }
 
+    pub fn save_selection_as_part(&mut self, name: &str) {
+        let ents: Vec<Entity> = self.doc.entities.iter().filter(|e| self.sel.contains(&e.id)).cloned().collect();
+        if ents.is_empty() || name.trim().is_empty() {
+            return;
+        }
+        let part = library::LibraryPart::from_entities(name.trim(), &ents);
+        match library::save_part(&config_dir(), &part) {
+            Ok(_) => {
+                self.lib.parts.retain(|p| p.name != part.name);
+                self.lib.parts.push(part);
+                self.lib.parts.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+                self.status(format!("Saved \"{}\" to your parts library", name.trim()));
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    pub fn insert_part(&mut self, i: usize) {
+        let Some(part) = self.lib.parts.get(i).cloned() else { return };
+        self.checkpoint();
+        let layer = self.active_layer();
+        let g = self.doc.add_group(&part.name);
+        // Drop it at the view centre.
+        let off = self.view.center - part.size() * 0.5;
+        let xf = Xform::translate(off);
+        let mut ids = vec![];
+        for c in &part.contours {
+            let id = self.doc.add_entity(layer, vec![c.transformed(&xf)], None);
+            self.doc.entity_mut(id).unwrap().group = Some(g);
+            ids.push(id);
+        }
+        self.sel = ids;
+        self.status(format!("Inserted {}", part.name));
+    }
+
     pub fn export_job_sheet(&mut self) {
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "job".into());
         let Some(path) = rfd::FileDialog::new().add_filter("HTML", &["html"]).set_file_name(format!("{stem}-job-sheet.html")).save_file() else { return };
         let fonts = self.fonts.clone();
-        let ctx = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), machines: &self.lib.machines, posts: &self.lib.posts, tools: &self.lib.tools };
+        let ctx = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), config_dir: Some(config_dir()), machines: &self.lib.machines, posts: &self.lib.posts, tools: &self.lib.tools };
         let html = sheetforge_core::api::job_sheet_html(&self.doc, &ctx, &stem);
         match std::fs::write(&path, html) {
             Ok(_) => self.status(format!("Job sheet written to {}", path.display())),

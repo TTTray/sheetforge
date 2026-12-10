@@ -13,6 +13,8 @@ use serde_json::{Value, json};
 
 pub struct ApiCtx<'a> {
     pub fonts: Option<&'a FontLib>,
+    /// Folder holding the user's library (parts/). None = no library access.
+    pub config_dir: Option<std::path::PathBuf>,
     pub machines: &'a [Machine],
     pub posts: &'a [Post],
     pub tools: &'a [cam::Tool],
@@ -81,6 +83,9 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "remove_operation", description: "Remove an operation by index.", schema: || obj(json!({"index": {"type": "integer"}}), &["index"]) },
         CommandInfo { name: "list_library", description: "List machine profiles, post-processors and cut chart entries.", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "set_machine", description: "Choose the machine profile by name.", schema: || obj(json!({"name": {"type": "string"}}), &["name"]) },
+        CommandInfo { name: "list_parts", description: "List the user's saved parts library (name, size).", schema: || obj(json!({}), &[]) },
+        CommandInfo { name: "insert_part", description: "Insert a saved library part by name at x,y (doc units). Returns ids.", schema: || obj(json!({"name": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}}), &["name"]) },
+        CommandInfo { name: "save_part", description: "Save shapes (ids) to the user's parts library under name.", schema: || obj(json!({"ids": {"type": "array"}, "name": {"type": "string"}}), &["ids", "name"]) },
         CommandInfo { name: "toolpath", description: "Generate toolpaths; returns cuts, pierces, lengths, time estimate and warnings.", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "post_gcode", description: "Post-process to G-code for the current machine. path = where to write the file (optional). dry_run=true disables the torch and THC (motion test). Returns the first lines and stats.", schema: || obj(json!({"path": {"type": "string"}, "max_lines": {"type": "integer"}, "dry_run": {"type": "boolean"}}), &[]) },
         CommandInfo { name: "design_check", description: "Check for open paths, sub-kerf features, tiny holes, duplicates, off-sheet shapes.", schema: || obj(json!({}), &[]) },
@@ -657,6 +662,40 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             doc.machine = m.name.clone();
             Ok(json!({"machine": m.name}))
         }
+        "list_parts" => {
+            let dir = ctx.config_dir.as_ref().ok_or("no library folder")?;
+            let parts = crate::library::load_parts(dir);
+            Ok(json!(parts.iter().map(|p| json!({"name": p.name, "w": round(u.from_mm(p.size().x)), "h": round(u.from_mm(p.size().y)), "loops": p.contours.len()})).collect::<Vec<_>>()))
+        }
+        "insert_part" => {
+            let dir = ctx.config_dir.as_ref().ok_or("no library folder")?;
+            let name = s(p, "name").ok_or("missing name")?;
+            let parts = crate::library::load_parts(dir);
+            let part = parts.iter().find(|x| x.name.eq_ignore_ascii_case(name)).ok_or("no such part (see list_parts)")?;
+            let at = v2(num(p, "x").map(mm).unwrap_or(12.7), num(p, "y").map(mm).unwrap_or(12.7));
+            let layer = layer_for(doc, p);
+            let g = doc.add_group(&part.name);
+            let xf = Xform::translate(at);
+            let mut ids = vec![];
+            for c in &part.contours {
+                let id = doc.add_entity(layer, vec![c.transformed(&xf)], None);
+                doc.entity_mut(id).unwrap().group = Some(g);
+                ids.push(id);
+            }
+            Ok(json!({"ids": ids, "bbox": bbox_json(u, &doc.bbox_of(&ids))}))
+        }
+        "save_part" => {
+            let dir = ctx.config_dir.as_ref().ok_or("no library folder")?;
+            let name = s(p, "name").ok_or("missing name")?;
+            let ids = ids(doc, p);
+            let ents: Vec<_> = doc.entities.iter().filter(|e| ids.contains(&e.id)).cloned().collect();
+            if ents.is_empty() {
+                return Err("no shapes".into());
+            }
+            let part = crate::library::LibraryPart::from_entities(name, &ents);
+            let path = crate::library::save_part(dir, &part)?;
+            Ok(json!({"saved": path}))
+        }
         "toolpath" => {
             let tp = cam::generate(doc);
             let m = machine_of(doc, ctx).ok_or("no machine")?;
@@ -917,7 +956,7 @@ mod tests {
         let machines = crate::library::builtin_machines();
         let posts = crate::post::builtin_posts();
         let tools = crate::library::builtin_tools();
-        let ctx = ApiCtx { fonts: None, machines: &machines, posts: &posts, tools: &tools };
+        let ctx = ApiCtx { fonts: None, config_dir: None, machines: &machines, posts: &posts, tools: &tools };
         let mut doc = Document::default();
         doc.machine = machines[0].name.clone();
         doc.operations.push(Operation::default());

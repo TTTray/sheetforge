@@ -74,7 +74,7 @@ impl Headless {
         if ((method == "add_shape" && params.get("type").and_then(|t| t.as_str()) == Some("text")) || method == "run_script") && self.fonts.is_none() {
             self.fonts = Some(FontLib::load());
         }
-        let ctx = ApiCtx { fonts: self.fonts.as_ref(), machines: &self.machines, posts: &self.posts, tools: &self.tools };
+        let ctx = ApiCtx { fonts: self.fonts.as_ref(), config_dir: Some(config_dir()), machines: &self.machines, posts: &self.posts, tools: &self.tools };
         api::execute(&mut self.doc, &ctx, method, params)
     }
 

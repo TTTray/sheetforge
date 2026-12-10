@@ -200,3 +200,59 @@ pub fn builtin_tools() -> Vec<Tool> {
 pub fn default_tool() -> Tool {
     builtin_tools().into_iter().nth(1).unwrap()
 }
+
+
+/// A saved reusable part: shapes (mm, origin at their bounding-box corner) plus a name.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct LibraryPart {
+    pub name: String,
+    pub contours: Vec<crate::geom::Contour>,
+    #[serde(default)]
+    pub notes: String,
+}
+
+impl LibraryPart {
+    pub fn from_entities(name: &str, ents: &[crate::doc::Entity]) -> LibraryPart {
+        let bb = ents.iter().fold(crate::geom::BBox::EMPTY, |b, e| b.union(&e.bbox()));
+        let xf = crate::geom::Xform::translate(-bb.min);
+        let contours = ents.iter().flat_map(|e| e.contours.iter().map(|c| c.transformed(&xf))).collect();
+        LibraryPart { name: name.to_string(), contours, notes: String::new() }
+    }
+    pub fn size(&self) -> crate::geom::V2 {
+        self.contours.iter().fold(crate::geom::BBox::EMPTY, |b, c| b.union(&c.bbox())).size()
+    }
+}
+
+pub fn parts_dir(config: &std::path::Path) -> std::path::PathBuf {
+    config.join("parts")
+}
+
+pub fn file_name_for(name: &str) -> String {
+    let s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '_' }).collect();
+    format!("{s}.sfpart")
+}
+
+pub fn load_parts(config: &std::path::Path) -> Vec<LibraryPart> {
+    let mut v: Vec<LibraryPart> = std::fs::read_dir(parts_dir(config))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|e| e.path().extension().is_some_and(|x| x == "sfpart"))
+        .filter_map(|e| std::fs::read_to_string(e.path()).ok())
+        .filter_map(|s| serde_json::from_str::<LibraryPart>(&s).ok())
+        .collect();
+    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    v
+}
+
+pub fn save_part(config: &std::path::Path, part: &LibraryPart) -> Result<std::path::PathBuf, String> {
+    let dir = parts_dir(config);
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(file_name_for(&part.name));
+    std::fs::write(&path, serde_json::to_string_pretty(part).unwrap()).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+pub fn delete_part(config: &std::path::Path, name: &str) -> Result<(), String> {
+    std::fs::remove_file(parts_dir(config).join(file_name_for(name))).map_err(|e| e.to_string())
+}

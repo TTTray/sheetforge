@@ -13,7 +13,7 @@ use sheetforge_core::{Id, Units};
 
 pub fn left_panel(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        for (t, name) in [(LeftTab::Objects, "Objects"), (LeftTab::Operations, "Operations")] {
+        for (t, name) in [(LeftTab::Objects, "Objects"), (LeftTab::Operations, "Operations"), (LeftTab::Parts, "Parts")] {
             let sel = app.left_tab == t;
             if ui.add(egui::Button::new(RichText::new(name).color(if sel { theme::ACCENT } else { theme::TEXT_DIM })).selected(sel).frame(sel)).clicked() {
                 app.left_tab = t;
@@ -24,6 +24,7 @@ pub fn left_panel(app: &mut App, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.left_tab {
         LeftTab::Objects => objects_tab(app, ui),
         LeftTab::Operations => operations_tab(app, ui),
+        LeftTab::Parts => parts_tab(app, ui),
     });
 }
 
@@ -129,6 +130,65 @@ fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
             }
         }
         rows += 1;
+    }
+}
+
+fn parts_tab(app: &mut App, ui: &mut egui::Ui) {
+    section_label(ui, "Your parts library");
+    let id = egui::Id::new("new_part_name");
+    let mut name: String = ui.ctx().data_mut(|d| d.get_temp::<String>(id)).unwrap_or_default();
+    ui.horizontal(|ui| {
+        ui.add_enabled(!app.sel.is_empty(), egui::TextEdit::singleline(&mut name).hint_text("Name for selection").desired_width(130.0));
+        if ui.add_enabled(!app.sel.is_empty() && !name.trim().is_empty(), egui::Button::new("Save")).clicked() {
+            app.save_selection_as_part(&name);
+            name.clear();
+        }
+    });
+    ui.ctx().data_mut(|d| d.insert_temp(id, name));
+    if app.sel.is_empty() {
+        ui.label(RichText::new("Select shapes to save them as a reusable part.").small().color(theme::TEXT_DIM));
+    }
+    ui.add_space(6.0);
+    let u = app.doc.units;
+    let mut insert = None;
+    let mut delete = None;
+    for (i, p) in app.lib.parts.iter().enumerate() {
+        egui::Frame::new().fill(theme::PANEL_LO).corner_radius(6).inner_margin(6).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                // Tiny thumbnail.
+                let (rect, _) = ui.allocate_exact_size(egui::vec2(40.0, 40.0), egui::Sense::hover());
+                let sz = p.size();
+                let sc = (36.0 / sz.x.max(sz.y).max(1e-6)) as f32;
+                for c in &p.contours {
+                    let pts: Vec<egui::Pos2> = c.flatten(0.5).iter().map(|q| egui::pos2(rect.min.x + 2.0 + q.x as f32 * sc, rect.max.y - 2.0 - q.y as f32 * sc)).collect();
+                    ui.painter().add(Shape::line(pts, Stroke::new(1.0, theme::ACCENT)));
+                }
+                ui.vertical(|ui| {
+                    ui.label(RichText::new(&p.name).strong());
+                    ui.label(RichText::new(format!("{} × {} {}", u.fmt(sz.x), u.fmt(sz.y), u.suffix())).small().color(theme::TEXT_DIM));
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").on_hover_text("Delete from library").clicked() {
+                        delete = Some(i);
+                    }
+                    if ui.button("Insert").clicked() {
+                        insert = Some(i);
+                    }
+                });
+            });
+        });
+        ui.add_space(3.0);
+    }
+    if app.lib.parts.is_empty() {
+        ui.label(RichText::new("No saved parts yet.").color(theme::TEXT_DIM));
+    }
+    if let Some(i) = insert {
+        app.insert_part(i);
+    }
+    if let Some(i) = delete {
+        let name = app.lib.parts[i].name.clone();
+        let _ = sheetforge_core::library::delete_part(&crate::app::config_dir(), &name);
+        app.lib.parts.remove(i);
     }
 }
 

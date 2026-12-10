@@ -205,7 +205,7 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             }
             let before = app.doc.clone();
             let fonts = app.fonts.clone();
-            let api = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), machines: &app.lib.machines, posts: &app.lib.posts, tools: &app.lib.tools };
+            let api = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), config_dir: Some(crate::app::config_dir()), machines: &app.lib.machines, posts: &app.lib.posts, tools: &app.lib.tools };
             let r = sheetforge_core::api::execute(&mut app.doc, &api, method, p);
             if app.doc != before {
                 app.undo.push(before);
