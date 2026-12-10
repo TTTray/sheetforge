@@ -1,0 +1,796 @@
+//! Side panels: object tree / operations (left), properties (right).
+
+use crate::app::{App, LeftTab, feed_edit, font_combo, len_edit};
+use crate::canvas::View;
+use crate::theme::{self, section_label};
+use egui::{RichText, Shape, Stroke};
+use sheetforge_core::cam::{CutSide, LeadKind, Operation, StartMode};
+use sheetforge_core::doc::Prim;
+use sheetforge_core::geom::{V2, Xform, v2};
+use sheetforge_core::import::GcodePreview;
+use sheetforge_core::text::Align;
+use sheetforge_core::{Id, Units};
+
+pub fn left_panel(app: &mut App, ui: &mut egui::Ui) {
+    ui.horizontal(|ui| {
+        for (t, name) in [(LeftTab::Objects, "Objects"), (LeftTab::Operations, "Operations")] {
+            let sel = app.left_tab == t;
+            if ui.add(egui::Button::new(RichText::new(name).color(if sel { theme::ACCENT } else { theme::TEXT_DIM })).selected(sel).frame(sel)).clicked() {
+                app.left_tab = t;
+            }
+        }
+    });
+    ui.separator();
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.left_tab {
+        LeftTab::Objects => objects_tab(app, ui),
+        LeftTab::Operations => operations_tab(app, ui),
+    });
+}
+
+fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
+    section_label(ui, "Layers");
+    let mut delete_layer: Option<Id> = None;
+    let nlayers = app.doc.layers.len();
+    let active = app.doc.layers.first().map(|l| l.id);
+    for i in 0..nlayers {
+        let l = app.doc.layers[i].clone();
+        let count = app.doc.entities.iter().filter(|e| e.layer == l.id).count();
+        ui.horizontal(|ui| {
+            let mut col = egui::Color32::from_rgb(l.color[0], l.color[1], l.color[2]);
+            if ui.color_edit_button_srgba(&mut col).changed() {
+                app.doc.layers[i].color = [col.r(), col.g(), col.b()];
+            }
+            let mut vis = l.visible;
+            if ui.checkbox(&mut vis, "").on_hover_text("Visible").changed() {
+                app.doc.layers[i].visible = vis;
+            }
+            let mut name = l.name.clone();
+            let r = ui.add(egui::TextEdit::singleline(&mut name).desired_width(90.0));
+            if r.changed() {
+                app.doc.layers[i].name = name;
+            }
+            ui.label(RichText::new(format!("{count}")).small().color(theme::TEXT_DIM));
+            if Some(l.id) == active {
+                ui.label(RichText::new("●").color(theme::ACCENT)).on_hover_text("Active layer (new shapes go here)");
+            } else if ui.small_button("◦").on_hover_text("Make active").clicked() {
+                let layer = app.doc.layers.remove(i);
+                app.doc.layers.insert(0, layer);
+            }
+            let mut locked = l.locked;
+            if ui.toggle_value(&mut locked, "🔒").on_hover_text("Lock").changed() {
+                app.doc.layers[i].locked = locked;
+            }
+            if nlayers > 1 && count == 0 && ui.small_button("×").clicked() {
+                delete_layer = Some(l.id);
+            }
+        });
+        if !app.sel.is_empty() && ui.small_button(format!("   Move selection → {}", l.name)).clicked() {
+            app.checkpoint();
+            for id in app.sel.clone() {
+                if let Some(e) = app.doc.entity_mut(id) {
+                    e.layer = l.id;
+                }
+            }
+        }
+    }
+    if let Some(id) = delete_layer {
+        app.doc.layers.retain(|l| l.id != id);
+    }
+    if ui.button("+ Layer").clicked() {
+        let n = app.doc.layers.len() + 1;
+        app.doc.add_layer(&format!("Layer {n}"));
+    }
+    ui.add_space(8.0);
+    section_label(ui, &format!("Shapes ({})", app.doc.entities.len()));
+    let u = app.doc.units;
+    // Grouped listing: groups first, then loose.
+    let mut shown_groups: Vec<Id> = vec![];
+    let entities: Vec<(Id, Option<Id>, String, String)> = app
+        .doc
+        .entities
+        .iter()
+        .map(|e| {
+            let bb = e.bbox();
+            (e.id, e.group, e.kind_name(), format!("{}×{}", u.fmt(bb.w()), u.fmt(bb.h())))
+        })
+        .collect();
+    let max_rows = 400;
+    let mut rows = 0;
+    for (id, group, kind, size) in &entities {
+        if rows > max_rows {
+            ui.label(RichText::new(format!("… {} more", entities.len() - rows)).color(theme::TEXT_DIM));
+            break;
+        }
+        if let Some(g) = group {
+            if shown_groups.contains(g) {
+                continue;
+            }
+            shown_groups.push(*g);
+            let members: Vec<Id> = entities.iter().filter(|x| x.1 == Some(*g)).map(|x| x.0).collect();
+            let name = app.doc.groups.iter().find(|x| x.id == *g).map(|x| x.name.clone()).unwrap_or_else(|| "Group".into());
+            let all_sel = members.iter().all(|m| app.sel.contains(m));
+            let r = ui.selectable_label(all_sel, format!("▣ {name}  ({} shapes)", members.len()));
+            if r.clicked() {
+                app.sel = members;
+            }
+            rows += 1;
+            continue;
+        }
+        let sel = app.sel.contains(id);
+        if ui.selectable_label(sel, format!("{kind}  {}", RichText::new(size).text())).clicked() {
+            if ui.input(|i| i.modifiers.shift || i.modifiers.command) {
+                if sel {
+                    app.sel.retain(|x| x != id);
+                } else {
+                    app.sel.push(*id);
+                }
+            } else {
+                app.sel = vec![*id];
+            }
+        }
+        rows += 1;
+    }
+}
+
+fn operations_tab(app: &mut App, ui: &mut egui::Ui) {
+    section_label(ui, "Cut operations (run top to bottom)");
+    let mut swap: Option<(usize, usize)> = None;
+    let mut remove: Option<usize> = None;
+    let n = app.doc.operations.len();
+    for i in 0..n {
+        let op = &mut app.doc.operations[i];
+        let sel = app.selected_op == Some(i);
+        egui::Frame::new()
+            .fill(if sel { theme::PANEL_HI } else { theme::PANEL_LO })
+            .corner_radius(6)
+            .inner_margin(6)
+            .stroke(Stroke::new(1.0, if sel { theme::ACCENT_DIM } else { theme::BORDER }))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut op.enabled, "");
+                    let r = ui.selectable_label(sel, RichText::new(&op.name).strong());
+                    if r.clicked() {
+                        app.selected_op = Some(i);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("×").on_hover_text("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                        if i + 1 < n && ui.small_button("↓").clicked() {
+                            swap = Some((i, i + 1));
+                        }
+                        if i > 0 && ui.small_button("↑").clicked() {
+                            swap = Some((i, i - 1));
+                        }
+                    });
+                });
+                let u = app.doc.units;
+                ui.label(
+                    RichText::new(format!(
+                        "{:?} · kerf {} · {} {} · {}A",
+                        op.side,
+                        u.fmt(op.tool.kerf),
+                        (u.from_mm(op.tool.feed)).round(),
+                        u.feed_suffix(),
+                        op.tool.amps
+                    ))
+                    .small()
+                    .color(theme::TEXT_DIM),
+                );
+            });
+        ui.add_space(3.0);
+    }
+    if let Some((a, b)) = swap {
+        app.doc.operations.swap(a, b);
+        app.selected_op = Some(b);
+    }
+    if let Some(i) = remove {
+        app.checkpoint();
+        app.doc.operations.remove(i);
+        app.selected_op = None;
+    }
+    ui.horizontal(|ui| {
+        if ui.button("+ Cut").clicked() {
+            app.doc.operations.push(Operation::default());
+            app.selected_op = Some(app.doc.operations.len() - 1);
+        }
+        if ui.button("+ Etch / mark").clicked() {
+            let mut op = Operation { name: "Etch".into(), side: CutSide::OnLine, ..Default::default() };
+            if let Some(t) = app.lib.tools.iter().find(|t| t.name.starts_with("Etch")) {
+                op.tool = t.clone();
+            }
+            op.lead_in.kind = LeadKind::None;
+            op.lead_out.kind = LeadKind::None;
+            op.overcut = 0.0;
+            app.doc.operations.insert(0, op);
+            app.selected_op = Some(0);
+        }
+    });
+    ui.add_space(6.0);
+    ui.label(RichText::new("Tip: put etch/mark operations on their own layer and first in the list, so marking happens before parts fall free.").small().color(theme::TEXT_DIM));
+}
+
+pub fn right_panel(app: &mut App, ui: &mut egui::Ui) {
+    egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+        if app.left_tab == LeftTab::Operations
+            && let Some(i) = app.selected_op
+            && i < app.doc.operations.len()
+        {
+            let before = app.doc.clone();
+            operation_editor(app, ui, i);
+            if app.doc != before {
+                app.checkpoint_coalesce(&format!("op{i}"), before);
+            }
+            return;
+        }
+        let before = app.doc.clone();
+        if app.sel.is_empty() {
+            document_props(app, ui);
+        } else {
+            selection_props(app, ui);
+        }
+        if app.doc != before {
+            app.checkpoint_coalesce("props", before);
+        }
+    });
+}
+
+fn document_props(app: &mut App, ui: &mut egui::Ui) {
+    let u = app.doc.units;
+    ui.heading("Sheet & machine");
+    ui.add_space(4.0);
+    egui::Grid::new("docprops").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        ui.label("Machine");
+        let cur = app.doc.machine.clone();
+        egui::ComboBox::from_id_salt("machine").width(170.0).selected_text(&cur).show_ui(ui, |ui| {
+            for m in &app.lib.machines {
+                ui.selectable_value(&mut app.doc.machine, m.name.clone(), &m.name);
+            }
+        });
+        ui.end_row();
+        ui.label("Post");
+        let m = app.machine();
+        ui.label(RichText::new(&m.post).color(theme::TEXT_DIM));
+        ui.end_row();
+        ui.label("Sheet W");
+        len_edit(ui, "", &mut app.doc.sheet.w, u);
+        ui.end_row();
+        ui.label("Sheet H");
+        len_edit(ui, "", &mut app.doc.sheet.h, u);
+        ui.end_row();
+        ui.label("Material");
+        egui::ComboBox::from_id_salt("material").selected_text(&app.doc.sheet.material).show_ui(ui, |ui| {
+            for m in ["Mild steel", "Stainless", "Aluminum", "Brass", "Copper", "Galvanized"] {
+                ui.selectable_value(&mut app.doc.sheet.material, m.to_string(), m);
+            }
+        });
+        ui.end_row();
+        ui.label("Thickness");
+        len_edit(ui, "", &mut app.doc.sheet.thickness, u);
+        ui.end_row();
+    });
+    ui.horizontal(|ui| {
+        for (name, w, h) in [("2×2'", 24.0, 24.0), ("4×4'", 48.0, 48.0), ("4×8'", 48.0, 96.0), ("Bed", 0.0, 0.0)] {
+            if ui.small_button(name).clicked() {
+                if w == 0.0 {
+                    let m = app.machine();
+                    app.doc.sheet.w = m.bed_w;
+                    app.doc.sheet.h = m.bed_h;
+                } else {
+                    app.doc.sheet.w = w * 25.4;
+                    app.doc.sheet.h = h * 25.4;
+                }
+            }
+        }
+    });
+    ui.horizontal(|ui| {
+        for (name, t) in [("16ga", 0.0598), ("14ga", 0.0747), ("11ga", 0.1196), ("3/16", 0.1875), ("1/4", 0.25), ("3/8", 0.375)] {
+            if ui.small_button(name).clicked() {
+                app.doc.sheet.thickness = t * 25.4;
+            }
+        }
+    });
+    // Weight & cost estimate.
+    let area_mm2: f64 = app.doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| c.closed).map(|c| c.area()).sum::<f64>().abs();
+    let density = match app.doc.sheet.material.as_str() {
+        "Aluminum" => 2.70,
+        "Brass" => 8.5,
+        "Copper" => 8.96,
+        "Stainless" => 8.0,
+        _ => 7.85,
+    }; // g/cm³
+    ui.add_space(8.0);
+    section_label(ui, "Job summary");
+    let sheet_kg = app.doc.sheet.w * app.doc.sheet.h * app.doc.sheet.thickness * 1e-3 * density / 1000.0;
+    ui.label(format!("Sheet weight ≈ {:.1} lb ({:.1} kg)", sheet_kg * 2.2046, sheet_kg));
+    let _ = area_mm2;
+    if let Some(tp) = &app.toolpath {
+        let m = app.machine();
+        let st = tp.stats(&app.doc, m.rapid, m.ihs_time);
+        ui.label(format!("{} cuts · {} pierces", tp.cuts.len(), st.pierces));
+        ui.label(format!("Cut length {} {} · rapids {} {}", u.fmt(st.cut_length), u.suffix(), u.fmt(st.rapid_length), u.suffix()));
+        ui.label(format!("Estimated time {}", sheetforge_core::util::fmt_duration(st.seconds)));
+        ui.label(RichText::new(format!("≈ {:.1} consumable pierces used (electrode/tip life ~300 pierces)", st.pierces as f64)).small().color(theme::TEXT_DIM));
+        for w in &tp.warnings {
+            ui.label(RichText::new(format!("⚠ {w}")).color(theme::WARN).small());
+        }
+    }
+    ui.add_space(8.0);
+    section_label(ui, "Getting started");
+    ui.label(RichText::new("1. Import a DXF/SVG/image or draw shapes\n2. Check the Operations tab (kerf, speed, leads)\n3. Cut (CAM) ▸ Simulate, then Save .nc\n4. Load the .nc in FireControl").color(theme::TEXT_DIM));
+}
+
+fn selection_props(app: &mut App, ui: &mut egui::Ui) {
+    let u = app.doc.units;
+    let n = app.sel.len();
+    let bb = app.doc.bbox_of(&app.sel);
+    ui.heading(if n == 1 { app.doc.entity(app.sel[0]).map(|e| e.kind_name()).unwrap_or_default() } else { format!("{n} objects") });
+    ui.add_space(4.0);
+    section_label(ui, "Position & size");
+    let mut x = bb.min.x;
+    let mut y = bb.min.y;
+    let mut w = bb.w();
+    let mut h = bb.h();
+    let lock = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::new("lock_aspect"), || true));
+    let mut lock_v = lock;
+    let mut xf: Option<Xform> = None;
+    egui::Grid::new("selxf").num_columns(4).spacing([6.0, 6.0]).show(ui, |ui| {
+        ui.label("X");
+        if len_edit(ui, "", &mut x, u).changed() {
+            xf = Some(Xform::translate(v2(x - bb.min.x, 0.0)));
+        }
+        ui.label("Y");
+        if len_edit(ui, "", &mut y, u).changed() {
+            xf = Some(Xform::translate(v2(0.0, y - bb.min.y)));
+        }
+        ui.end_row();
+        ui.label("W");
+        if len_edit(ui, "", &mut w, u).changed() && bb.w() > 1e-9 && w > 1e-6 {
+            let sx = w / bb.w();
+            let sy = if lock_v { sx } else { 1.0 };
+            xf = Some(Xform::about(bb.min, Xform::scale(sx, sy)));
+        }
+        ui.label("H");
+        if len_edit(ui, "", &mut h, u).changed() && bb.h() > 1e-9 && h > 1e-6 {
+            let sy = h / bb.h();
+            let sx = if lock_v { sy } else { 1.0 };
+            xf = Some(Xform::about(bb.min, Xform::scale(sx, sy)));
+        }
+        ui.end_row();
+    });
+    if ui.checkbox(&mut lock_v, "Lock aspect ratio").changed() {
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("lock_aspect"), lock_v));
+    }
+    ui.horizontal(|ui| {
+        ui.label("Rotate");
+        let mut ang: f64 = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::new("rot_amt"), || 15.0));
+        if ui.add(egui::DragValue::new(&mut ang).speed(1.0).suffix("°")).changed() {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("rot_amt"), ang));
+        }
+        if ui.button("⟲").on_hover_text("Rotate CCW").clicked() {
+            xf = Some(Xform::about(bb.center(), Xform::rotate(ang.to_radians())));
+        }
+        if ui.button("⟳").on_hover_text("Rotate CW").clicked() {
+            xf = Some(Xform::about(bb.center(), Xform::rotate(-ang.to_radians())));
+        }
+    });
+    ui.horizontal(|ui| {
+        ui.label("Scale");
+        let mut pct: f64 = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::new("scale_amt"), || 100.0));
+        if ui.add(egui::DragValue::new(&mut pct).speed(1.0).range(0.1..=10000.0).suffix(" %")).changed() {
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::new("scale_amt"), pct));
+        }
+        if ui.button("Apply").clicked() {
+            let s = pct / 100.0;
+            xf = Some(Xform::about(bb.center(), Xform::scale(s, s)));
+        }
+    });
+    if let Some(xf) = xf {
+        let ids = app.sel.clone();
+        app.doc.transform_entities(&ids, &xf, app.fonts.as_deref());
+    }
+
+    // Parametric editing.
+    if n == 1 {
+        let id = app.sel[0];
+        let fonts = app.fonts.clone();
+        if let Some(e) = app.doc.entity_mut(id)
+            && let Some(prim) = e.prim.clone()
+        {
+            ui.add_space(6.0);
+            section_label(ui, "Shape");
+            let mut p = prim.clone();
+            prim_editor(ui, &mut p, u, fonts.as_deref());
+            if p != prim {
+                let cs = p.build(fonts.as_deref());
+                if !cs.is_empty() {
+                    e.contours = cs;
+                    e.prim = Some(p);
+                }
+            }
+        }
+    }
+    ui.add_space(6.0);
+    section_label(ui, "Info");
+    let (mut closed, mut open, mut verts) = (0, 0, 0);
+    let mut area = 0.0;
+    let mut perim = 0.0;
+    for e in app.doc.entities.iter().filter(|e| app.sel.contains(&e.id)) {
+        for c in &e.contours {
+            if c.closed {
+                closed += 1;
+                area += c.area();
+            } else {
+                open += 1;
+            }
+            verts += c.verts.len();
+            perim += c.length();
+        }
+    }
+    ui.label(format!("{closed} closed, {open} open paths · {verts} vertices"));
+    ui.label(format!("Cut length {} {}", u.fmt(perim), u.suffix()));
+    let a = area.abs() / u.scale() / u.scale();
+    ui.label(format!("Net area {:.3} {}²", a, u.suffix()));
+    if open > 0 {
+        ui.label(RichText::new("Open paths are cut on the line. Use Modify ▸ Join to close gaps.").small().color(theme::WARN));
+    }
+    ui.add_space(6.0);
+    ui.horizontal_wrapped(|ui| {
+        if ui.button("Duplicate").clicked() {
+            app.duplicate_selection();
+        }
+        if ui.button("Delete").clicked() {
+            app.delete_selection();
+        }
+        if ui.button("Group").clicked() {
+            app.group_selection();
+        }
+        if ui.button("Ungroup").clicked() {
+            app.ungroup_selection();
+        }
+        if ui.button("Explode").clicked() {
+            app.explode_selection();
+        }
+    });
+}
+
+fn angle_edit(ui: &mut egui::Ui, label: &str, rad: &mut f64) {
+    ui.label(label);
+    let mut d = rad.to_degrees();
+    if ui.add(egui::DragValue::new(&mut d).speed(1.0).suffix("°")).changed() {
+        *rad = d.to_radians();
+    }
+}
+
+fn point_edit(ui: &mut egui::Ui, label: &str, p: &mut V2, u: Units) {
+    ui.label(label);
+    ui.horizontal(|ui| {
+        len_edit(ui, "", &mut p.x, u);
+        len_edit(ui, "", &mut p.y, u);
+    });
+}
+
+fn prim_editor(ui: &mut egui::Ui, p: &mut Prim, u: Units, fonts: Option<&sheetforge_core::text::FontLib>) {
+    egui::Grid::new("prim").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+        match p {
+            Prim::Line { a, b } => {
+                point_edit(ui, "Start", a, u);
+                ui.end_row();
+                point_edit(ui, "End", b, u);
+                ui.end_row();
+            }
+            Prim::Rect { a, b, radius } => {
+                point_edit(ui, "Corner", a, u);
+                ui.end_row();
+                let mut w = b.x - a.x;
+                let mut h = b.y - a.y;
+                ui.label("Width");
+                if len_edit(ui, "", &mut w, u).changed() {
+                    b.x = a.x + w.max(0.001);
+                }
+                ui.end_row();
+                ui.label("Height");
+                if len_edit(ui, "", &mut h, u).changed() {
+                    b.y = a.y + h.max(0.001);
+                }
+                ui.end_row();
+                ui.label("Corner radius");
+                len_edit(ui, "", radius, u);
+                ui.end_row();
+            }
+            Prim::Circle { c, r } => {
+                point_edit(ui, "Centre", c, u);
+                ui.end_row();
+                let mut d = *r * 2.0;
+                ui.label("Diameter");
+                if len_edit(ui, "", &mut d, u).changed() {
+                    *r = (d / 2.0).max(0.001);
+                }
+                ui.end_row();
+            }
+            Prim::Arc { c, r, start, sweep } => {
+                point_edit(ui, "Centre", c, u);
+                ui.end_row();
+                ui.label("Radius");
+                len_edit(ui, "", r, u);
+                ui.end_row();
+                angle_edit(ui, "Start", start);
+                ui.end_row();
+                angle_edit(ui, "Sweep", sweep);
+                ui.end_row();
+            }
+            Prim::Polygon { c, r, sides, rot } => {
+                point_edit(ui, "Centre", c, u);
+                ui.end_row();
+                ui.label("Radius");
+                len_edit(ui, "", r, u);
+                ui.end_row();
+                ui.label("Sides");
+                ui.add(egui::DragValue::new(sides).range(3..=128));
+                ui.end_row();
+                angle_edit(ui, "Rotation", rot);
+                ui.end_row();
+            }
+            Prim::Star { c, r_out, r_in, points, rot } => {
+                point_edit(ui, "Centre", c, u);
+                ui.end_row();
+                ui.label("Outer R");
+                len_edit(ui, "", r_out, u);
+                ui.end_row();
+                ui.label("Inner R");
+                len_edit(ui, "", r_in, u);
+                ui.end_row();
+                ui.label("Points");
+                ui.add(egui::DragValue::new(points).range(2..=128));
+                ui.end_row();
+                angle_edit(ui, "Rotation", rot);
+                ui.end_row();
+            }
+            Prim::Slot { a, b, r } => {
+                point_edit(ui, "End A", a, u);
+                ui.end_row();
+                point_edit(ui, "End B", b, u);
+                ui.end_row();
+                let mut w = *r * 2.0;
+                ui.label("Width");
+                if len_edit(ui, "", &mut w, u).changed() {
+                    *r = (w / 2.0).max(0.001);
+                }
+                ui.end_row();
+            }
+            Prim::Ellipse { c, rx, ry, rot } => {
+                point_edit(ui, "Centre", c, u);
+                ui.end_row();
+                ui.label("Radius X");
+                len_edit(ui, "", rx, u);
+                ui.end_row();
+                ui.label("Radius Y");
+                len_edit(ui, "", ry, u);
+                ui.end_row();
+                angle_edit(ui, "Rotation", rot);
+                ui.end_row();
+            }
+            Prim::Text(t) => {
+                ui.label("Text");
+                ui.add(egui::TextEdit::multiline(&mut t.text).desired_rows(2).desired_width(170.0));
+                ui.end_row();
+                ui.label("Font");
+                if let Some(f) = fonts {
+                    font_combo(ui, "prim_font", &mut t.family, f);
+                } else {
+                    ui.label("loading…");
+                }
+                ui.end_row();
+                ui.label("Cap height");
+                len_edit(ui, "", &mut t.size, u);
+                ui.end_row();
+                ui.label("Style");
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut t.bold, "Bold");
+                    ui.checkbox(&mut t.italic, "Italic");
+                });
+                ui.end_row();
+                ui.label("Spacing");
+                len_edit(ui, "", &mut t.spacing, u);
+                ui.end_row();
+                ui.label("Line spacing");
+                ui.add(egui::DragValue::new(&mut t.line_spacing).speed(0.01).range(0.5..=3.0));
+                ui.end_row();
+                ui.label("Align");
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut t.align, Align::Left, "Left");
+                    ui.selectable_value(&mut t.align, Align::Center, "Center");
+                    ui.selectable_value(&mut t.align, Align::Right, "Right");
+                });
+                ui.end_row();
+                point_edit(ui, "Position", &mut t.pos, u);
+                ui.end_row();
+                angle_edit(ui, "Rotation", &mut t.rotation);
+                ui.end_row();
+            }
+        }
+    });
+}
+
+fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
+    let u = app.doc.units;
+    let layers: Vec<(Id, String)> = app.doc.layers.iter().map(|l| (l.id, l.name.clone())).collect();
+    let tools = app.lib.tools.clone();
+    let op = &mut app.doc.operations[i];
+    ui.heading("Operation");
+    ui.add_space(4.0);
+    egui::Grid::new("op").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        ui.label("Name");
+        ui.text_edit_singleline(&mut op.name);
+        ui.end_row();
+        ui.label("Layers");
+        ui.vertical(|ui| {
+            let mut all = op.layers.is_empty();
+            if ui.checkbox(&mut all, "All layers").changed() && all {
+                op.layers.clear();
+            }
+            if !all || !op.layers.is_empty() {
+                for (id, name) in &layers {
+                    let mut on = op.layers.contains(id);
+                    if ui.checkbox(&mut on, name).changed() {
+                        if on {
+                            op.layers.push(*id);
+                        } else {
+                            op.layers.retain(|x| x != id);
+                        }
+                    }
+                }
+            } else if ui.small_button("Pick layers…").clicked()
+                && let Some((id, _)) = layers.first()
+            {
+                op.layers.push(*id);
+            }
+        });
+        ui.end_row();
+        ui.label("Cut side");
+        egui::ComboBox::from_id_salt("side").selected_text(match op.side {
+            CutSide::Auto => "Auto (outside parts, inside holes)",
+            CutSide::Outside => "Outside",
+            CutSide::Inside => "Inside",
+            CutSide::OnLine => "On the line",
+        }).width(200.0).show_ui(ui, |ui| {
+            ui.selectable_value(&mut op.side, CutSide::Auto, "Auto (outside parts, inside holes)");
+            ui.selectable_value(&mut op.side, CutSide::Outside, "Outside");
+            ui.selectable_value(&mut op.side, CutSide::Inside, "Inside");
+            ui.selectable_value(&mut op.side, CutSide::OnLine, "On the line (etch / no kerf)");
+        });
+        ui.end_row();
+    });
+    ui.add_space(6.0);
+    section_label(ui, "Cut chart");
+    egui::ComboBox::from_id_salt("preset").width(260.0).selected_text(&op.tool.name).show_ui(ui, |ui| {
+        for t in &tools {
+            if ui.selectable_label(op.tool.name == t.name, &t.name).clicked() {
+                op.tool = t.clone();
+            }
+        }
+    });
+    egui::Grid::new("tool").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        let t = &mut op.tool;
+        ui.label("Amps");
+        ui.add(egui::DragValue::new(&mut t.amps).range(0.0..=400.0).suffix(" A"));
+        ui.end_row();
+        ui.label("Kerf width");
+        len_edit(ui, "", &mut t.kerf, u);
+        ui.end_row();
+        ui.label("Feed rate");
+        feed_edit(ui, &mut t.feed, u);
+        ui.end_row();
+        ui.label("THC");
+        ui.checkbox(&mut t.thc, "Torch height control (H1/H0)");
+        ui.end_row();
+        ui.label("IHS");
+        ui.checkbox(&mut t.ihs, "Touch off before each pierce");
+        ui.end_row();
+        ui.label("Pierce height");
+        len_edit(ui, "", &mut t.pierce_height, u);
+        ui.end_row();
+        ui.label("Pierce delay");
+        ui.add(egui::DragValue::new(&mut t.pierce_delay).range(0.0..=10.0).speed(0.01).suffix(" s"));
+        ui.end_row();
+        ui.label("Cut height");
+        len_edit(ui, "", &mut t.cut_height, u);
+        ui.end_row();
+        ui.label("Plunge rate");
+        feed_edit(ui, &mut t.plunge_rate, u);
+        ui.end_row();
+        ui.label("End delay");
+        ui.add(egui::DragValue::new(&mut t.end_delay).range(0.0..=10.0).speed(0.01).suffix(" s"));
+        ui.end_row();
+    });
+    if !op.tool.notes.is_empty() {
+        ui.label(RichText::new(&op.tool.notes).small().color(theme::TEXT_DIM));
+    }
+    if ui.small_button("Save as new cut chart entry").clicked() {
+        let mut t = op.tool.clone();
+        t.name = format!("{} (custom)", t.name);
+        app.lib.tools.push(t);
+        let _ = app.lib.save();
+        return;
+    }
+    ui.add_space(6.0);
+    section_label(ui, "Leads");
+    egui::Grid::new("leads").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        for (name, lead) in [("Lead-in", &mut op.lead_in), ("Lead-out", &mut op.lead_out)] {
+            ui.label(name);
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut lead.kind, LeadKind::None, "None");
+                ui.selectable_value(&mut lead.kind, LeadKind::Line, "Line");
+                ui.selectable_value(&mut lead.kind, LeadKind::Arc, "Arc");
+            });
+            ui.end_row();
+            if lead.kind != LeadKind::None {
+                ui.label(if lead.kind == LeadKind::Arc { "  radius" } else { "  length" });
+                len_edit(ui, "", &mut lead.length, u);
+                ui.end_row();
+                ui.label(if lead.kind == LeadKind::Arc { "  sweep" } else { "  angle" });
+                ui.add(egui::DragValue::new(&mut lead.angle).range(5.0..=180.0).suffix("°"));
+                ui.end_row();
+            }
+        }
+        ui.label("Overcut");
+        len_edit(ui, "", &mut op.overcut, u);
+        ui.end_row();
+        ui.label("Start point");
+        egui::ComboBox::from_id_salt("start").selected_text(format!("{:?}", op.start)).show_ui(ui, |ui| {
+            ui.selectable_value(&mut op.start, StartMode::Auto, "Auto (corner, else nearest)");
+            ui.selectable_value(&mut op.start, StartMode::Corner, "Corner");
+            ui.selectable_value(&mut op.start, StartMode::Nearest, "Nearest");
+            ui.selectable_value(&mut op.start, StartMode::LongestEdge, "Longest edge");
+        });
+        ui.end_row();
+        ui.label("Direction");
+        ui.checkbox(&mut op.reverse, "Reverse (CCW-swirl torch)");
+        ui.end_row();
+    });
+    ui.add_space(6.0);
+    section_label(ui, "Small holes");
+    egui::Grid::new("holes").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+        let h = &mut op.hole;
+        ui.label("Enabled");
+        ui.checkbox(&mut h.enabled, "Special handling");
+        ui.end_row();
+        ui.label("Up to size");
+        len_edit(ui, "", &mut h.max_size, u);
+        ui.end_row();
+        ui.label("Feed");
+        ui.add(egui::DragValue::new(&mut h.feed_pct).range(10.0..=100.0).suffix(" %"));
+        ui.end_row();
+        ui.label("THC");
+        ui.checkbox(&mut h.thc_off, "Off in small holes");
+        ui.end_row();
+        ui.label("Pierce");
+        ui.checkbox(&mut h.center_pierce, "In the centre of round holes");
+        ui.end_row();
+    });
+    let t = op.tool.thc;
+    let ihs = op.tool.ihs;
+    let m = app.machine();
+    if t && !m.has_thc {
+        ui.label(RichText::new("⚠ THC is on but this machine profile has no THC.").color(theme::WARN));
+    }
+    if ihs && !m.has_z {
+        ui.label(RichText::new("⚠ IHS is on but this machine has no Z axis.").color(theme::WARN));
+    }
+}
+
+pub fn draw_gcode_preview(view: &View, p: &egui::Painter, g: &GcodePreview) {
+    for (rapid, pts) in &g.paths {
+        let sp: Vec<egui::Pos2> = pts.iter().map(|q| view.w2s(*q)).collect();
+        if *rapid {
+            for w in sp.windows(2) {
+                p.add(Shape::dashed_line(&[w[0], w[1]], Stroke::new(1.0, theme::RAPID), 4.0, 4.0));
+            }
+        } else {
+            p.add(Shape::line(sp, Stroke::new(1.5, theme::PURPLE)));
+        }
+    }
+    for q in &g.pierces {
+        p.circle_stroke(view.w2s(*q), 3.0, Stroke::new(1.0, theme::PIERCE));
+    }
+}

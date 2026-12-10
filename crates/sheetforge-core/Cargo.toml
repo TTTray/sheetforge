@@ -1,0 +1,17 @@
+[package]
+name = "sheetforge-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+toml.workspace = true
+cavalier_contours = "0.9"
+dxf = "0.6"
+usvg = { version = "0.51", features = ["fontdb"] }
+ttf-parser = "0.25"
+fontdb = "0.24"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+vtracer = "1.0"

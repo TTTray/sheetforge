@@ -1,0 +1,326 @@
+//! Vector icons painted directly with egui shapes (no image assets, crisp at any scale).
+
+use egui::{Color32, Painter, Pos2, Rect, Shape, Stroke, pos2, vec2};
+use std::f32::consts::{PI, TAU};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Icon {
+    Select,
+    Pan,
+    Line,
+    Polyline,
+    Rect,
+    Circle,
+    Arc,
+    Polygon,
+    Star,
+    Slot,
+    Ellipse,
+    Text,
+    Measure,
+    New,
+    Open,
+    Save,
+    Import,
+    Image,
+    Undo,
+    Redo,
+    Move,
+    Rotate,
+    Mirror,
+    Array,
+    Offset,
+    Union,
+    Subtract,
+    Intersect,
+    Toolpath,
+    Play,
+    Pause,
+    Gcode,
+    Nest,
+    Gear,
+    Check,
+    Fit,
+    Machine,
+    Bridge,
+    Explode,
+    Join,
+}
+
+pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
+    let s = Stroke::new(1.6, c);
+    let thin = Stroke::new(1.2, c);
+    let m = r.shrink(r.width() * 0.16);
+    let ctr = m.center();
+    let w = m.width();
+    let at = |x: f32, y: f32| pos2(m.min.x + x * w, m.min.y + y * w);
+    let circle_pts = |c: Pos2, rad: f32, a0: f32, a1: f32, n: usize| -> Vec<Pos2> {
+        (0..=n).map(|i| {
+            let a = a0 + (a1 - a0) * i as f32 / n as f32;
+            c + vec2(a.cos(), -a.sin()) * rad
+        }).collect()
+    };
+    match icon {
+        Icon::Select => {
+            let pts = vec![at(0.2, 0.05), at(0.2, 0.85), at(0.42, 0.65), at(0.58, 0.98), at(0.7, 0.92), at(0.55, 0.6), at(0.85, 0.6)];
+            p.add(Shape::convex_polygon(pts.clone(), c.gamma_multiply(0.25), Stroke::NONE));
+            p.add(Shape::closed_line(pts, thin));
+        }
+        Icon::Pan => {
+            p.line_segment([at(0.5, 0.05), at(0.5, 0.95)], s);
+            p.line_segment([at(0.05, 0.5), at(0.95, 0.5)], s);
+            for (a, b, d) in [((0.5, 0.05), (0.38, 0.18), (0.62, 0.18)), ((0.5, 0.95), (0.38, 0.82), (0.62, 0.82)), ((0.05, 0.5), (0.18, 0.38), (0.18, 0.62)), ((0.95, 0.5), (0.82, 0.38), (0.82, 0.62))] {
+                p.line_segment([at(a.0, a.1), at(b.0, b.1)], s);
+                p.line_segment([at(a.0, a.1), at(d.0, d.1)], s);
+            }
+        }
+        Icon::Line => {
+            p.line_segment([at(0.1, 0.9), at(0.9, 0.1)], s);
+            p.circle_filled(at(0.1, 0.9), 2.2, c);
+            p.circle_filled(at(0.9, 0.1), 2.2, c);
+        }
+        Icon::Polyline => {
+            let pts = vec![at(0.05, 0.85), at(0.3, 0.2), at(0.6, 0.7), at(0.95, 0.15)];
+            for q in &pts {
+                p.circle_filled(*q, 1.8, c);
+            }
+            p.add(Shape::line(pts, s));
+        }
+        Icon::Rect => {
+            p.rect_stroke(Rect::from_min_max(at(0.05, 0.2), at(0.95, 0.8)), 1.0, s, egui::StrokeKind::Middle);
+        }
+        Icon::Circle => {
+            p.circle_stroke(ctr, w * 0.45, s);
+            p.circle_filled(ctr, 1.6, c);
+        }
+        Icon::Arc => {
+            p.add(Shape::line(circle_pts(at(0.5, 0.75), w * 0.45, 0.0, PI, 20), s));
+            p.circle_filled(at(0.5, 0.75), 1.6, c);
+        }
+        Icon::Polygon => {
+            let pts: Vec<Pos2> = (0..6).map(|i| ctr + vec2((i as f32 * TAU / 6.0).cos(), (i as f32 * TAU / 6.0).sin()) * w * 0.47).collect();
+            p.add(Shape::closed_line(pts, s));
+        }
+        Icon::Star => {
+            let pts: Vec<Pos2> = (0..10)
+                .map(|i| {
+                    let a = -PI / 2.0 + i as f32 * TAU / 10.0;
+                    let rr = if i % 2 == 0 { 0.5 } else { 0.22 };
+                    ctr + vec2(a.cos(), a.sin()) * w * rr
+                })
+                .collect();
+            p.add(Shape::closed_line(pts, s));
+        }
+        Icon::Slot => {
+            let mut pts = circle_pts(at(0.28, 0.5), w * 0.22, PI / 2.0, 1.5 * PI, 12);
+            pts.extend(circle_pts(at(0.72, 0.5), w * 0.22, -PI / 2.0, PI / 2.0, 12));
+            p.add(Shape::closed_line(pts, s));
+        }
+        Icon::Ellipse => {
+            let pts: Vec<Pos2> = (0..40).map(|i| {
+                let a = i as f32 * TAU / 40.0;
+                ctr + vec2(a.cos() * w * 0.48, a.sin() * w * 0.3)
+            }).collect();
+            p.add(Shape::closed_line(pts, s));
+        }
+        Icon::Text => {
+            p.line_segment([at(0.12, 0.12), at(0.88, 0.12)], Stroke::new(2.4, c));
+            p.line_segment([at(0.5, 0.12), at(0.5, 0.92)], Stroke::new(2.4, c));
+        }
+        Icon::Measure => {
+            let a = at(0.05, 0.7);
+            let b = at(0.95, 0.3);
+            p.line_segment([a, b], s);
+            let n = (b - a).normalized().rot90() * w * 0.12;
+            p.line_segment([a - n, a + n], s);
+            p.line_segment([b - n, b + n], s);
+        }
+        Icon::New => {
+            let pts = vec![at(0.2, 0.05), at(0.62, 0.05), at(0.82, 0.25), at(0.82, 0.95), at(0.2, 0.95)];
+            p.add(Shape::closed_line(pts, s));
+            p.line_segment([at(0.62, 0.05), at(0.62, 0.25)], thin);
+            p.line_segment([at(0.62, 0.25), at(0.82, 0.25)], thin);
+        }
+        Icon::Open => {
+            let pts = vec![at(0.05, 0.2), at(0.38, 0.2), at(0.48, 0.32), at(0.95, 0.32), at(0.95, 0.88), at(0.05, 0.88)];
+            p.add(Shape::closed_line(pts, s));
+        }
+        Icon::Save => {
+            p.rect_stroke(Rect::from_min_max(at(0.08, 0.08), at(0.92, 0.92)), 2.0, s, egui::StrokeKind::Middle);
+            p.rect_stroke(Rect::from_min_max(at(0.28, 0.08), at(0.72, 0.36)), 0.0, thin, egui::StrokeKind::Middle);
+            p.rect_stroke(Rect::from_min_max(at(0.22, 0.56), at(0.78, 0.92)), 0.0, thin, egui::StrokeKind::Middle);
+        }
+        Icon::Import => {
+            p.line_segment([at(0.5, 0.05), at(0.5, 0.62)], s);
+            p.line_segment([at(0.3, 0.42), at(0.5, 0.62)], s);
+            p.line_segment([at(0.7, 0.42), at(0.5, 0.62)], s);
+            p.add(Shape::line(vec![at(0.08, 0.6), at(0.08, 0.92), at(0.92, 0.92), at(0.92, 0.6)], s));
+        }
+        Icon::Image => {
+            p.rect_stroke(Rect::from_min_max(at(0.05, 0.12), at(0.95, 0.88)), 2.0, s, egui::StrokeKind::Middle);
+            p.add(Shape::line(vec![at(0.1, 0.82), at(0.38, 0.45), at(0.58, 0.68), at(0.72, 0.52), at(0.9, 0.82)], thin));
+            p.circle_stroke(at(0.72, 0.32), w * 0.08, thin);
+        }
+        Icon::Undo | Icon::Redo => {
+            let flip = if icon == Icon::Redo { -1.0 } else { 1.0 };
+            let f = |x: f32, y: f32| at(0.5 + (x - 0.5) * flip, y);
+            let pts: Vec<Pos2> = circle_pts(at(0.5, 0.58), w * 0.34, PI * 0.95, -PI * 0.15, 16)
+                .into_iter()
+                .map(|q| pos2(ctr.x + (q.x - ctr.x) * flip, q.y))
+                .collect();
+            p.add(Shape::line(pts, s));
+            p.line_segment([f(0.16, 0.55), f(0.06, 0.32)], s);
+            p.line_segment([f(0.16, 0.55), f(0.38, 0.48)], s);
+        }
+        Icon::Move => {
+            paint(p, r, Icon::Pan, c);
+        }
+        Icon::Rotate => {
+            p.add(Shape::line(circle_pts(ctr, w * 0.4, PI * 0.6, PI * 2.2, 24), s));
+            let tip = ctr + vec2((PI * 0.6).cos(), -(PI * 0.6).sin()) * w * 0.4;
+            p.line_segment([tip, tip + vec2(w * 0.2, -w * 0.02)], s);
+            p.line_segment([tip, tip + vec2(w * 0.05, w * 0.2)], s);
+        }
+        Icon::Mirror => {
+            p.add(Shape::closed_line(vec![at(0.05, 0.85), at(0.42, 0.15), at(0.42, 0.85)], s));
+            p.add(Shape::closed_line(vec![at(0.95, 0.85), at(0.58, 0.15), at(0.58, 0.85)], thin));
+            p.add(Shape::dashed_line(&[at(0.5, 0.0), at(0.5, 1.0)], thin, 2.0, 2.0));
+        }
+        Icon::Array => {
+            for i in 0..3 {
+                for j in 0..3 {
+                    p.rect_stroke(Rect::from_center_size(at(0.18 + i as f32 * 0.32, 0.18 + j as f32 * 0.32), vec2(w * 0.2, w * 0.2)), 1.0, thin, egui::StrokeKind::Middle);
+                }
+            }
+        }
+        Icon::Offset => {
+            p.rect_stroke(Rect::from_min_max(at(0.3, 0.3), at(0.7, 0.7)), 1.0, s, egui::StrokeKind::Middle);
+            p.rect_stroke(Rect::from_min_max(at(0.05, 0.05), at(0.95, 0.95)), 6.0, thin, egui::StrokeKind::Middle);
+        }
+        Icon::Union | Icon::Subtract | Icon::Intersect => {
+            let a = at(0.38, 0.5);
+            let b = at(0.62, 0.5);
+            let rr = w * 0.33;
+            let fill = c.gamma_multiply(0.35);
+            match icon {
+                Icon::Union => {
+                    p.circle_filled(a, rr, fill);
+                    p.circle_filled(b, rr, fill);
+                }
+                Icon::Subtract => {
+                    p.circle_filled(a, rr, fill);
+                    p.circle_filled(b, rr, crate::theme::PANEL);
+                }
+                _ => {}
+            }
+            p.circle_stroke(a, rr, s);
+            p.circle_stroke(b, rr, thin);
+        }
+        Icon::Toolpath => {
+            p.add(Shape::line(vec![at(0.05, 0.9), at(0.05, 0.1), at(0.5, 0.1), at(0.5, 0.9), at(0.95, 0.9), at(0.95, 0.1)], s));
+        }
+        Icon::Play => {
+            p.add(Shape::convex_polygon(vec![at(0.22, 0.1), at(0.88, 0.5), at(0.22, 0.9)], c, Stroke::NONE));
+        }
+        Icon::Pause => {
+            p.rect_filled(Rect::from_min_max(at(0.2, 0.12), at(0.4, 0.88)), 1.0, c);
+            p.rect_filled(Rect::from_min_max(at(0.6, 0.12), at(0.8, 0.88)), 1.0, c);
+        }
+        Icon::Gcode => {
+            p.text(ctr, egui::Align2::CENTER_CENTER, "G", egui::FontId::monospace(w * 0.85), c);
+        }
+        Icon::Nest => {
+            p.rect_stroke(Rect::from_min_max(at(0.0, 0.0), at(1.0, 1.0)), 1.0, thin, egui::StrokeKind::Middle);
+            p.circle_stroke(at(0.27, 0.27), w * 0.2, s);
+            p.rect_stroke(Rect::from_min_max(at(0.55, 0.08), at(0.92, 0.6)), 0.0, s, egui::StrokeKind::Middle);
+            p.add(Shape::closed_line(vec![at(0.08, 0.92), at(0.45, 0.92), at(0.08, 0.55)], s));
+        }
+        Icon::Gear => {
+            let n = 8;
+            let mut pts = vec![];
+            for i in 0..n * 4 {
+                let a = i as f32 * TAU / (n * 4) as f32;
+                let rr = if (i / 2) % 2 == 0 { 0.5 } else { 0.36 };
+                pts.push(ctr + vec2(a.cos(), a.sin()) * w * rr);
+            }
+            p.add(Shape::closed_line(pts, s));
+            p.circle_stroke(ctr, w * 0.14, thin);
+        }
+        Icon::Check => {
+            p.add(Shape::line(vec![at(0.1, 0.55), at(0.4, 0.85), at(0.92, 0.15)], Stroke::new(2.2, c)));
+        }
+        Icon::Fit => {
+            for (a, b, d) in [((0.0, 0.0), (0.3, 0.0), (0.0, 0.3)), ((1.0, 0.0), (0.7, 0.0), (1.0, 0.3)), ((0.0, 1.0), (0.3, 1.0), (0.0, 0.7)), ((1.0, 1.0), (0.7, 1.0), (1.0, 0.7))] {
+                p.line_segment([at(a.0, a.1), at(b.0, b.1)], s);
+                p.line_segment([at(a.0, a.1), at(d.0, d.1)], s);
+            }
+            p.rect_stroke(Rect::from_min_max(at(0.32, 0.32), at(0.68, 0.68)), 0.0, thin, egui::StrokeKind::Middle);
+        }
+        Icon::Machine => {
+            p.rect_stroke(Rect::from_min_max(at(0.0, 0.55), at(1.0, 0.75)), 0.0, s, egui::StrokeKind::Middle);
+            p.line_segment([at(0.1, 0.75), at(0.1, 1.0)], s);
+            p.line_segment([at(0.9, 0.75), at(0.9, 1.0)], s);
+            p.rect_stroke(Rect::from_min_max(at(0.38, 0.05), at(0.62, 0.35)), 1.0, s, egui::StrokeKind::Middle);
+            p.line_segment([at(0.5, 0.35), at(0.5, 0.5)], Stroke::new(2.0, crate::theme::ORANGE));
+        }
+        Icon::Bridge => {
+            p.circle_stroke(ctr, w * 0.42, s);
+            p.circle_stroke(ctr, w * 0.2, s);
+            p.rect_filled(Rect::from_center_size(ctr, vec2(w * 0.95, w * 0.12)), 0.0, c);
+        }
+        Icon::Explode => {
+            for k in 0..8 {
+                let a = k as f32 * TAU / 8.0;
+                let d = vec2(a.cos(), a.sin());
+                p.line_segment([ctr + d * w * 0.18, ctr + d * w * 0.48], s);
+            }
+        }
+        Icon::Join => {
+            p.add(Shape::line(vec![at(0.05, 0.8), at(0.4, 0.5)], s));
+            p.add(Shape::line(vec![at(0.6, 0.5), at(0.95, 0.2)], s));
+            p.circle_stroke(at(0.5, 0.5), w * 0.1, thin);
+        }
+    }
+}
+
+/// An icon button with tooltip. Returns the response.
+pub fn button(ui: &mut egui::Ui, icon: Icon, selected: bool, tip: &str) -> egui::Response {
+    let size = vec2(30.0, 30.0);
+    let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click());
+    let hovered = resp.hovered();
+    let bg = if selected {
+        crate::theme::ACCENT_DIM
+    } else if hovered {
+        crate::theme::PANEL_HI
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 5.0, bg);
+    if selected {
+        ui.painter().rect_stroke(rect, 5.0, Stroke::new(1.0, crate::theme::ACCENT), egui::StrokeKind::Inside);
+    }
+    let col = if selected { Color32::WHITE } else if hovered { crate::theme::HOVER } else { crate::theme::TEXT };
+    paint(ui.painter(), rect, icon, col);
+    resp.on_hover_text(tip)
+}
+
+/// Icon + label button for the ribbon.
+pub fn big_button(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool, tip: &str) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(11.0), crate::theme::TEXT);
+    let w = galley.size().x.max(30.0) + 10.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 50.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let bg = if selected {
+        crate::theme::ACCENT_DIM
+    } else if hovered {
+        crate::theme::PANEL_HI
+    } else {
+        Color32::TRANSPARENT
+    };
+    ui.painter().rect_filled(rect, 5.0, bg);
+    let col = if selected { Color32::WHITE } else if hovered { crate::theme::HOVER } else { crate::theme::TEXT };
+    let ir = Rect::from_center_size(pos2(rect.center().x, rect.min.y + 17.0), vec2(26.0, 26.0));
+    paint(ui.painter(), ir, icon, col);
+    ui.painter().text(pos2(rect.center().x, rect.max.y - 9.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.0), if selected { Color32::WHITE } else { crate::theme::TEXT_DIM });
+    resp.on_hover_text(tip)
+}

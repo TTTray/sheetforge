@@ -1,0 +1,19 @@
+//! SheetForge core: geometry, document model, import/export, plasma CAM, nesting and
+//! post-processing. No UI code lives here, so it can be driven from the GUI, a CLI or tests.
+
+pub mod api;
+pub mod cam;
+pub mod curves;
+pub mod doc;
+pub mod export;
+pub mod generators;
+pub mod geom;
+pub mod import;
+pub mod library;
+pub mod nest;
+pub mod post;
+pub mod text;
+pub mod util;
+
+pub use doc::{Document, Id, Units};
+pub use geom::{BBox, Contour, V2, Vertex, Xform, v2};

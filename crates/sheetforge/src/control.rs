@@ -1,0 +1,163 @@
+//! Local control port: newline-delimited JSON-RPC on 127.0.0.1 so the MCP server (or any script)
+//! can drive the running app. Each request: `{"id": 1, "method": "add_shape", "params": {...}}`.
+
+use crate::app::App;
+use serde_json::{Value, json};
+use std::io::{BufRead, BufReader, Write};
+use std::net::TcpListener;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
+
+pub const DEFAULT_PORT: u16 = 27879;
+
+pub struct Request {
+    pub method: String,
+    pub params: Value,
+    pub reply: Sender<Result<Value, String>>,
+}
+
+pub struct ControlServer {
+    rx: Receiver<Request>,
+    pub port: u16,
+}
+
+impl ControlServer {
+    pub fn start(port: u16, ctx: egui::Context) -> Result<ControlServer, String> {
+        let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))?;
+        let (tx, rx) = channel::<Request>();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let tx = tx.clone();
+                let ctx = ctx.clone();
+                std::thread::spawn(move || {
+                    let Ok(read) = stream.try_clone() else { return };
+                    let mut w = stream;
+                    for line in BufReader::new(read).lines() {
+                        let Ok(line) = line else { break };
+                        if line.trim().is_empty() {
+                            continue;
+                        }
+                        let (id, resp) = match serde_json::from_str::<Value>(&line) {
+                            Ok(v) => {
+                                let id = v.get("id").cloned().unwrap_or(Value::Null);
+                                let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
+                                let params = v.get("params").cloned().unwrap_or(json!({}));
+                                let (rtx, rrx) = channel();
+                                let _ = tx.send(Request { method, params, reply: rtx });
+                                ctx.request_repaint();
+                                let r = rrx.recv_timeout(Duration::from_secs(120)).unwrap_or_else(|_| Err("timed out waiting for the app".into()));
+                                (id, r)
+                            }
+                            Err(e) => (Value::Null, Err(format!("bad JSON: {e}"))),
+                        };
+                        let out = match resp {
+                            Ok(r) => json!({"id": id, "result": r}),
+                            Err(e) => json!({"id": id, "error": e}),
+                        };
+                        if writeln!(w, "{out}").is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        Ok(ControlServer { rx, port })
+    }
+}
+
+/// Handle pending control requests on the UI thread.
+pub fn pump(app: &mut App, ctx: &egui::Context) {
+    let Some(server) = &app.control else { return };
+    let reqs: Vec<Request> = server.rx.try_iter().collect();
+    for req in reqs {
+        let r = handle(app, ctx, &req);
+        if let Some(r) = r {
+            let _ = req.reply.send(r);
+        }
+    }
+}
+
+fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Value, String>> {
+    let p = &req.params;
+    Some(match req.method.as_str() {
+        "app_status" => Ok(json!({"app": "SheetForge", "version": env!("CARGO_PKG_VERSION"), "file": app.path.as_ref().map(|p| p.display().to_string()), "selection": app.sel, "tool": app.tool.label(), "dirty": app.dirty()})),
+        "screenshot" => {
+            let path = p.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| std::env::temp_dir().join("sheetforge-screenshot.png").display().to_string());
+            let reply = req.reply.clone();
+            ctx.request_screenshot(move |img| {
+                let r = save_png(&img, &path).map(|_| json!({"path": path, "width": img.resolution()[0], "height": img.resolution()[1]}));
+                let _ = reply.send(r);
+            });
+            ctx.request_repaint();
+            return None;
+        }
+        "zoom_fit" => {
+            app.zoom_extents();
+            Ok(json!({"ok": true}))
+        }
+        "select" => {
+            app.sel = p.get("ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
+            Ok(json!({"selected": app.sel.len()}))
+        }
+        "get_selection" => Ok(json!({"ids": app.sel})),
+        "undo" => {
+            app.do_undo();
+            Ok(json!({"ok": true}))
+        }
+        "redo" => {
+            app.do_redo();
+            Ok(json!({"ok": true}))
+        }
+        "simulate" => {
+            app.show_toolpath = true;
+            app.refresh_toolpath();
+            app.sim.active = true;
+            app.sim.t = p.get("t").and_then(|v| v.as_f64()).unwrap_or(0.0);
+            app.sim.playing = p.get("play").and_then(|v| v.as_bool()).unwrap_or(true);
+            Ok(json!({"total_seconds": app.sim_plan.as_ref().map(|s| s.total)}))
+        }
+        "show_gcode" => match app.post_gcode() {
+            Ok(g) => {
+                app.dialogs.gcode_text = g;
+                app.dialogs.gcode_open = true;
+                app.dialogs.gcode_external = false;
+                Ok(json!({"ok": true}))
+            }
+            Err(e) => Err(e),
+        },
+        method => {
+            let before = app.doc.clone();
+            let fonts = app.fonts.clone();
+            let api = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), machines: &app.lib.machines, posts: &app.lib.posts, tools: &app.lib.tools };
+            let r = sheetforge_core::api::execute(&mut app.doc, &api, method, p);
+            if app.doc != before {
+                app.undo.push(before);
+                app.redo.clear();
+                if matches!(method, "import_file" | "trace_image" | "generate_part" | "nest" | "open_project" | "new_document") {
+                    app.zoom_extents();
+                }
+                if let Ok(v) = &r
+                    && let Some(ids) = v.get("ids").and_then(|x| x.as_array())
+                {
+                    app.sel = ids.iter().filter_map(|x| x.as_u64()).collect();
+                } else if let Ok(v) = &r
+                    && let Some(id) = v.get("id").and_then(|x| x.as_u64())
+                {
+                    app.sel = vec![id];
+                }
+                app.sel.retain(|id| app.doc.entity(*id).is_some());
+                app.status(format!("🤖 {method}"));
+            }
+            r
+        }
+    })
+}
+
+fn save_png(img: &egui::ColorImage, path: &str) -> Result<(), String> {
+    let [w, h] = img.resolution();
+    let mut buf = Vec::with_capacity(w * h * 4);
+    for p in img.pixels() {
+        buf.extend_from_slice(&p.to_array());
+    }
+    image::save_buffer(path, &buf, w as u32, h as u32, image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())
+}

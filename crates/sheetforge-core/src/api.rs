@@ -1,0 +1,723 @@
+//! A JSON command API over a [`Document`]. The GUI's control port and the MCP server both run
+//! commands through here, so an agent can do anything a person can: draw, import, nest, set up
+//! operations and post G-code. Lengths in params/results are in the document's display units
+//! (inches by default) unless a command says otherwise.
+
+use crate::cam::{self, CutSide, LeadKind, Operation};
+use crate::doc::{Document, Id, Prim, Units};
+use crate::geom::{BBox, BoolOp, Contour, V2, Xform, v2};
+use crate::library::Machine;
+use crate::post::Post;
+use crate::text::{FontLib, TextSpec};
+use serde_json::{Value, json};
+
+pub struct ApiCtx<'a> {
+    pub fonts: Option<&'a FontLib>,
+    pub machines: &'a [Machine],
+    pub posts: &'a [Post],
+    pub tools: &'a [cam::Tool],
+}
+
+pub struct CommandInfo {
+    pub name: &'static str,
+    pub description: &'static str,
+    /// JSON schema for params.
+    pub schema: fn() -> Value,
+}
+
+fn obj(props: Value, required: &[&str]) -> Value {
+    json!({"type": "object", "properties": props, "required": required})
+}
+
+pub fn commands() -> Vec<CommandInfo> {
+    vec![
+        CommandInfo { name: "summary", description: "Document overview: units, sheet, machine, layers, shape count, operations, toolpath stats.", schema: || obj(json!({}), &[]) },
+        CommandInfo { name: "list_shapes", description: "List shapes with id, layer, kind, bounding box (doc units), closed/open counts.", schema: || obj(json!({"limit": {"type": "integer"}}), &[]) },
+        CommandInfo { name: "new_document", description: "Start a new empty document (keeps machine and units).", schema: || obj(json!({}), &[]) },
+        CommandInfo {
+            name: "set_sheet",
+            description: "Set sheet size/material/thickness and display units ('inch' or 'mm').",
+            schema: || obj(json!({"width": {"type": "number"}, "height": {"type": "number"}, "material": {"type": "string"}, "thickness": {"type": "number"}, "units": {"type": "string", "enum": ["inch", "mm"]}}), &[]),
+        },
+        CommandInfo {
+            name: "add_shape",
+            description: "Draw a shape. type: rect{x,y,w,h,radius?} | circle{x,y,d} | line{x1,y1,x2,y2} | polygon{x,y,r,sides,rotation?} | star{x,y,r,inner_ratio?,points?} | slot{x1,y1,x2,y2,width} | ellipse{x,y,rx,ry} | arc{x,y,r,start,sweep} (degrees) | polyline{points:[[x,y],..],closed} | text{text,x,y,size(cap height),font?,bold?,align?}. Coordinates in doc units. Returns the new id.",
+            schema: || obj(json!({"type": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "w": {"type": "number"}, "h": {"type": "number"}, "d": {"type": "number"}, "r": {"type": "number"}, "text": {"type": "string"}, "points": {"type": "array"}, "layer": {"type": "string"}}), &["type"]),
+        },
+        CommandInfo { name: "import_file", description: "Import a DXF or SVG file (absolute path). Shapes are grouped and placed at the sheet corner unless place=false.", schema: || obj(json!({"path": {"type": "string"}, "place": {"type": "boolean"}}), &["path"]) },
+        CommandInfo {
+            name: "trace_image",
+            description: "Trace a PNG/JPG into cut paths. threshold 0-255 (dark = metal), width in doc units, invert to cut the light parts.",
+            schema: || obj(json!({"path": {"type": "string"}, "threshold": {"type": "integer"}, "width": {"type": "number"}, "invert": {"type": "boolean"}, "speckle": {"type": "integer"}}), &["path"]),
+        },
+        CommandInfo {
+            name: "generate_part",
+            description: "Make a parametric part: Flange, Gusset, Bracket, Gear, Sprocket, Sign, Mandala, Bolt circle, Kerf test. params uses the generator's own names (lengths in doc units); call with list=true to see them.",
+            schema: || obj(json!({"kind": {"type": "string"}, "params": {"type": "object"}, "x": {"type": "number"}, "y": {"type": "number"}, "list": {"type": "boolean"}}), &["kind"]),
+        },
+        CommandInfo {
+            name: "transform",
+            description: "Move/rotate/scale/mirror shapes. ids (omit = all). translate [dx,dy], rotate degrees CCW about the selection centre, scale factor, mirror 'x' or 'y', move_to [x,y] puts the bounding-box corner there.",
+            schema: || obj(json!({"ids": {"type": "array", "items": {"type": "integer"}}, "translate": {"type": "array"}, "rotate": {"type": "number"}, "scale": {"type": "number"}, "mirror": {"type": "string"}, "move_to": {"type": "array"}}), &[]),
+        },
+        CommandInfo { name: "delete", description: "Delete shapes by id (ids omitted = everything).", schema: || obj(json!({"ids": {"type": "array", "items": {"type": "integer"}}}), &[]) },
+        CommandInfo { name: "duplicate", description: "Copy shapes, offset by [dx,dy] in doc units. Returns new ids.", schema: || obj(json!({"ids": {"type": "array"}, "offset": {"type": "array"}}), &["ids"]) },
+        CommandInfo { name: "boolean", description: "Union / subtract / intersect closed shapes (first id is the base).", schema: || obj(json!({"ids": {"type": "array"}, "op": {"type": "string", "enum": ["union", "subtract", "intersect"]}}), &["ids", "op"]) },
+        CommandInfo { name: "offset", description: "Offset outlines by distance (doc units, positive = grow). keep=true keeps originals.", schema: || obj(json!({"ids": {"type": "array"}, "distance": {"type": "number"}, "keep": {"type": "boolean"}}), &["ids", "distance"]) },
+        CommandInfo { name: "add_bridges", description: "Stencil bridges so islands (letter centres) stay attached. width in doc units.", schema: || obj(json!({"ids": {"type": "array"}, "width": {"type": "number"}, "vertical": {"type": "boolean"}}), &["ids"]) },
+        CommandInfo { name: "nest", description: "True-shape nest shapes onto the sheet. spacing/margin in doc units, rotation_step degrees (0 = none).", schema: || obj(json!({"ids": {"type": "array"}, "spacing": {"type": "number"}, "margin": {"type": "number"}, "rotation_step": {"type": "number"}}), &[]) },
+        CommandInfo { name: "list_operations", description: "List cut operations with their settings (doc units).", schema: || obj(json!({}), &[]) },
+        CommandInfo {
+            name: "set_operation",
+            description: "Create or change a cut operation. index omitted = add new. Fields (doc units, feed per minute): name, enabled, side(auto/outside/inside/online), tool (cut chart name), kerf, feed, amps, pierce_height, cut_height, pierce_delay, thc, ihs, lead_in(none/line/arc), lead_in_length, lead_out, lead_out_length, overcut, layers [names].",
+            schema: || obj(json!({"index": {"type": "integer"}, "name": {"type": "string"}, "tool": {"type": "string"}, "side": {"type": "string"}, "kerf": {"type": "number"}, "feed": {"type": "number"}}), &[]),
+        },
+        CommandInfo { name: "remove_operation", description: "Remove an operation by index.", schema: || obj(json!({"index": {"type": "integer"}}), &["index"]) },
+        CommandInfo { name: "list_library", description: "List machine profiles, post-processors and cut chart entries.", schema: || obj(json!({}), &[]) },
+        CommandInfo { name: "set_machine", description: "Choose the machine profile by name.", schema: || obj(json!({"name": {"type": "string"}}), &["name"]) },
+        CommandInfo { name: "toolpath", description: "Generate toolpaths; returns cuts, pierces, lengths, time estimate and warnings.", schema: || obj(json!({}), &[]) },
+        CommandInfo { name: "post_gcode", description: "Post-process to G-code for the current machine. path = where to write the file (optional). Returns the first lines and stats.", schema: || obj(json!({"path": {"type": "string"}, "max_lines": {"type": "integer"}}), &[]) },
+        CommandInfo { name: "design_check", description: "Check for open paths, sub-kerf features, tiny holes, duplicates, off-sheet shapes.", schema: || obj(json!({}), &[]) },
+        CommandInfo { name: "export", description: "Export the drawing as DXF or SVG to path.", schema: || obj(json!({"path": {"type": "string"}, "format": {"type": "string", "enum": ["dxf", "svg"]}}), &["path"]) },
+        CommandInfo { name: "save_project", description: "Save the project (.sfg JSON) to path.", schema: || obj(json!({"path": {"type": "string"}}), &["path"]) },
+        CommandInfo { name: "open_project", description: "Open a .sfg project from path.", schema: || obj(json!({"path": {"type": "string"}}), &["path"]) },
+        CommandInfo { name: "preview_svg", description: "Render the drawing (and toolpath) to an SVG file at path for a quick look.", schema: || obj(json!({"path": {"type": "string"}, "toolpath": {"type": "boolean"}}), &["path"]) },
+    ]
+}
+
+fn num(p: &Value, k: &str) -> Option<f64> {
+    p.get(k).and_then(|v| v.as_f64())
+}
+fn s<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
+    p.get(k).and_then(|v| v.as_str())
+}
+fn pt(p: &Value, k: &str) -> Option<V2> {
+    let a = p.get(k)?.as_array()?;
+    Some(v2(a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+}
+fn ids(doc: &Document, p: &Value) -> Vec<Id> {
+    match p.get("ids").and_then(|v| v.as_array()) {
+        Some(a) => a.iter().filter_map(|x| x.as_u64()).collect(),
+        None => doc.entities.iter().map(|e| e.id).collect(),
+    }
+}
+fn bbox_json(u: Units, b: &BBox) -> Value {
+    if b.is_empty() {
+        return Value::Null;
+    }
+    json!({"x": round(u.from_mm(b.min.x)), "y": round(u.from_mm(b.min.y)), "w": round(u.from_mm(b.w())), "h": round(u.from_mm(b.h()))})
+}
+fn round(v: f64) -> f64 {
+    (v * 10000.0).round() / 10000.0
+}
+
+pub fn machine_of<'a>(doc: &Document, ctx: &'a ApiCtx) -> Option<&'a Machine> {
+    ctx.machines.iter().find(|m| m.name == doc.machine).or(ctx.machines.first())
+}
+
+pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Result<Value, String> {
+    let u = doc.units;
+    let mm = |v: f64| u.to_mm(v);
+    match method {
+        "summary" => {
+            let tp = cam::generate(doc);
+            let m = machine_of(doc, ctx);
+            let st = m.map(|m| tp.stats(doc, m.rapid, m.ihs_time));
+            Ok(json!({
+                "units": if u == Units::Inch { "inch" } else { "mm" },
+                "sheet": {"w": round(u.from_mm(doc.sheet.w)), "h": round(u.from_mm(doc.sheet.h)), "material": doc.sheet.material, "thickness": round(u.from_mm(doc.sheet.thickness))},
+                "machine": doc.machine,
+                "layers": doc.layers.iter().map(|l| json!({"name": l.name, "shapes": doc.entities.iter().filter(|e| e.layer == l.id).count()})).collect::<Vec<_>>(),
+                "shapes": doc.entities.len(),
+                "bbox": bbox_json(u, &doc.bbox()),
+                "operations": doc.operations.iter().map(|o| o.name.clone()).collect::<Vec<_>>(),
+                "cuts": tp.cuts.len(),
+                "estimated_seconds": st.map(|s| s.seconds.round()),
+                "warnings": tp.warnings,
+            }))
+        }
+        "list_shapes" => {
+            let limit = p.get("limit").and_then(|v| v.as_u64()).unwrap_or(200) as usize;
+            let list: Vec<Value> = doc
+                .entities
+                .iter()
+                .take(limit)
+                .map(|e| {
+                    json!({
+                        "id": e.id,
+                        "layer": doc.layer(e.layer).map(|l| l.name.clone()),
+                        "kind": e.kind_name(),
+                        "group": e.group,
+                        "bbox": bbox_json(u, &e.bbox()),
+                        "closed": e.contours.iter().filter(|c| c.closed).count(),
+                        "open": e.contours.iter().filter(|c| !c.closed).count(),
+                    })
+                })
+                .collect();
+            Ok(json!({"total": doc.entities.len(), "shapes": list}))
+        }
+        "new_document" => {
+            let mut d = Document::default();
+            d.units = doc.units;
+            d.machine = doc.machine.clone();
+            d.sheet = doc.sheet.clone();
+            d.operations.push(doc.operations.first().cloned().unwrap_or_default());
+            *doc = d;
+            Ok(json!({"ok": true}))
+        }
+        "set_sheet" => {
+            if let Some(un) = s(p, "units") {
+                doc.units = if un.starts_with('m') { Units::Mm } else { Units::Inch };
+            }
+            let u = doc.units;
+            if let Some(w) = num(p, "width") {
+                doc.sheet.w = u.to_mm(w);
+            }
+            if let Some(h) = num(p, "height") {
+                doc.sheet.h = u.to_mm(h);
+            }
+            if let Some(t) = num(p, "thickness") {
+                doc.sheet.thickness = u.to_mm(t);
+            }
+            if let Some(m) = s(p, "material") {
+                doc.sheet.material = m.into();
+            }
+            Ok(json!({"ok": true}))
+        }
+        "add_shape" => {
+            let kind = s(p, "type").ok_or("missing type")?;
+            let g = |k: &str| num(p, k).map(mm).unwrap_or(0.0);
+            let prim = match kind {
+                "rect" | "rectangle" => Prim::Rect { a: v2(g("x"), g("y")), b: v2(g("x") + g("w"), g("y") + g("h")), radius: g("radius") },
+                "circle" => {
+                    let d = num(p, "d").or(num(p, "diameter")).map(mm).or(num(p, "r").map(|r| mm(r) * 2.0)).ok_or("circle needs d")?;
+                    Prim::Circle { c: v2(g("x"), g("y")), r: d / 2.0 }
+                }
+                "line" => Prim::Line { a: v2(g("x1"), g("y1")), b: v2(g("x2"), g("y2")) },
+                "polygon" => Prim::Polygon { c: v2(g("x"), g("y")), r: g("r"), sides: num(p, "sides").unwrap_or(6.0) as usize, rot: num(p, "rotation").unwrap_or(0.0).to_radians() },
+                "star" => Prim::Star { c: v2(g("x"), g("y")), r_out: g("r"), r_in: g("r") * num(p, "inner_ratio").unwrap_or(0.45), points: num(p, "points").unwrap_or(5.0) as usize, rot: num(p, "rotation").unwrap_or(90.0).to_radians() },
+                "slot" => Prim::Slot { a: v2(g("x1"), g("y1")), b: v2(g("x2"), g("y2")), r: g("width") / 2.0 },
+                "ellipse" => Prim::Ellipse { c: v2(g("x"), g("y")), rx: g("rx"), ry: g("ry"), rot: num(p, "rotation").unwrap_or(0.0).to_radians() },
+                "arc" => Prim::Arc { c: v2(g("x"), g("y")), r: g("r"), start: num(p, "start").unwrap_or(0.0).to_radians(), sweep: num(p, "sweep").unwrap_or(90.0).to_radians() },
+                "text" => {
+                    let mut t = TextSpec { text: s(p, "text").unwrap_or("TEXT").into(), size: num(p, "size").map(mm).unwrap_or(25.4), pos: v2(g("x"), g("y")), ..Default::default() };
+                    if let Some(f) = s(p, "font") {
+                        t.family = f.into();
+                    }
+                    if let Some(b) = p.get("bold").and_then(|v| v.as_bool()) {
+                        t.bold = b;
+                    }
+                    t.align = match s(p, "align") {
+                        Some("center") => crate::text::Align::Center,
+                        Some("right") => crate::text::Align::Right,
+                        _ => crate::text::Align::Left,
+                    };
+                    Prim::Text(t)
+                }
+                "polyline" => {
+                    let pts: Vec<V2> = p
+                        .get("points")
+                        .and_then(|v| v.as_array())
+                        .ok_or("polyline needs points")?
+                        .iter()
+                        .filter_map(|q| Some(v2(mm(q.get(0)?.as_f64()?), mm(q.get(1)?.as_f64()?))))
+                        .collect();
+                    let closed = p.get("closed").and_then(|v| v.as_bool()).unwrap_or(true);
+                    let layer = layer_for(doc, p);
+                    let id = doc.add_entity(layer, vec![Contour::polyline(&pts, closed)], None);
+                    return Ok(json!({"id": id}));
+                }
+                other => return Err(format!("unknown shape type '{other}'")),
+            };
+            let cs = prim.build(ctx.fonts);
+            if cs.is_empty() {
+                return Err("shape produced no geometry (fonts unavailable?)".into());
+            }
+            let layer = layer_for(doc, p);
+            let id = doc.add_entity(layer, cs, Some(prim));
+            Ok(json!({"id": id, "bbox": bbox_json(u, &doc.entity(id).unwrap().bbox())}))
+        }
+        "import_file" => {
+            let path = s(p, "path").ok_or("missing path")?;
+            let place = p.get("place").and_then(|v| v.as_bool()).unwrap_or(true);
+            let pathb = std::path::Path::new(path);
+            let ext = pathb.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+            let opts = crate::import::ImportOpts { unitless_scale: u.scale(), ..Default::default() };
+            let imp = match ext.as_str() {
+                "dxf" => crate::import::import_dxf(pathb, &opts)?,
+                "svg" => crate::import::import_svg(&std::fs::read(pathb).map_err(|e| e.to_string())?, None, &opts)?,
+                _ => return Err(format!("unsupported: .{ext}")),
+            };
+            let name = pathb.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let warnings = imp.warnings.clone();
+            let ids = add_imported(doc, imp, &name, place);
+            Ok(json!({"ids": ids, "count": ids.len(), "bbox": bbox_json(u, &doc.bbox_of(&ids)), "warnings": warnings}))
+        }
+        "trace_image" => {
+            let path = s(p, "path").ok_or("missing path")?;
+            let img = crate::import::load_image(std::path::Path::new(path))?;
+            let mut o = crate::import::TraceOpts::default();
+            if let Some(t) = num(p, "threshold") {
+                o.threshold = t.clamp(1.0, 254.0) as u8;
+            }
+            if let Some(w) = num(p, "width") {
+                o.width_mm = mm(w);
+            }
+            if let Some(i) = p.get("invert").and_then(|v| v.as_bool()) {
+                o.invert = i;
+            }
+            if let Some(sp) = num(p, "speckle") {
+                o.speckle = sp as usize;
+            }
+            let imp = crate::import::trace_image(&img, &o)?;
+            let ids = add_imported(doc, imp, "Trace", true);
+            Ok(json!({"ids": ids, "count": ids.len(), "bbox": bbox_json(u, &doc.bbox_of(&ids))}))
+        }
+        "generate_part" => {
+            let kind = s(p, "kind").ok_or("missing kind")?;
+            let name = crate::generators::generator_names().iter().find(|n| n.eq_ignore_ascii_case(kind)).ok_or_else(|| format!("unknown generator; choose from {:?}", crate::generators::generator_names()))?;
+            let mut params = crate::generators::defaults(name);
+            if p.get("list").and_then(|v| v.as_bool()).unwrap_or(false) {
+                let list: Vec<Value> = params.0.iter().map(|(k, v)| json!({"name": k, "default": if crate::generators::is_length(k) { round(u.from_mm(*v)) } else { *v }})).collect();
+                return Ok(json!({"params": list}));
+            }
+            if let Some(o) = p.get("params").and_then(|v| v.as_object()) {
+                for (k, v) in o {
+                    if let Some(x) = v.as_f64() {
+                        params.set(k, if crate::generators::is_length(k) { mm(x) } else { x });
+                    }
+                }
+            }
+            let at = v2(num(p, "x").map(mm).unwrap_or(12.7), num(p, "y").map(mm).unwrap_or(12.7));
+            let cs = crate::generators::generate(name, &params, at);
+            let layer = layer_for(doc, p);
+            let g = doc.add_group(name);
+            let mut ids = vec![];
+            for c in cs {
+                let id = doc.add_entity(layer, vec![c], None);
+                doc.entity_mut(id).unwrap().group = Some(g);
+                ids.push(id);
+            }
+            Ok(json!({"ids": ids, "bbox": bbox_json(u, &doc.bbox_of(&ids))}))
+        }
+        "transform" => {
+            let ids = ids(doc, p);
+            let bb = doc.bbox_of(&ids);
+            if bb.is_empty() {
+                return Err("nothing to transform".into());
+            }
+            let mut xf = Xform::IDENTITY;
+            if let Some(t) = pt(p, "translate") {
+                xf = xf.then(&Xform::translate(v2(mm(t.x), mm(t.y))));
+            }
+            if let Some(m) = pt(p, "move_to") {
+                xf = xf.then(&Xform::translate(v2(mm(m.x), mm(m.y)) - bb.min));
+            }
+            let c = Xform::IDENTITY.then(&xf).apply(bb.center());
+            if let Some(r) = num(p, "rotate") {
+                xf = xf.then(&Xform::about(c, Xform::rotate(r.to_radians())));
+            }
+            if let Some(sc) = num(p, "scale") {
+                xf = xf.then(&Xform::about(c, Xform::scale(sc, sc)));
+            }
+            match s(p, "mirror") {
+                Some("x") => xf = xf.then(&Xform::about(c, Xform::scale(-1.0, 1.0))),
+                Some("y") => xf = xf.then(&Xform::about(c, Xform::scale(1.0, -1.0))),
+                _ => {}
+            }
+            doc.transform_entities(&ids, &xf, ctx.fonts);
+            Ok(json!({"bbox": bbox_json(u, &doc.bbox_of(&ids))}))
+        }
+        "delete" => {
+            let ids = ids(doc, p);
+            doc.remove_entities(&ids);
+            Ok(json!({"deleted": ids.len()}))
+        }
+        "duplicate" => {
+            let ids = ids(doc, p);
+            let off = pt(p, "offset").map(|o| v2(mm(o.x), mm(o.y))).unwrap_or(v2(12.7, 0.0));
+            let new = doc.duplicate(&ids, off);
+            Ok(json!({"ids": new}))
+        }
+        "boolean" => {
+            let ids = ids(doc, p);
+            let op = match s(p, "op") {
+                Some("union") => BoolOp::Union,
+                Some("subtract") => BoolOp::Subtract,
+                Some("intersect") => BoolOp::Intersect,
+                _ => return Err("op must be union/subtract/intersect".into()),
+            };
+            let loops: Vec<Contour> = ids.iter().filter_map(|i| doc.entity(*i)).flat_map(|e| e.contours.iter().filter(|c| c.closed).cloned()).collect();
+            if loops.len() < 2 {
+                return Err("need two closed shapes".into());
+            }
+            let layer = doc.entity(ids[0]).map(|e| e.layer).unwrap_or(doc.default_layer());
+            let mut base = vec![loops[0].clone()];
+            let mut holes = vec![];
+            for o in &loops[1..] {
+                let mut next = vec![];
+                for b in &base {
+                    let (pos, neg) = crate::geom::boolean(b, o, op);
+                    next.extend(pos);
+                    holes.extend(neg);
+                }
+                base = next;
+            }
+            doc.remove_entities(&ids);
+            base.extend(holes);
+            let id = doc.add_entity(layer, base, None);
+            Ok(json!({"id": id}))
+        }
+        "offset" => {
+            let ids = ids(doc, p);
+            let d = mm(num(p, "distance").ok_or("missing distance")?);
+            let keep = p.get("keep").and_then(|v| v.as_bool()).unwrap_or(true);
+            let mut new = vec![];
+            for id in ids {
+                let Some(e) = doc.entity(id).cloned() else { continue };
+                let out: Vec<Contour> = e.contours.iter().flat_map(|c| if c.closed { crate::geom::offset_outward(c, d) } else { crate::geom::offset(c, d) }).collect();
+                if !keep {
+                    doc.remove_entities(&[id]);
+                }
+                if !out.is_empty() {
+                    new.push(doc.add_entity(e.layer, out, None));
+                }
+            }
+            Ok(json!({"ids": new}))
+        }
+        "add_bridges" => {
+            let ids = ids(doc, p);
+            let w = num(p, "width").map(mm).unwrap_or(2.5);
+            let vertical = p.get("vertical").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ents: Vec<_> = ids.iter().filter_map(|i| doc.entity(*i).cloned()).collect();
+            if ents.is_empty() {
+                return Err("no shapes".into());
+            }
+            let cs: Vec<Contour> = ents.iter().flat_map(|e| e.contours.clone()).collect();
+            let out = crate::generators::add_bridges(&cs, w, vertical, false);
+            doc.remove_entities(&ids);
+            let id = doc.add_entity(ents[0].layer, out, None);
+            Ok(json!({"id": id}))
+        }
+        "nest" => {
+            let ids = ids(doc, p);
+            let mut o = crate::nest::NestOpts::default();
+            if let Some(x) = num(p, "spacing") {
+                o.spacing = mm(x);
+            }
+            if let Some(x) = num(p, "margin") {
+                o.margin = mm(x);
+            }
+            if let Some(x) = num(p, "rotation_step") {
+                o.rotation_step = x;
+            }
+            let kerf = doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+            let r = crate::nest::nest(doc, &ids, kerf, &o);
+            for (ents, xf) in &r.placed {
+                doc.transform_entities(ents, xf, ctx.fonts);
+            }
+            Ok(json!({"placed": r.placed.len(), "unplaced": r.unplaced.len(), "utilisation_pct": (r.utilisation * 1000.0).round() / 10.0}))
+        }
+        "list_operations" => Ok(json!(doc.operations.iter().enumerate().map(|(i, o)| op_json(doc, i, o)).collect::<Vec<_>>())),
+        "set_operation" => {
+            let idx = match p.get("index").and_then(|v| v.as_u64()) {
+                Some(i) if (i as usize) < doc.operations.len() => i as usize,
+                Some(_) => return Err("index out of range".into()),
+                None => {
+                    doc.operations.push(Operation::default());
+                    doc.operations.len() - 1
+                }
+            };
+            let layer_ids: Option<Vec<Id>> = p.get("layers").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|n| n.as_str()).map(|n| doc.layer_named(n)).collect());
+            let op = &mut doc.operations[idx];
+            if let Some(t) = s(p, "tool") {
+                let t = ctx.tools.iter().find(|x| x.name.eq_ignore_ascii_case(t) || x.name.to_lowercase().contains(&t.to_lowercase())).ok_or("no such cut chart entry (see list_library)")?;
+                op.tool = t.clone();
+            }
+            if let Some(v) = s(p, "name") {
+                op.name = v.into();
+            }
+            if let Some(v) = p.get("enabled").and_then(|v| v.as_bool()) {
+                op.enabled = v;
+            }
+            if let Some(v) = s(p, "side") {
+                op.side = match v {
+                    "outside" => CutSide::Outside,
+                    "inside" => CutSide::Inside,
+                    "online" | "on_line" | "on" => CutSide::OnLine,
+                    _ => CutSide::Auto,
+                };
+            }
+            let lead = |v: &str| match v {
+                "none" => LeadKind::None,
+                "line" => LeadKind::Line,
+                _ => LeadKind::Arc,
+            };
+            if let Some(v) = s(p, "lead_in") {
+                op.lead_in.kind = lead(v);
+            }
+            if let Some(v) = s(p, "lead_out") {
+                op.lead_out.kind = lead(v);
+            }
+            if let Some(v) = num(p, "lead_in_length") {
+                op.lead_in.length = mm(v);
+            }
+            if let Some(v) = num(p, "lead_out_length") {
+                op.lead_out.length = mm(v);
+            }
+            if let Some(v) = num(p, "overcut") {
+                op.overcut = mm(v);
+            }
+            if let Some(v) = num(p, "kerf") {
+                op.tool.kerf = mm(v);
+            }
+            if let Some(v) = num(p, "feed") {
+                op.tool.feed = mm(v);
+            }
+            if let Some(v) = num(p, "amps") {
+                op.tool.amps = v;
+            }
+            if let Some(v) = num(p, "pierce_height") {
+                op.tool.pierce_height = mm(v);
+            }
+            if let Some(v) = num(p, "cut_height") {
+                op.tool.cut_height = mm(v);
+            }
+            if let Some(v) = num(p, "pierce_delay") {
+                op.tool.pierce_delay = v;
+            }
+            if let Some(v) = p.get("thc").and_then(|v| v.as_bool()) {
+                op.tool.thc = v;
+            }
+            if let Some(v) = p.get("ihs").and_then(|v| v.as_bool()) {
+                op.tool.ihs = v;
+            }
+            if let Some(l) = layer_ids {
+                op.layers = l;
+            }
+            let o = doc.operations[idx].clone();
+            Ok(op_json(doc, idx, &o))
+        }
+        "remove_operation" => {
+            let i = p.get("index").and_then(|v| v.as_u64()).ok_or("missing index")? as usize;
+            if i >= doc.operations.len() {
+                return Err("index out of range".into());
+            }
+            doc.operations.remove(i);
+            Ok(json!({"ok": true}))
+        }
+        "list_library" => Ok(json!({
+            "machines": ctx.machines.iter().map(|m| json!({"name": m.name, "post": m.post, "bed": [round(m.units.from_mm(m.bed_w)), round(m.units.from_mm(m.bed_h))], "thc": m.has_thc})).collect::<Vec<_>>(),
+            "posts": ctx.posts.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
+            "cut_chart": ctx.tools.iter().map(|t| json!({"name": t.name, "amps": t.amps, "kerf": round(u.from_mm(t.kerf)), "feed": round(u.from_mm(t.feed))})).collect::<Vec<_>>(),
+        })),
+        "set_machine" => {
+            let n = s(p, "name").ok_or("missing name")?;
+            let m = ctx.machines.iter().find(|m| m.name.eq_ignore_ascii_case(n) || m.name.to_lowercase().contains(&n.to_lowercase())).ok_or("no such machine")?;
+            doc.machine = m.name.clone();
+            Ok(json!({"machine": m.name}))
+        }
+        "toolpath" => {
+            let tp = cam::generate(doc);
+            let m = machine_of(doc, ctx).ok_or("no machine")?;
+            let st = tp.stats(doc, m.rapid, m.ihs_time);
+            Ok(json!({
+                "cuts": tp.cuts.len(),
+                "pierces": st.pierces,
+                "outer": tp.cuts.iter().filter(|c| c.kind == cam::CutKind::Outer).count(),
+                "holes": tp.cuts.iter().filter(|c| c.kind == cam::CutKind::Hole).count(),
+                "open": tp.cuts.iter().filter(|c| c.kind == cam::CutKind::Open).count(),
+                "cut_length": round(u.from_mm(st.cut_length)),
+                "rapid_length": round(u.from_mm(st.rapid_length)),
+                "estimated_time": crate::util::fmt_duration(st.seconds),
+                "warnings": tp.warnings,
+            }))
+        }
+        "post_gcode" => {
+            let tp = cam::generate(doc);
+            if tp.cuts.is_empty() {
+                return Err("nothing to cut".into());
+            }
+            let m = machine_of(doc, ctx).ok_or("no machine")?;
+            let post = ctx.posts.iter().find(|x| x.name == m.post).or(ctx.posts.first()).ok_or("no post")?;
+            let path = s(p, "path");
+            let fname = path.and_then(|x| std::path::Path::new(x).file_stem().map(|s| s.to_string_lossy().to_string())).unwrap_or_else(|| "program".into());
+            let g = post.run(&crate::post::PostInput { doc, toolpath: &tp, machine: m, filename: &fname });
+            if let Some(path) = path {
+                std::fs::write(path, &g).map_err(|e| e.to_string())?;
+            }
+            let max = p.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
+            Ok(json!({"lines": g.lines().count(), "written": path, "post": post.name, "head": g.lines().take(max).collect::<Vec<_>>().join("\n"), "tail": g.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")}))
+        }
+        "design_check" => Ok(json!(design_check(doc, ctx))),
+        "export" => {
+            let path = s(p, "path").ok_or("missing path")?;
+            let fmt = s(p, "format").map(|x| x.to_string()).unwrap_or_else(|| path.rsplit('.').next().unwrap_or("dxf").to_lowercase());
+            match fmt.as_str() {
+                "svg" => std::fs::write(path, crate::export::export_svg(doc)).map_err(|e| e.to_string())?,
+                _ => std::fs::write(path, crate::export::export_dxf(doc, u)?).map_err(|e| e.to_string())?,
+            }
+            Ok(json!({"written": path}))
+        }
+        "save_project" => {
+            let path = s(p, "path").ok_or("missing path")?;
+            std::fs::write(path, doc.save_json()).map_err(|e| e.to_string())?;
+            Ok(json!({"written": path}))
+        }
+        "open_project" => {
+            let path = s(p, "path").ok_or("missing path")?;
+            let d = Document::load_json(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)?;
+            *doc = d;
+            Ok(json!({"shapes": doc.entities.len()}))
+        }
+        "preview_svg" => {
+            let path = s(p, "path").ok_or("missing path")?;
+            let with_tp = p.get("toolpath").and_then(|v| v.as_bool()).unwrap_or(true);
+            std::fs::write(path, preview_svg(doc, with_tp)).map_err(|e| e.to_string())?;
+            Ok(json!({"written": path}))
+        }
+        other => Err(format!("unknown command '{other}'")),
+    }
+}
+
+fn layer_for(doc: &mut Document, p: &Value) -> Id {
+    match s(p, "layer") {
+        Some(n) => doc.layer_named(n),
+        None => doc.default_layer(),
+    }
+}
+
+pub fn add_imported(doc: &mut Document, mut imp: crate::import::Imported, name: &str, place: bool) -> Vec<Id> {
+    if place {
+        let bb = imp.bbox();
+        if !bb.is_empty() {
+            imp.transform(&Xform::translate(v2(12.7, 12.7) - bb.min));
+        }
+    }
+    let g = doc.add_group(name);
+    let single = imp.layers.len() == 1;
+    let mut ids = vec![];
+    for (lname, cs) in imp.layers {
+        let layer = if single && (lname == "0" || lname == "SVG") { doc.default_layer() } else { doc.layer_named(&lname) };
+        for c in cs {
+            let id = doc.add_entity(layer, vec![c], None);
+            doc.entity_mut(id).unwrap().group = Some(g);
+            ids.push(id);
+        }
+    }
+    ids
+}
+
+fn op_json(doc: &Document, i: usize, o: &Operation) -> Value {
+    let u = doc.units;
+    json!({
+        "index": i, "name": o.name, "enabled": o.enabled, "side": format!("{:?}", o.side).to_lowercase(),
+        "layers": o.layers.iter().filter_map(|l| doc.layer(*l).map(|x| x.name.clone())).collect::<Vec<_>>(),
+        "tool": o.tool.name, "amps": o.tool.amps, "kerf": round(u.from_mm(o.tool.kerf)), "feed": round(u.from_mm(o.tool.feed)),
+        "pierce_height": round(u.from_mm(o.tool.pierce_height)), "cut_height": round(u.from_mm(o.tool.cut_height)), "pierce_delay": o.tool.pierce_delay,
+        "thc": o.tool.thc, "ihs": o.tool.ihs,
+        "lead_in": format!("{:?}", o.lead_in.kind).to_lowercase(), "lead_in_length": round(u.from_mm(o.lead_in.length)),
+        "lead_out": format!("{:?}", o.lead_out.kind).to_lowercase(), "lead_out_length": round(u.from_mm(o.lead_out.length)),
+        "overcut": round(u.from_mm(o.overcut)),
+    })
+}
+
+pub fn design_check(doc: &Document, ctx: &ApiCtx) -> Vec<String> {
+    let mut out = vec![];
+    let kerf = doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+    let open: usize = doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| !c.closed).count();
+    if open > 0 {
+        out.push(format!("{open} open path(s) will be cut on the line"));
+    }
+    let tiny = doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| c.closed && c.bbox().w().min(c.bbox().h()) < kerf * 1.2).count();
+    if tiny > 0 {
+        out.push(format!("{tiny} shape(s) smaller than the kerf"));
+    }
+    let small = doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| c.closed && c.bbox().w().min(c.bbox().h()) < doc.sheet.thickness).count();
+    if small > 0 {
+        out.push(format!("{small} feature(s) smaller than the material thickness"));
+    }
+    if let Some(m) = machine_of(doc, ctx) {
+        let bed = BBox::from_pts(V2::ZERO, v2(m.bed_w, m.bed_h));
+        let off = doc.entities.iter().filter(|e| !bed.contains_box(&e.bbox())).count();
+        if off > 0 {
+            out.push(format!("{off} shape(s) outside the machine's cutting area"));
+        }
+    }
+    out.extend(cam::generate(doc).warnings);
+    if out.is_empty() {
+        out.push("No problems found".into());
+    }
+    out
+}
+
+/// Quick SVG render of the document and toolpath (for agents and reports).
+pub fn preview_svg(doc: &Document, with_tp: bool) -> String {
+    use std::fmt::Write;
+    let mut bb = BBox::from_pts(V2::ZERO, v2(doc.sheet.w, doc.sheet.h));
+    bb = bb.union(&doc.bbox()).expand(10.0);
+    let h = bb.max.y;
+    let mut s = String::new();
+    let _ = writeln!(s, r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="{} {} {} {}" width="1000" style="background:#1d2129">"##, bb.min.x, h - bb.max.y, bb.w(), bb.h());
+    let _ = writeln!(s, r##"<rect x="0" y="{}" width="{}" height="{}" fill="#2c3340" stroke="#56627a" stroke-width="0.5"/>"##, h - doc.sheet.h, doc.sheet.w, doc.sheet.h);
+    for e in &doc.entities {
+        let [r, g, b] = doc.layer(e.layer).map(|l| l.color).unwrap_or([200, 200, 200]);
+        for c in &e.contours {
+            let _ = writeln!(s, r##"<path d="{}" fill="none" stroke="#{r:02x}{g:02x}{b:02x}" stroke-width="0.6"/>"##, crate::export::contour_path(c, h, 0.0));
+        }
+    }
+    if with_tp {
+        let tp = cam::generate(doc);
+        let mut prev = V2::ZERO;
+        for c in &tp.cuts {
+            let _ = writeln!(s, r##"<line x1="{}" y1="{}" x2="{}" y2="{}" stroke="#5c6880" stroke-width="0.4" stroke-dasharray="3 3"/>"##, prev.x, h - prev.y, c.pierce.x, h - c.pierce.y);
+            let mut d = format!("M{:.3} {:.3}", c.pierce.x, h - c.pierce.y);
+            for seg in c.segs() {
+                let mut pts = vec![];
+                seg.flatten_into(0.1, &mut pts);
+                for q in pts {
+                    let _ = write!(d, " L{:.3} {:.3}", q.x, h - q.y);
+                }
+            }
+            let col = match c.kind {
+                cam::CutKind::Outer => "#d08770",
+                cam::CutKind::Hole => "#ebcb8b",
+                cam::CutKind::Open => "#b48ead",
+            };
+            let _ = writeln!(s, r##"<path d="{d}" fill="none" stroke="{col}" stroke-width="0.5"/>"##);
+            let _ = writeln!(s, r##"<circle cx="{}" cy="{}" r="1.2" fill="none" stroke="#bf616a" stroke-width="0.4"/>"##, c.pierce.x, h - c.pierce.y);
+            prev = c.end();
+        }
+    }
+    s.push_str("</svg>\n");
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn api_end_to_end() {
+        let machines = crate::library::builtin_machines();
+        let posts = crate::post::builtin_posts();
+        let tools = crate::library::builtin_tools();
+        let ctx = ApiCtx { fonts: None, machines: &machines, posts: &posts, tools: &tools };
+        let mut doc = Document::default();
+        doc.machine = machines[0].name.clone();
+        doc.operations.push(Operation::default());
+        let r = execute(&mut doc, &ctx, "add_shape", &json!({"type": "rect", "x": 1, "y": 1, "w": 6, "h": 4, "radius": 0.5})).unwrap();
+        assert!(r["id"].as_u64().is_some());
+        execute(&mut doc, &ctx, "add_shape", &json!({"type": "circle", "x": 4, "y": 3, "d": 1})).unwrap();
+        execute(&mut doc, &ctx, "generate_part", &json!({"kind": "flange", "x": 8, "y": 1})).unwrap();
+        let tp = execute(&mut doc, &ctx, "toolpath", &json!({})).unwrap();
+        assert_eq!(tp["holes"].as_u64().unwrap(), 8);
+        let g = execute(&mut doc, &ctx, "post_gcode", &json!({})).unwrap();
+        assert!(g["head"].as_str().unwrap().starts_with("(v1.6-sc)"));
+        let n = execute(&mut doc, &ctx, "nest", &json!({})).unwrap();
+        assert_eq!(n["unplaced"].as_u64().unwrap(), 0);
+        for c in commands() {
+            let _ = (c.schema)();
+        }
+    }
+}

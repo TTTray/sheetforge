@@ -1,0 +1,702 @@
+//! Importers: DXF, SVG, raster images (traced), and G-code (for preview).
+
+use crate::curves::{fit_arcs, flatten_cubic, flatten_quad};
+use crate::geom::{Contour, V2, Vertex, Xform, v2};
+use std::collections::HashMap;
+
+/// What came out of an import: contours sorted into named layers, in mm.
+#[derive(Default, Debug)]
+pub struct Imported {
+    pub layers: Vec<(String, Vec<Contour>)>,
+    pub warnings: Vec<String>,
+}
+
+impl Imported {
+    fn push(&mut self, layer: &str, c: Contour) {
+        if let Some((_, v)) = self.layers.iter_mut().find(|(n, _)| n == layer) {
+            v.push(c);
+        } else {
+            self.layers.push((layer.to_string(), vec![c]));
+        }
+    }
+    pub fn count(&self) -> usize {
+        self.layers.iter().map(|l| l.1.len()).sum()
+    }
+    pub fn transform(&mut self, xf: &Xform) {
+        for (_, cs) in &mut self.layers {
+            for c in cs {
+                c.transform(xf);
+            }
+        }
+    }
+    pub fn bbox(&self) -> crate::geom::BBox {
+        let mut b = crate::geom::BBox::EMPTY;
+        for (_, cs) in &self.layers {
+            for c in cs {
+                b = b.union(&c.bbox());
+            }
+        }
+        b
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ImportOpts {
+    /// Join endpoints closer than this (mm).
+    pub join_tol: f64,
+    /// Fallback units for unitless files: mm per drawing unit.
+    pub unitless_scale: f64,
+    /// Curve flattening / arc fitting tolerance (mm).
+    pub tol: f64,
+}
+
+impl Default for ImportOpts {
+    fn default() -> Self {
+        ImportOpts { join_tol: 0.05, unitless_scale: 25.4, tol: 0.01 }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Chaining loose segments into contours
+// ---------------------------------------------------------------------------------------------
+
+/// Join open contours whose endpoints meet into longer chains; close chains that loop.
+pub fn chain(open: Vec<Contour>, tol: f64) -> Vec<Contour> {
+    let mut pieces: Vec<Option<Contour>> = open.into_iter().map(Some).collect();
+    let key = |p: V2| ((p.x / tol).round() as i64, (p.y / tol).round() as i64);
+    // Endpoint index: grid cell -> list of (piece index, is_end)
+    let mut grid: HashMap<(i64, i64), Vec<(usize, bool)>> = HashMap::new();
+    for (i, p) in pieces.iter().enumerate() {
+        let p = p.as_ref().unwrap();
+        grid.entry(key(p.start())).or_default().push((i, false));
+        grid.entry(key(p.end())).or_default().push((i, true));
+    }
+    let find = |grid: &HashMap<(i64, i64), Vec<(usize, bool)>>, pieces: &Vec<Option<Contour>>, p: V2, skip: usize| -> Option<(usize, bool)> {
+        let (kx, ky) = key(p);
+        for dx in -1..=1 {
+            for dy in -1..=1 {
+                if let Some(list) = grid.get(&(kx + dx, ky + dy)) {
+                    for &(i, is_end) in list {
+                        if i == skip {
+                            continue;
+                        }
+                        if let Some(c) = &pieces[i] {
+                            let q = if is_end { c.end() } else { c.start() };
+                            if q.near(p, tol) {
+                                return Some((i, is_end));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        None
+    };
+    let mut out = vec![];
+    for i in 0..pieces.len() {
+        let Some(mut cur) = pieces[i].take() else { continue };
+        if cur.closed {
+            out.push(cur);
+            continue;
+        }
+        // Grow forward.
+        loop {
+            if cur.start().near(cur.end(), tol) && cur.verts.len() > 2 {
+                break;
+            }
+            let Some((j, is_end)) = find(&grid, &pieces, cur.end(), usize::MAX) else { break };
+            let mut next = pieces[j].take().unwrap();
+            if is_end {
+                next.reverse();
+            }
+            // cur's last vertex is replaced by next's first (same point).
+            cur.verts.pop();
+            cur.verts.extend(next.verts);
+        }
+        // Grow backward.
+        loop {
+            if cur.start().near(cur.end(), tol) && cur.verts.len() > 2 {
+                break;
+            }
+            let Some((j, is_end)) = find(&grid, &pieces, cur.start(), usize::MAX) else { break };
+            let mut prev = pieces[j].take().unwrap();
+            if !is_end {
+                prev.reverse();
+            }
+            prev.verts.pop();
+            prev.verts.extend(cur.verts);
+            cur = prev;
+        }
+        if cur.verts.len() > 2 && cur.start().near(cur.end(), tol) {
+            cur.verts.pop();
+            cur.closed = true;
+        } else if cur.verts.len() == 2 && cur.verts[0].b.abs() > 0.0 && cur.start().near(cur.end(), tol) {
+            cur.verts.pop();
+            cur.closed = true;
+        }
+        out.push(cur);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------------------------
+// DXF
+// ---------------------------------------------------------------------------------------------
+
+pub fn import_dxf(path: &std::path::Path, opts: &ImportOpts) -> Result<Imported, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("Can't read {}: {e}", path.display()))?;
+    import_dxf_bytes(&bytes, opts)
+}
+
+pub fn import_dxf_bytes(bytes: &[u8], opts: &ImportOpts) -> Result<Imported, String> {
+    let mut cur = std::io::Cursor::new(bytes);
+    match dxf::Drawing::load(&mut cur) {
+        Ok(drawing) => import_dxf_drawing(&drawing, opts),
+        Err(first) => {
+            // Many art sites write sloppy DXF (e.g. "1.0E 20" floats). Clean it up and retry.
+            let fixed = sanitize_dxf(bytes);
+            let mut cur = std::io::Cursor::new(fixed);
+            let drawing = dxf::Drawing::load(&mut cur).map_err(|_| format!("DXF read error: {first}"))?;
+            let mut imp = import_dxf_drawing(&drawing, opts)?;
+            imp.warnings.push("File had formatting errors that were repaired".into());
+            Ok(imp)
+        }
+    }
+}
+
+/// Repair common malformations in ASCII DXF: floats like "1.0E 20" / "1.0E+ 20", stray spaces.
+pub fn sanitize_dxf(bytes: &[u8]) -> Vec<u8> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        let (body, nl) = match line.strip_suffix("\r\n") {
+            Some(b) => (b, "\r\n"),
+            None => match line.strip_suffix('\n') {
+                Some(b) => (b, "\n"),
+                None => (line, ""),
+            },
+        };
+        let t = body.trim();
+        let looks_float = !t.is_empty() && t.chars().all(|c| c.is_ascii_digit() || " .eE+-".contains(c)) && t.chars().any(|c| c.is_ascii_digit());
+        if looks_float && t.contains(' ') {
+            let compact: String = t.chars().filter(|c| *c != ' ').collect();
+            let compact = match compact.find(['e', 'E']) {
+                Some(i) if !compact[i + 1..].starts_with(['+', '-']) => format!("{}E+{}", &compact[..i], &compact[i + 1..]),
+                _ => compact,
+            };
+            out.push_str(&compact);
+        } else {
+            out.push_str(body);
+        }
+        out.push_str(nl);
+    }
+    out.into_bytes()
+}
+
+fn dxf_scale(u: dxf::enums::Units, fallback: f64) -> f64 {
+    use dxf::enums::Units as U;
+    match u {
+        U::Inches => 25.4,
+        U::Feet => 304.8,
+        U::Millimeters => 1.0,
+        U::Centimeters => 10.0,
+        U::Meters => 1000.0,
+        U::Mils => 0.0254,
+        U::Microns => 0.001,
+        U::Yards => 914.4,
+        U::Decimeters => 100.0,
+        _ => fallback,
+    }
+}
+
+fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Imported, String> {
+    let scale = dxf_scale(drawing.header.default_drawing_units, opts.unitless_scale);
+    let blocks: HashMap<String, &dxf::Block> = drawing.blocks().map(|b| (b.name.clone(), b)).collect();
+    let mut loose: HashMap<String, Vec<Contour>> = HashMap::new();
+    let mut out = Imported::default();
+    let mut skipped: HashMap<&'static str, usize> = HashMap::new();
+    let root = Xform::scale(scale, scale);
+    for e in drawing.entities() {
+        dxf_entity(e, &root, &blocks, &mut loose, &mut out, &mut skipped, opts, 0, None);
+    }
+    let mut names: Vec<String> = loose.keys().cloned().collect();
+    names.sort();
+    for name in names {
+        let pieces = loose.remove(&name).unwrap();
+        for c in chain(pieces, opts.join_tol) {
+            out.push(&name, c);
+        }
+    }
+    for (k, n) in skipped {
+        out.warnings.push(format!("Skipped {n} {k} entit{}", if n == 1 { "y" } else { "ies" }));
+    }
+    if drawing.header.default_drawing_units == dxf::enums::Units::Unitless {
+        out.warnings.push(format!("DXF has no units set; assumed 1 unit = {} mm", opts.unitless_scale));
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dxf_entity(
+    e: &dxf::entities::Entity,
+    xf: &Xform,
+    blocks: &HashMap<String, &dxf::Block>,
+    loose: &mut HashMap<String, Vec<Contour>>,
+    out: &mut Imported,
+    skipped: &mut HashMap<&'static str, usize>,
+    opts: &ImportOpts,
+    depth: usize,
+    parent_layer: Option<&str>,
+) {
+    use dxf::entities::EntityType as T;
+    let layer_raw = e.common.layer.as_str();
+    let layer = if layer_raw == "0" { parent_layer.unwrap_or("0") } else { layer_raw };
+    let p = |pt: &dxf::Point| v2(pt.x, pt.y);
+    let mut add = |c: Contour, loose: &mut HashMap<String, Vec<Contour>>, out: &mut Imported| {
+        let c = c.transformed(xf);
+        if c.closed {
+            out.push(layer, c);
+        } else {
+            loose.entry(layer.to_string()).or_default().push(c);
+        }
+    };
+    // Arcs whose extrusion points down are mirrored in X.
+    let ocs = |n: &dxf::Vector| if n.z < 0.0 { Xform::scale(-1.0, 1.0) } else { Xform::IDENTITY };
+    match &e.specific {
+        T::Line(l) => add(Contour::line(p(&l.p1), p(&l.p2)), loose, out),
+        T::Circle(c) => add(Contour::circle(p(&c.center), c.radius).transformed(&ocs(&c.normal)), loose, out),
+        T::Arc(a) => {
+            let s = a.start_angle.to_radians();
+            let mut e_ang = a.end_angle.to_radians();
+            while e_ang <= s {
+                e_ang += std::f64::consts::TAU;
+            }
+            add(Contour::arc(p(&a.center), a.radius, s, e_ang - s).transformed(&ocs(&a.normal)), loose, out)
+        }
+        T::LwPolyline(pl) => {
+            let verts: Vec<Vertex> = pl.vertices.iter().map(|v| Vertex { p: v2(v.x, v.y), b: v.bulge }).collect();
+            let closed = pl.is_closed();
+            let mut c = Contour::new(verts, closed).transformed(&ocs(&pl.extrusion_direction));
+            c.cleanup(1e-9);
+            if !closed && c.verts.len() > 2 && c.start().near(c.end(), 1e-6) {
+                c.verts.pop();
+                c.closed = true;
+            }
+            add(c, loose, out)
+        }
+        T::Polyline(pl) => {
+            let verts: Vec<Vertex> = pl.vertices().map(|v| Vertex { p: v2(v.location.x, v.location.y), b: v.bulge }).collect();
+            let mut c = Contour::new(verts, pl.is_closed());
+            c.cleanup(1e-9);
+            add(c, loose, out)
+        }
+        T::Ellipse(el) => {
+            let c = p(&el.center);
+            let major = v2(el.major_axis.x, el.major_axis.y);
+            let minor = major.perp() * el.minor_axis_ratio;
+            let (t0, mut t1) = (el.start_parameter, el.end_parameter);
+            while t1 <= t0 {
+                t1 += std::f64::consts::TAU;
+            }
+            let full = (t1 - t0 - std::f64::consts::TAU).abs() < 1e-6;
+            let n = 128;
+            let pts: Vec<V2> = (0..=n)
+                .map(|i| {
+                    let t = t0 + (t1 - t0) * i as f64 / n as f64;
+                    c + major * t.cos() + minor * t.sin()
+                })
+                .collect();
+            let pts = if full { pts[..n].to_vec() } else { pts };
+            add(fit_arcs(&pts, full, opts.tol).transformed(&ocs(&el.normal)), loose, out)
+        }
+        T::Spline(sp) => {
+            let pts = spline_points(sp);
+            if pts.len() >= 2 {
+                let closed = sp.is_closed() || (pts.len() > 3 && pts[0].near(*pts.last().unwrap(), 1e-6));
+                let pts = if closed && pts[0].near(*pts.last().unwrap(), 1e-6) { pts[..pts.len() - 1].to_vec() } else { pts };
+                add(fit_arcs(&pts, closed, opts.tol), loose, out)
+            }
+        }
+        T::Solid(s) => {
+            let pts = [p(&s.first_corner), p(&s.second_corner), p(&s.fourth_corner), p(&s.third_corner)];
+            add(Contour::polyline(&pts, true), loose, out)
+        }
+        T::Insert(ins) => {
+            if depth > 16 {
+                return;
+            }
+            if let Some(b) = blocks.get(&ins.name) {
+                let local = Xform::translate(p(&ins.location))
+                    .then_after(&Xform::rotate(ins.rotation.to_radians()))
+                    .then_after(&Xform::scale(ins.x_scale_factor, ins.y_scale_factor))
+                    .then_after(&Xform::translate(-p(&b.base_point)));
+                let rows = ins.row_count.max(1);
+                let cols = ins.column_count.max(1);
+                for r in 0..rows {
+                    for col in 0..cols {
+                        let arr = Xform::translate(v2(col as f64 * ins.column_spacing, r as f64 * ins.row_spacing).rot(ins.rotation.to_radians()));
+                        let full = xf.then_after(&arr).then_after(&local);
+                        for be in &b.entities {
+                            dxf_entity(be, &full, blocks, loose, out, skipped, opts, depth + 1, Some(layer));
+                        }
+                    }
+                }
+            }
+        }
+        T::Text(_) | T::MText(_) => *skipped.entry("text (explode text to outlines in your CAD app, or use the Text tool)").or_default() += 1,
+        T::RotatedDimension(_) | T::RadialDimension(_) | T::DiameterDimension(_) | T::AngularThreePointDimension(_) | T::OrdinateDimension(_) => {
+            *skipped.entry("dimension").or_default() += 1
+        }
+        T::ModelPoint(_) => {}
+        _ => *skipped.entry("other").or_default() += 1,
+    }
+}
+
+fn spline_points(sp: &dxf::entities::Spline) -> Vec<V2> {
+    let deg = sp.degree_of_curve.max(1) as usize;
+    let ctrl: Vec<V2> = sp.control_points.iter().map(|p| v2(p.x, p.y)).collect();
+    let knots = &sp.knot_values;
+    if ctrl.len() > deg && knots.len() == ctrl.len() + deg + 1 {
+        let w: Vec<f64> = if sp.weight_values.len() == ctrl.len() { sp.weight_values.clone() } else { vec![1.0; ctrl.len()] };
+        let (t0, t1) = (knots[deg], knots[ctrl.len()]);
+        let n = (ctrl.len() * 16).clamp(32, 4000);
+        return (0..=n).map(|i| de_boor(deg, knots, &ctrl, &w, t0 + (t1 - t0) * i as f64 / n as f64)).collect();
+    }
+    if sp.fit_points.len() >= 2 {
+        return sp.fit_points.iter().map(|p| v2(p.x, p.y)).collect();
+    }
+    ctrl
+}
+
+fn de_boor(p: usize, u: &[f64], ctrl: &[V2], w: &[f64], t: f64) -> V2 {
+    let n = ctrl.len();
+    // Find knot span.
+    let mut k = p;
+    while k < n - 1 && t >= u[k + 1] {
+        k += 1;
+    }
+    let mut d: Vec<(V2, f64)> = (0..=p).map(|j| (ctrl[j + k - p] * w[j + k - p], w[j + k - p])).collect();
+    for r in 1..=p {
+        for j in (r..=p).rev() {
+            let i = j + k - p;
+            let denom = u[i + p + 1 - r] - u[i];
+            let a = if denom.abs() < 1e-12 { 0.0 } else { (t - u[i]) / denom };
+            d[j] = (d[j - 1].0 * (1.0 - a) + d[j].0 * a, d[j - 1].1 * (1.0 - a) + d[j].1 * a);
+        }
+    }
+    let (pt, wt) = d[p];
+    if wt.abs() < 1e-12 { pt } else { pt * (1.0 / wt) }
+}
+
+// ---------------------------------------------------------------------------------------------
+// SVG
+// ---------------------------------------------------------------------------------------------
+
+pub fn import_svg(data: &[u8], fontdb: Option<std::sync::Arc<fontdb::Database>>, opts: &ImportOpts) -> Result<Imported, String> {
+    let uopts = usvg::Options::default();
+    let resolver = match fontdb {
+        Some(db) => usvg::FontdbResolver::new(move || db),
+        None => usvg::FontdbResolver::default(),
+    };
+    let resolvers = usvg::Resolvers { font: &resolver, ..Default::default() };
+    let tree = usvg::Tree::from_data(data, &uopts, &resolvers).map_err(|e| format!("SVG read error: {e}"))?;
+    let px = 25.4 / 96.0;
+    let h = tree.size().height() as f64;
+    let mut out = Imported::default();
+    let mut loose: Vec<Contour> = vec![];
+    walk_svg(tree.root(), &mut |path: &usvg::Path| {
+        let t = path.abs_transform();
+        let map = |x: f32, y: f32| -> V2 {
+            let (x, y) = (x as f64, y as f64);
+            let wx = t.sx as f64 * x + t.kx as f64 * y + t.tx as f64;
+            let wy = t.ky as f64 * x + t.sy as f64 * y + t.ty as f64;
+            v2(wx * px, (h - wy) * px)
+        };
+        let mut cur: Vec<V2> = vec![];
+        let mut flush = |cur: &mut Vec<V2>, closed: bool, out: &mut Imported, loose: &mut Vec<Contour>| {
+            if cur.len() >= 2 {
+                let mut pts = std::mem::take(cur);
+                let closed = closed || (pts.len() > 2 && pts[0].near(*pts.last().unwrap(), 1e-6));
+                if closed && pts.len() > 1 && pts[0].near(*pts.last().unwrap(), 1e-6) {
+                    pts.pop();
+                }
+                let c = fit_arcs(&pts, closed, opts.tol);
+                if c.closed {
+                    out.push("SVG", c);
+                } else {
+                    loose.push(c);
+                }
+            }
+            cur.clear();
+        };
+        let tol = opts.tol * 0.5;
+        for seg in path.data().segments() {
+            use usvg::tiny_skia_path::PathSegment as S;
+            match seg {
+                S::MoveTo(p) => {
+                    flush(&mut cur, false, &mut out, &mut loose);
+                    cur.push(map(p.x, p.y));
+                }
+                S::LineTo(p) => cur.push(map(p.x, p.y)),
+                S::QuadTo(c, p) => {
+                    let last = *cur.last().unwrap_or(&V2::ZERO);
+                    flatten_quad(last, map(c.x, c.y), map(p.x, p.y), tol, &mut cur);
+                }
+                S::CubicTo(c1, c2, p) => {
+                    let last = *cur.last().unwrap_or(&V2::ZERO);
+                    flatten_cubic(last, map(c1.x, c1.y), map(c2.x, c2.y), map(p.x, p.y), tol, &mut cur);
+                }
+                S::Close => {
+                    let first = cur.first().copied();
+                    flush(&mut cur, true, &mut out, &mut loose);
+                    if let Some(f) = first {
+                        cur.push(f);
+                    }
+                }
+            }
+        }
+        flush(&mut cur, false, &mut out, &mut loose);
+    });
+    for c in chain(loose, opts.join_tol) {
+        out.push("SVG", c);
+    }
+    Ok(out)
+}
+
+fn walk_svg(g: &usvg::Group, f: &mut dyn FnMut(&usvg::Path)) {
+    for node in g.children() {
+        match node {
+            usvg::Node::Group(g) => walk_svg(g, f),
+            usvg::Node::Path(p) => f(p),
+            usvg::Node::Text(t) => walk_svg(t.flattened(), f),
+            usvg::Node::Image(_) => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Raster image tracing
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct TraceOpts {
+    /// 0..255: pixels darker than this are "metal".
+    pub threshold: u8,
+    pub invert: bool,
+    /// Drop specks smaller than this many pixels across.
+    pub speckle: usize,
+    /// Corner threshold in degrees (higher = smoother).
+    pub corner: i32,
+    /// Output width in mm.
+    pub width_mm: f64,
+    pub adaptive: bool,
+}
+
+impl Default for TraceOpts {
+    fn default() -> Self {
+        TraceOpts { threshold: 128, invert: false, speckle: 8, corner: 60, width_mm: 12.0 * 25.4, adaptive: false }
+    }
+}
+
+pub fn load_image(path: &std::path::Path) -> Result<image::RgbaImage, String> {
+    let img = image::open(path).map_err(|e| format!("Image read error: {e}"))?;
+    Ok(img.to_rgba8())
+}
+
+/// Trace a raster image into closed contours (mm), bottom-left at the origin.
+pub fn trace_image(img: &image::RgbaImage, t: &TraceOpts) -> Result<Imported, String> {
+    let (w, h) = img.dimensions();
+    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    for p in img.pixels() {
+        let [r, g, b, a] = p.0;
+        // Composite onto white so transparent areas count as background.
+        let af = a as f32 / 255.0;
+        let mut c = [r, g, b].map(|v| (v as f32 * af + 255.0 * (1.0 - af)).round() as u8);
+        if t.invert {
+            c = c.map(|v| 255 - v);
+        }
+        pixels.extend_from_slice(&[c[0], c[1], c[2], 255]);
+    }
+    let cimg = vtracer::ColorImage { pixels, width: w as usize, height: h as usize };
+    let mut cfg = vtracer::Config::from_preset(vtracer::Preset::Bw);
+    cfg.binary_threshold = t.threshold;
+    cfg.binary_adaptive = t.adaptive;
+    cfg.filter_speckle = t.speckle.max(1);
+    cfg.corner_threshold = t.corner;
+    cfg.mode = vtracer::FitMode::Spline;
+    let svg = cfg.build().map_err(|e| format!("trace: {e:?}"))?.to_svg(&cimg).map_err(|e| format!("trace: {e:?}"))?;
+    let mut imp = import_svg(svg.as_bytes(), None, &ImportOpts { tol: 0.02, ..Default::default() })?;
+    // SVG import assumes 96 dpi; rescale to the requested width.
+    let bb = imp.bbox();
+    if !bb.is_empty() {
+        let px_mm = 25.4 / 96.0;
+        let s = t.width_mm / (w as f64 * px_mm);
+        imp.transform(&Xform::scale(s, s));
+    }
+    // vtracer emits a full-canvas background rectangle in some modes; drop shapes covering the image.
+    let full_w = t.width_mm;
+    for (_, cs) in &mut imp.layers {
+        cs.retain(|c| {
+            let b = c.bbox();
+            !(b.w() > full_w * 0.995 && b.h() > full_w * (h as f64 / w as f64) * 0.995)
+        });
+    }
+    for l in &mut imp.layers {
+        l.0 = "Traced".into();
+    }
+    Ok(imp)
+}
+
+// ---------------------------------------------------------------------------------------------
+// G-code (preview of existing programs)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct GcodePreview {
+    /// (is_rapid, polyline points) in mm.
+    pub paths: Vec<(bool, Vec<V2>)>,
+    pub pierces: Vec<V2>,
+}
+
+pub fn parse_gcode(text: &str) -> GcodePreview {
+    let mut out = GcodePreview::default();
+    let mut scale = 1.0;
+    let mut abs = true;
+    let mut mode = 0; // 0,1,2,3
+    let mut pos = V2::ZERO;
+    let mut cur: Vec<V2> = vec![pos];
+    let mut cur_rapid = true;
+    let push = |out: &mut GcodePreview, cur: &mut Vec<V2>, rapid: bool, at: V2| {
+        if cur.len() > 1 {
+            out.paths.push((rapid, std::mem::take(cur)));
+        }
+        cur.clear();
+        cur.push(at);
+    };
+    for raw in text.lines() {
+        // Strip comments.
+        let mut line = String::new();
+        let mut depth = 0;
+        for ch in raw.chars() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ';' if depth == 0 => break,
+                _ if depth == 0 => line.push(ch.to_ascii_uppercase()),
+                _ => {}
+            }
+        }
+        let mut words: Vec<(char, f64)> = vec![];
+        let chars: Vec<char> = line.chars().filter(|c| !c.is_whitespace()).collect();
+        let mut i = 0;
+        while i < chars.len() {
+            let l = chars[i];
+            if l.is_ascii_alphabetic() {
+                let mut j = i + 1;
+                while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == '.' || chars[j] == '-' || chars[j] == '+') {
+                    j += 1;
+                }
+                let s: String = chars[i + 1..j].iter().collect();
+                if let Ok(v) = s.parse::<f64>() {
+                    words.push((l, v));
+                }
+                i = j;
+            } else {
+                i += 1;
+            }
+        }
+        let mut target = pos;
+        let mut has_xy = false;
+        let (mut ii, mut jj) = (0.0, 0.0);
+        for &(l, v) in &words {
+            match l {
+                'G' => {
+                    let g = (v * 10.0).round() as i32;
+                    match g {
+                        0 => mode = 0,
+                        10 => mode = 1,
+                        20 => mode = 2,
+                        30 => mode = 3,
+                        200 => scale = 25.4,
+                        210 => scale = 1.0,
+                        900 => abs = true,
+                        910 => abs = false,
+                        _ => {}
+                    }
+                }
+                'M' if v as i32 == 3 => out.pierces.push(pos),
+                'X' => {
+                    target.x = if abs { v * scale } else { target.x + v * scale };
+                    has_xy = true;
+                }
+                'Y' => {
+                    target.y = if abs { v * scale } else { target.y + v * scale };
+                    has_xy = true;
+                }
+                'I' => ii = v * scale,
+                'J' => jj = v * scale,
+                _ => {}
+            }
+        }
+        if !has_xy {
+            continue;
+        }
+        let rapid = mode == 0;
+        if rapid != cur_rapid {
+            push(&mut out, &mut cur, cur_rapid, pos);
+            cur_rapid = rapid;
+        }
+        match mode {
+            2 | 3 => {
+                let c = pos + v2(ii, jj);
+                let seg = crate::cam::Move::Arc { to: target, c, ccw: mode == 3 }.seg(pos);
+                seg.flatten_into(0.05, &mut cur);
+            }
+            _ => cur.push(target),
+        }
+        pos = target;
+    }
+    push(&mut out, &mut cur, cur_rapid, pos);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chain_square_from_lines() {
+        let pts = [v2(0.0, 0.0), v2(10.0, 0.0), v2(10.0, 10.0), v2(0.0, 10.0)];
+        let mut lines = vec![];
+        for i in 0..4 {
+            let mut l = Contour::line(pts[i], pts[(i + 1) % 4]);
+            if i == 2 {
+                l.reverse();
+            }
+            lines.push(l);
+        }
+        let out = chain(lines, 0.01);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].closed);
+        assert!((out[0].area().abs() - 100.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn svg_rect_and_circle() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="96" height="96" viewBox="0 0 96 96">
+            <rect x="0" y="0" width="96" height="48" fill="black"/>
+            <circle cx="48" cy="72" r="12" fill="black"/></svg>"#;
+        let imp = import_svg(svg, None, &ImportOpts::default()).unwrap();
+        assert_eq!(imp.count(), 2);
+        let bb = imp.bbox();
+        assert!((bb.w() - 25.4).abs() < 1e-3, "{bb:?}");
+    }
+
+    #[test]
+    fn gcode_parse_basic() {
+        let g = "G20\nG0 X1 Y1\nM3\nG1 X2 Y1 F100\nG2 X2 Y1 I0.5 J0\n";
+        let p = parse_gcode(g);
+        assert_eq!(p.pierces.len(), 1);
+        assert!(p.paths.len() >= 2);
+    }
+}

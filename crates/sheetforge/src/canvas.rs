@@ -1,0 +1,1026 @@
+//! The 2D drawing canvas: view transform, rendering of sheet / shapes / toolpaths / simulation,
+//! selection, snapping and the drawing tools.
+
+use crate::app::App;
+use crate::theme;
+use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
+use sheetforge_core::cam::CutKind;
+use sheetforge_core::doc::Prim;
+use sheetforge_core::geom::{BBox, Contour, Seg, V2, Xform, v2};
+use sheetforge_core::Id;
+use std::f64::consts::PI;
+
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    pub center: V2,
+    /// Pixels per mm.
+    pub scale: f64,
+    pub rect: Rect,
+}
+
+impl Default for View {
+    fn default() -> Self {
+        View { center: v2(300.0, 300.0), scale: 1.0, rect: Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)) }
+    }
+}
+
+impl View {
+    pub fn w2s(&self, p: V2) -> Pos2 {
+        let c = self.rect.center();
+        pos2(c.x + ((p.x - self.center.x) * self.scale) as f32, c.y - ((p.y - self.center.y) * self.scale) as f32)
+    }
+    pub fn s2w(&self, p: Pos2) -> V2 {
+        let c = self.rect.center();
+        v2(self.center.x + (p.x - c.x) as f64 / self.scale, self.center.y - (p.y - c.y) as f64 / self.scale)
+    }
+    pub fn fit(&mut self, bb: BBox) {
+        if bb.is_empty() {
+            return;
+        }
+        let w = bb.w().max(1.0);
+        let h = bb.h().max(1.0);
+        let sx = (self.rect.width() as f64 - 60.0).max(50.0) / w;
+        let sy = (self.rect.height() as f64 - 60.0).max(50.0) / h;
+        self.scale = sx.min(sy).clamp(0.005, 2000.0);
+        self.center = bb.center();
+    }
+    pub fn visible(&self) -> BBox {
+        BBox::from_pts(self.s2w(self.rect.left_bottom()), self.s2w(self.rect.right_top()))
+    }
+    pub fn zoom_at(&mut self, screen: Pos2, factor: f64) {
+        let before = self.s2w(screen);
+        self.scale = (self.scale * factor).clamp(0.005, 5000.0);
+        let after = self.s2w(screen);
+        self.center = self.center + (before - after);
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Pan,
+    Line,
+    Polyline,
+    Rect,
+    Circle,
+    Arc,
+    Polygon,
+    Star,
+    Slot,
+    Ellipse,
+    Text,
+    Measure,
+}
+
+impl Tool {
+    pub fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "Select",
+            Tool::Pan => "Pan",
+            Tool::Line => "Line",
+            Tool::Polyline => "Polyline",
+            Tool::Rect => "Rectangle",
+            Tool::Circle => "Circle",
+            Tool::Arc => "Arc",
+            Tool::Polygon => "Polygon",
+            Tool::Star => "Star",
+            Tool::Slot => "Slot",
+            Tool::Ellipse => "Ellipse",
+            Tool::Text => "Text",
+            Tool::Measure => "Measure",
+        }
+    }
+    pub fn hint(self) -> &'static str {
+        match self {
+            Tool::Select => "Click to select · Shift/Ctrl add · drag box (→ window, ← crossing) · drag shapes to move",
+            Tool::Pan => "Drag to pan · scroll to zoom",
+            Tool::Line => "Click start, click end · Shift = 15° steps · Esc to cancel",
+            Tool::Polyline => "Click points · click the first point to close · Enter / double-click / right-click to finish",
+            Tool::Rect => "Click two corners (or set W/H in the tool bar and click once)",
+            Tool::Circle => "Click centre, then radius (or set Ø in the tool bar)",
+            Tool::Arc => "Click centre, start point, then end point (counter-clockwise)",
+            Tool::Polygon => "Click centre, then a corner",
+            Tool::Star => "Click centre, then an outer point",
+            Tool::Slot => "Click the two end centres (width in the tool bar)",
+            Tool::Ellipse => "Click centre, then a corner of its bounding box",
+            Tool::Text => "Click to place text, then edit it in Properties",
+            Tool::Measure => "Click two points to measure",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SnapKind {
+    Grid,
+    End,
+    Mid,
+    Center,
+}
+
+#[derive(Default)]
+pub struct Interaction {
+    pub pts: Vec<V2>,
+    pub drag_move: Option<(V2, V2)>,
+    pub box_start: Option<Pos2>,
+    pub measure: Option<(V2, V2)>,
+    pub hover: Option<Id>,
+    pub snap: Option<(V2, SnapKind)>,
+    pub cursor: V2,
+    pub last_click_time: f64,
+}
+
+pub struct SimPlan {
+    pub steps: Vec<SimStep>,
+    pub total: f64,
+}
+
+pub struct SimStep {
+    pub t0: f64,
+    pub dur: f64,
+    pub seg: Option<Seg>,
+    pub from: V2,
+    pub to: V2,
+    pub cutting: bool,
+    pub cut: usize,
+}
+
+impl SimPlan {
+    pub fn build(app: &App) -> Option<SimPlan> {
+        let tp = app.toolpath.as_ref()?;
+        let m = app.machine();
+        let mut steps = vec![];
+        let mut t = 0.0;
+        let mut pos = V2::ZERO;
+        for (ci, cut) in tp.cuts.iter().enumerate() {
+            let d = pos.dist(cut.pierce);
+            let dur = d / m.rapid.max(1.0) * 60.0;
+            steps.push(SimStep { t0: t, dur, seg: None, from: pos, to: cut.pierce, cutting: false, cut: ci });
+            t += dur;
+            let tool = &app.doc.operations.get(cut.op).map(|o| o.tool.clone()).unwrap_or_default();
+            let pd = tool.pierce_delay + if tool.ihs { m.ihs_time } else { 0.0 };
+            steps.push(SimStep { t0: t, dur: pd, seg: None, from: cut.pierce, to: cut.pierce, cutting: false, cut: ci });
+            t += pd;
+            for s in cut.segs() {
+                let dur = s.length() / cut.feed.max(1.0) * 60.0;
+                steps.push(SimStep { t0: t, dur, seg: Some(s), from: s.start(), to: s.end(), cutting: true, cut: ci });
+                t += dur;
+            }
+            pos = cut.end();
+        }
+        Some(SimPlan { steps, total: t })
+    }
+    /// Torch position, current cut index and whether it's firing at time t.
+    pub fn at(&self, t: f64) -> (V2, usize, bool) {
+        let idx = self.steps.partition_point(|s| s.t0 + s.dur < t).min(self.steps.len().saturating_sub(1));
+        let Some(s) = self.steps.get(idx) else { return (V2::ZERO, 0, false) };
+        let f = if s.dur > 0.0 { ((t - s.t0) / s.dur).clamp(0.0, 1.0) } else { 1.0 };
+        let p = match &s.seg {
+            Some(seg) => seg.at(f),
+            None => s.from.lerp(s.to, f),
+        };
+        let firing = s.cutting || (s.seg.is_none() && s.from.near(s.to, 1e-9) && f > 0.5);
+        (p, s.cut, firing)
+    }
+}
+
+fn contour_screen(view: &View, c: &Contour, xf: Option<&Xform>) -> Vec<Pos2> {
+    let tol = (0.6 / view.scale).max(1e-4);
+    let pts = c.flatten(tol);
+    match xf {
+        Some(x) => pts.into_iter().map(|p| view.w2s(x.apply(p))).collect(),
+        None => pts.into_iter().map(|p| view.w2s(p)).collect(),
+    }
+}
+
+fn seg_screen(view: &View, s: &Seg, out: &mut Vec<Pos2>) {
+    let tol = (0.6 / view.scale).max(1e-4);
+    if out.is_empty() {
+        out.push(view.w2s(s.start()));
+    }
+    let mut pts = vec![];
+    s.flatten_into(tol, &mut pts);
+    out.extend(pts.into_iter().map(|p| view.w2s(p)));
+}
+
+fn nice_step(min_world: f64) -> f64 {
+    let p = 10f64.powf(min_world.log10().floor());
+    for m in [1.0, 2.0, 5.0, 10.0] {
+        if p * m >= min_world {
+            return p * m;
+        }
+    }
+    p * 10.0
+}
+
+impl App {
+    pub fn canvas_ui(&mut self, ui: &mut egui::Ui) {
+        let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
+        let rect = resp.rect;
+        if self.view.rect != rect {
+            let first = self.view.rect.width() == 800.0 && self.view.rect.height() == 600.0;
+            self.view.rect = rect;
+            if first {
+                self.zoom_sheet();
+            }
+        }
+        let view = self.view;
+        painter.rect_filled(rect, 0.0, theme::CANVAS);
+        self.draw_grid(&painter);
+        self.draw_sheet(&painter);
+
+        // ---------------------------------------------------------------- input
+        let pointer = ui.input(|i| i.pointer.hover_pos());
+        let hovering = pointer.is_some_and(|p| rect.contains(p));
+        if let Some(p) = pointer {
+            self.ix.cursor = view.s2w(p);
+        }
+        if hovering {
+            let (scroll, zoom, mods) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers));
+            if let Some(p) = pointer {
+                if zoom != 1.0 {
+                    self.view.zoom_at(p, zoom as f64);
+                } else if scroll.y != 0.0 && !mods.shift {
+                    self.view.zoom_at(p, (scroll.y as f64 * 0.0025).exp());
+                } else if scroll.x != 0.0 || (mods.shift && scroll.y != 0.0) {
+                    let d = if mods.shift { vec2(scroll.y, 0.0) } else { scroll };
+                    self.view.center = self.view.center - v2(d.x as f64 / self.view.scale, -d.y as f64 / self.view.scale);
+                }
+            }
+        }
+        let panning = resp.dragged_by(egui::PointerButton::Middle)
+            || resp.dragged_by(egui::PointerButton::Secondary)
+            || (self.tool == Tool::Pan && resp.dragged_by(egui::PointerButton::Primary))
+            || (ui.input(|i| i.key_down(egui::Key::Space)) && resp.dragged_by(egui::PointerButton::Primary));
+        if panning {
+            let d = resp.drag_delta();
+            self.view.center = self.view.center - v2(d.x as f64 / self.view.scale, -d.y as f64 / self.view.scale);
+        }
+        let view = self.view;
+
+        // Snapping for drawing tools.
+        let drawing = !matches!(self.tool, Tool::Select | Tool::Pan);
+        self.ix.snap = None;
+        if let Some(p) = pointer.filter(|_| hovering && !panning) {
+            if drawing || self.ix.drag_move.is_some() {
+                self.ix.snap = self.find_snap(p);
+            }
+        }
+        let snapped = self.ix.snap.map(|s| s.0).unwrap_or(self.ix.cursor);
+
+        // Hover pick.
+        self.ix.hover = None;
+        if hovering && !panning && self.ix.box_start.is_none() && self.ix.drag_move.is_none() {
+            if let Some(p) = pointer {
+                self.ix.hover = self.pick(p, 7.0);
+            }
+        }
+
+        if !panning {
+            match self.tool {
+                Tool::Select => self.select_input(&resp, pointer),
+                Tool::Pan => {}
+                _ => self.draw_input(ui, &resp, snapped),
+            }
+        }
+
+        // ---------------------------------------------------------------- render
+        let moving = self.ix.drag_move.map(|(a, b)| Xform::translate(b - a));
+        self.draw_entities(&painter, moving.as_ref());
+        if self.show_toolpath {
+            self.draw_toolpath(&painter);
+        }
+        self.draw_preview(&painter, snapped);
+        if let Some(start) = self.ix.box_start
+            && let Some(p) = pointer
+        {
+            let r = Rect::from_two_pos(start, p);
+            let crossing = p.x < start.x;
+            let col = if crossing { theme::OK } else { theme::ACCENT };
+            painter.rect_filled(r, 0.0, col.gamma_multiply(0.08));
+            if crossing {
+                let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                painter.add(Shape::dashed_line(&pts, Stroke::new(1.0, col), 5.0, 3.0));
+            } else {
+                painter.rect_stroke(r, 0.0, Stroke::new(1.0, col), egui::StrokeKind::Middle);
+            }
+        }
+        if let Some((kind_pos, kind)) = self.ix.snap {
+            let s = view.w2s(kind_pos);
+            let st = Stroke::new(1.5, theme::WARN);
+            match kind {
+                SnapKind::End => {
+                    painter.rect_stroke(Rect::from_center_size(s, vec2(10.0, 10.0)), 0.0, st, egui::StrokeKind::Middle);
+                }
+                SnapKind::Mid => {
+                    painter.add(Shape::closed_line(vec![s + vec2(0.0, -6.0), s + vec2(6.0, 5.0), s + vec2(-6.0, 5.0)], st));
+                }
+                SnapKind::Center => {
+                    painter.circle_stroke(s, 5.5, st);
+                    painter.line_segment([s - vec2(3.0, 0.0), s + vec2(3.0, 0.0)], st);
+                    painter.line_segment([s - vec2(0.0, 3.0), s + vec2(0.0, 3.0)], st);
+                }
+                SnapKind::Grid => {
+                    painter.circle_filled(s, 2.5, theme::WARN);
+                }
+            }
+        }
+        // Crosshair for drawing tools.
+        if drawing
+            && hovering
+            && let Some(_p) = pointer
+        {
+            let s = view.w2s(snapped);
+            let st = Stroke::new(1.0, theme::TEXT_DIM.gamma_multiply(0.6));
+            painter.line_segment([pos2(rect.left(), s.y), pos2(rect.right(), s.y)], st);
+            painter.line_segment([pos2(s.x, rect.top()), pos2(s.x, rect.bottom())], st);
+            let u = self.doc.units;
+            painter.text(
+                s + vec2(12.0, 12.0),
+                egui::Align2::LEFT_TOP,
+                format!("{}, {}", u.fmt(snapped.x), u.fmt(snapped.y)),
+                egui::FontId::monospace(11.0),
+                theme::TEXT_DIM,
+            );
+        }
+        // Hint line.
+        painter.text(
+            rect.left_top() + vec2(10.0, 8.0),
+            egui::Align2::LEFT_TOP,
+            self.tool.hint(),
+            egui::FontId::proportional(11.5),
+            theme::TEXT_DIM,
+        );
+        if self.sim.playing {
+            ui.ctx().request_repaint();
+        }
+    }
+
+    fn zoom_sheet(&mut self) {
+        let mut bb = BBox::from_pts(V2::ZERO, v2(self.doc.sheet.w, self.doc.sheet.h));
+        bb = bb.union(&self.doc.bbox());
+        self.view.fit(bb);
+    }
+
+    pub fn zoom_extents(&mut self) {
+        let bb = self.doc.bbox();
+        if bb.is_empty() {
+            self.zoom_sheet();
+        } else {
+            self.view.fit(bb.expand(bb.w().max(bb.h()) * 0.04));
+        }
+    }
+
+    fn draw_grid(&self, p: &egui::Painter) {
+        let v = &self.view;
+        let units = self.doc.units.scale();
+        let minor = nice_step(14.0 / v.scale / units) * units;
+        let major = minor * if (minor / units).log10().fract().abs() < 1e-6 || (minor / units * 10.0).round() == 10.0 { 10.0 } else { 5.0 };
+        let vis = v.visible();
+        let draw = |step: f64, col: Color32| {
+            if step * v.scale < 6.0 {
+                return;
+            }
+            let x0 = (vis.min.x / step).floor() as i64;
+            let x1 = (vis.max.x / step).ceil() as i64;
+            for i in x0..=x1 {
+                let x = v.w2s(v2(i as f64 * step, 0.0)).x;
+                p.line_segment([pos2(x, v.rect.top()), pos2(x, v.rect.bottom())], Stroke::new(1.0, col));
+            }
+            let y0 = (vis.min.y / step).floor() as i64;
+            let y1 = (vis.max.y / step).ceil() as i64;
+            for i in y0..=y1 {
+                let y = v.w2s(v2(0.0, i as f64 * step)).y;
+                p.line_segment([pos2(v.rect.left(), y), pos2(v.rect.right(), y)], Stroke::new(1.0, col));
+            }
+        };
+        draw(minor, theme::GRID_MINOR);
+        draw(major, theme::GRID_MAJOR);
+        // Axes.
+        let o = v.w2s(V2::ZERO);
+        p.line_segment([o, o + vec2(40.0, 0.0)], Stroke::new(2.0, theme::ERR));
+        p.line_segment([o, o + vec2(0.0, -40.0)], Stroke::new(2.0, theme::OK));
+        p.circle_filled(o, 3.0, theme::TEXT);
+    }
+
+    fn draw_sheet(&self, p: &egui::Painter) {
+        let v = &self.view;
+        let m = self.machine();
+        let bed = Rect::from_two_pos(v.w2s(V2::ZERO), v.w2s(v2(m.bed_w, m.bed_h)));
+        let pts = [bed.left_top(), bed.right_top(), bed.right_bottom(), bed.left_bottom(), bed.left_top()];
+        p.add(Shape::dashed_line(&pts, Stroke::new(1.0, theme::BLUE.gamma_multiply(0.6)), 8.0, 6.0));
+        p.text(bed.left_top() + vec2(4.0, 4.0), egui::Align2::LEFT_TOP, &m.name, egui::FontId::proportional(11.0), theme::BLUE.gamma_multiply(0.8));
+        let sheet = Rect::from_two_pos(v.w2s(V2::ZERO), v.w2s(v2(self.doc.sheet.w, self.doc.sheet.h)));
+        p.rect_filled(sheet, 0.0, theme::SHEET);
+        p.rect_stroke(sheet, 0.0, Stroke::new(1.0, theme::SHEET_EDGE), egui::StrokeKind::Middle);
+        let u = self.doc.units;
+        p.text(
+            sheet.left_bottom() + vec2(0.0, 4.0),
+            egui::Align2::LEFT_TOP,
+            format!("{} × {} {}  ·  {}", u.fmt(self.doc.sheet.w), u.fmt(self.doc.sheet.h), u.suffix(), self.doc.sheet.material),
+            egui::FontId::proportional(11.0),
+            theme::TEXT_DIM,
+        );
+    }
+
+    fn draw_entities(&self, p: &egui::Painter, moving: Option<&Xform>) {
+        let v = &self.view;
+        let vis = v.visible();
+        let problems = self.show_problems;
+        let mut shapes: Vec<Shape> = Vec::with_capacity(self.doc.entities.len());
+        let mut sel_shapes: Vec<Shape> = vec![];
+        for e in &self.doc.entities {
+            let Some(layer) = self.doc.layer(e.layer) else { continue };
+            if !layer.visible {
+                continue;
+            }
+            let selected = self.sel.contains(&e.id);
+            let bb = e.bbox();
+            let xf = if selected { moving } else { None };
+            if xf.is_none() && !bb.intersects(&vis) {
+                continue;
+            }
+            let hovered = self.ix.hover == Some(e.id);
+            let base = theme::layer_color(layer.color);
+            for c in &e.contours {
+                let pts = contour_screen(v, c, xf);
+                if pts.len() < 2 {
+                    continue;
+                }
+                let col = if selected {
+                    theme::SELECT
+                } else if hovered {
+                    theme::HOVER
+                } else if problems && !c.closed {
+                    theme::WARN
+                } else {
+                    base
+                };
+                let w = if selected || hovered { 2.0 } else { 1.3 };
+                if selected {
+                    sel_shapes.push(Shape::line(pts.clone(), Stroke::new(5.0, theme::SELECT.gamma_multiply(0.18))));
+                }
+                if !c.closed && problems {
+                    shapes.push(Shape::line(pts.clone(), Stroke::new(w, col)));
+                    for q in [pts[0], *pts.last().unwrap()] {
+                        shapes.push(Shape::circle_stroke(q, 3.0, Stroke::new(1.0, theme::WARN)));
+                    }
+                } else {
+                    shapes.push(Shape::line(pts, Stroke::new(w, col)));
+                }
+            }
+        }
+        p.extend(sel_shapes);
+        p.extend(shapes);
+        // Selection bounding box with size label.
+        if !self.sel.is_empty() {
+            let mut bb = self.doc.bbox_of(&self.sel);
+            if let Some(x) = moving {
+                bb = BBox::from_pts(x.apply(bb.min), x.apply(bb.max));
+            }
+            if !bb.is_empty() {
+                let r = Rect::from_two_pos(v.w2s(bb.min), v.w2s(bb.max)).expand(4.0);
+                let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                p.add(Shape::dashed_line(&pts, Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.7)), 4.0, 3.0));
+                let u = self.doc.units;
+                p.text(
+                    r.center_top() - vec2(0.0, 3.0),
+                    egui::Align2::CENTER_BOTTOM,
+                    format!("{} × {} {}", u.fmt(bb.w()), u.fmt(bb.h()), u.suffix()),
+                    egui::FontId::proportional(11.0),
+                    theme::ACCENT,
+                );
+            }
+        }
+    }
+
+    fn draw_toolpath(&self, p: &egui::Painter) {
+        let Some(tp) = &self.toolpath else { return };
+        let v = &self.view;
+        let sim_t = if self.sim.active { Some(self.sim.t) } else { None };
+        let (sim_pos, sim_cut, firing) = match (sim_t, &self.sim_plan) {
+            (Some(t), Some(plan)) => {
+                let (pp, c, f) = plan.at(t);
+                (Some(pp), c, f)
+            }
+            _ => (None, usize::MAX, false),
+        };
+        let mut prev = V2::ZERO;
+        for (ci, cut) in tp.cuts.iter().enumerate() {
+            let done = sim_t.is_some() && ci < sim_cut;
+            let future = sim_t.is_some() && ci > sim_cut;
+            // Rapid.
+            if self.show_rapids && !future {
+                let a = v.w2s(prev);
+                let b = v.w2s(cut.pierce);
+                p.add(Shape::dashed_line(&[a, b], Stroke::new(1.0, theme::RAPID), 4.0, 4.0));
+            }
+            let segs = cut.segs();
+            let col = match cut.kind {
+                CutKind::Outer => theme::CUT_OUTER,
+                CutKind::Hole => theme::CUT_HOLE,
+                CutKind::Open => theme::CUT_OPEN,
+            };
+            let alpha = if future { 0.25 } else { 1.0 };
+            let draw_range = |range: std::ops::Range<usize>, c: Color32, w: f32| {
+                let mut pts = vec![];
+                for s in &segs[range] {
+                    seg_screen(v, s, &mut pts);
+                }
+                if pts.len() > 1 {
+                    p.add(Shape::line(pts, Stroke::new(w, c.gamma_multiply(alpha))));
+                }
+            };
+            draw_range(0..cut.profile_start, theme::LEAD, 1.3);
+            draw_range(cut.profile_start..cut.profile_end, if done { col.gamma_multiply(0.55) } else { col }, 1.6);
+            draw_range(cut.profile_end..segs.len(), theme::LEAD, 1.3);
+            // Pierce marker.
+            let ps = v.w2s(cut.pierce);
+            p.circle_stroke(ps, 3.5, Stroke::new(1.2, theme::PIERCE.gamma_multiply(alpha)));
+            // Direction arrow on the longest profile segment.
+            if !future
+                && let Some(s) = segs[cut.profile_start..cut.profile_end].iter().max_by(|a, b| a.length().partial_cmp(&b.length()).unwrap())
+                && s.length() * v.scale > 30.0
+            {
+                let m = v.w2s(s.at(0.5));
+                let t = s.tangent(0.5);
+                let d = vec2(t.x as f32, -t.y as f32);
+                let n = d.rot90();
+                let st = Stroke::new(1.5, col.gamma_multiply(alpha));
+                p.line_segment([m, m - d * 7.0 + n * 4.0], st);
+                p.line_segment([m, m - d * 7.0 - n * 4.0], st);
+            }
+            if self.show_order && !future {
+                p.text(ps + vec2(5.0, -5.0), egui::Align2::LEFT_BOTTOM, format!("{}", ci + 1), egui::FontId::proportional(10.0), theme::TEXT_DIM);
+            }
+            prev = cut.end();
+        }
+        // Simulation: burnt path on the current cut up to the torch, and the torch itself.
+        if let (Some(t), Some(plan), Some(pos)) = (sim_t, &self.sim_plan, sim_pos) {
+            let mut pts = vec![];
+            for st in plan.steps.iter().filter(|s| s.cut == sim_cut && s.cutting && s.t0 <= t) {
+                if let Some(seg) = &st.seg {
+                    let f = ((t - st.t0) / st.dur.max(1e-9)).clamp(0.0, 1.0);
+                    let partial = match *seg {
+                        Seg::Line { a, b } => Seg::Line { a, b: a.lerp(b, f) },
+                        Seg::Arc { a, c, r, start, sweep, .. } => {
+                            Seg::Arc { a, b: c + V2::from_angle(start + sweep * f) * r, c, r, start, sweep: sweep * f }
+                        }
+                    };
+                    seg_screen(v, &partial, &mut pts);
+                }
+            }
+            if pts.len() > 1 {
+                p.add(Shape::line(pts, Stroke::new(2.5, Color32::from_rgb(255, 196, 120))));
+            }
+            let s = v.w2s(pos);
+            if firing {
+                let tt = p.ctx().input(|i| i.time) as f32;
+                let flick = 1.0 + 0.15 * (tt * 40.0).sin();
+                p.circle_filled(s, 14.0 * flick, Color32::from_rgba_unmultiplied(255, 140, 40, 40));
+                p.circle_filled(s, 8.0 * flick, Color32::from_rgba_unmultiplied(255, 180, 90, 90));
+                p.circle_filled(s, 4.0, Color32::from_rgb(255, 245, 220));
+            } else {
+                p.circle_stroke(s, 7.0, Stroke::new(1.5, theme::ACCENT));
+                p.circle_filled(s, 2.0, theme::ACCENT);
+            }
+        }
+    }
+
+    fn draw_preview(&self, p: &egui::Painter, cur: V2) {
+        let v = &self.view;
+        let st = Stroke::new(1.5, theme::ACCENT);
+        if let Some((a, b)) = self.ix.measure {
+            let (sa, sb) = (v.w2s(a), v.w2s(b));
+            p.line_segment([sa, sb], Stroke::new(1.5, theme::WARN));
+            let u = self.doc.units;
+            let d = b - a;
+            p.text(
+                sa.lerp(sb, 0.5) + vec2(8.0, -8.0),
+                egui::Align2::LEFT_BOTTOM,
+                format!("{} {}  (Δx {}, Δy {}, {:.1}°)", u.fmt(d.len()), u.suffix(), u.fmt(d.x), u.fmt(d.y), d.angle().to_degrees()),
+                egui::FontId::proportional(12.0),
+                theme::WARN,
+            );
+        }
+        if self.ix.pts.is_empty() {
+            return;
+        }
+        if let Some(prim) = self.preview_prim(cur) {
+            for c in prim.build(self.fonts.as_deref()) {
+                let pts = contour_screen(v, &c, None);
+                p.add(Shape::line(pts, st));
+            }
+            let u = self.doc.units;
+            let label = match &prim {
+                Prim::Line { a, b } => format!("{} {}  {:.1}°", u.fmt(a.dist(*b)), u.suffix(), (*b - *a).angle().to_degrees()),
+                Prim::Rect { a, b, .. } => format!("{} × {}", u.fmt((b.x - a.x).abs()), u.fmt((b.y - a.y).abs())),
+                Prim::Circle { r, .. } => format!("Ø {}", u.fmt(r * 2.0)),
+                Prim::Polygon { r, .. } | Prim::Star { r_out: r, .. } => format!("R {}", u.fmt(*r)),
+                Prim::Slot { a, b, .. } => format!("L {}", u.fmt(a.dist(*b))),
+                Prim::Ellipse { rx, ry, .. } => format!("{} × {}", u.fmt(rx * 2.0), u.fmt(ry * 2.0)),
+                Prim::Arc { r, sweep, .. } => format!("R {}  {:.1}°", u.fmt(*r), sweep.to_degrees()),
+                Prim::Text(_) => String::new(),
+            };
+            p.text(v.w2s(cur) + vec2(14.0, -14.0), egui::Align2::LEFT_BOTTOM, label, egui::FontId::proportional(12.0), theme::ACCENT);
+        }
+        if self.tool == Tool::Polyline || self.tool == Tool::Arc {
+            let mut pts: Vec<Pos2> = self.ix.pts.iter().map(|p| v.w2s(*p)).collect();
+            if self.tool == Tool::Polyline {
+                pts.push(v.w2s(cur));
+                p.add(Shape::line(pts.clone(), st));
+            } else if self.ix.pts.len() == 1 {
+                p.add(Shape::dashed_line(&[pts[0], v.w2s(cur)], Stroke::new(1.0, theme::ACCENT), 4.0, 3.0));
+            }
+            for q in pts {
+                p.circle_filled(q, 2.5, theme::ACCENT);
+            }
+        }
+    }
+
+    /// The primitive the current tool would create with the given cursor position.
+    pub fn preview_prim(&self, cur: V2) -> Option<Prim> {
+        let pts = &self.ix.pts;
+        let a = *pts.first()?;
+        let o = &self.tool_opts;
+        let cur = self.constrain(a, cur);
+        Some(match self.tool {
+            Tool::Line => {
+                let b = if o.exact_a > 0.0 { a + (cur - a).norm() * o.exact_a } else { cur };
+                Prim::Line { a, b }
+            }
+            Tool::Rect => {
+                let mut b = cur;
+                if o.exact_a > 0.0 {
+                    b.x = a.x + o.exact_a * if cur.x < a.x { -1.0 } else { 1.0 };
+                }
+                if o.exact_b > 0.0 {
+                    b.y = a.y + o.exact_b * if cur.y < a.y { -1.0 } else { 1.0 };
+                }
+                if o.from_center {
+                    let d = b - a;
+                    Prim::Rect { a: a - d, b: a + d, radius: o.corner_radius }
+                } else {
+                    Prim::Rect { a: a.min(b), b: a.max(b), radius: o.corner_radius }
+                }
+            }
+            Tool::Circle => {
+                let r = if o.exact_a > 0.0 { o.exact_a / 2.0 } else { a.dist(cur) };
+                if r < 1e-6 {
+                    return None;
+                }
+                Prim::Circle { c: a, r }
+            }
+            Tool::Polygon => {
+                let r = if o.exact_a > 0.0 { o.exact_a } else { a.dist(cur) };
+                Prim::Polygon { c: a, r, sides: o.sides, rot: (cur - a).angle() }
+            }
+            Tool::Star => {
+                let r = if o.exact_a > 0.0 { o.exact_a } else { a.dist(cur) };
+                Prim::Star { c: a, r_out: r, r_in: r * o.star_ratio, points: o.star_points, rot: (cur - a).angle() }
+            }
+            Tool::Slot => Prim::Slot { a, b: cur, r: o.slot_width / 2.0 },
+            Tool::Ellipse => {
+                let d = cur - a;
+                Prim::Ellipse { c: a, rx: d.x.abs().max(1e-3), ry: d.y.abs().max(1e-3), rot: 0.0 }
+            }
+            Tool::Arc => {
+                if pts.len() < 2 {
+                    return None;
+                }
+                let r = a.dist(pts[1]);
+                let start = (pts[1] - a).angle();
+                let mut sweep = (cur - a).angle() - start;
+                while sweep <= 0.0 {
+                    sweep += 2.0 * PI;
+                }
+                Prim::Arc { c: a, r, start, sweep }
+            }
+            _ => return None,
+        })
+    }
+
+    fn constrain(&self, a: V2, b: V2) -> V2 {
+        let shift = self.ctx_shift;
+        if !shift {
+            return b;
+        }
+        let d = b - a;
+        if matches!(self.tool, Tool::Rect | Tool::Ellipse) {
+            let m = d.x.abs().max(d.y.abs());
+            return a + v2(m * d.x.signum(), m * d.y.signum());
+        }
+        let step = 15f64.to_radians();
+        let ang = (d.angle() / step).round() * step;
+        a + V2::from_angle(ang) * d.len()
+    }
+
+    fn find_snap(&self, screen: Pos2) -> Option<(V2, SnapKind)> {
+        let v = &self.view;
+        let w = v.s2w(screen);
+        let radius_px = 10.0f32;
+        let tol = radius_px as f64 / v.scale;
+        if self.snap_points {
+            let mut best: Option<(V2, SnapKind, f64)> = None;
+            let mut consider = |p: V2, k: SnapKind, best: &mut Option<(V2, SnapKind, f64)>| {
+                let d = p.dist(w);
+                if d <= tol && best.is_none_or(|b| d < b.2) {
+                    *best = Some((p, k, d));
+                }
+            };
+            for e in &self.doc.entities {
+                if self.ix.drag_move.is_some() && self.sel.contains(&e.id) {
+                    continue;
+                }
+                if !e.bbox().expand(tol).contains(w) {
+                    continue;
+                }
+                for c in &e.contours {
+                    if !c.closed && let Some(l) = c.verts.last() {
+                        consider(l.p, SnapKind::End, &mut best);
+                    }
+                    for s in c.segs() {
+                        consider(s.start(), SnapKind::End, &mut best);
+                        consider(s.at(0.5), SnapKind::Mid, &mut best);
+                        if let Seg::Arc { c, .. } = s {
+                            consider(c, SnapKind::Center, &mut best);
+                        }
+                    }
+                }
+                if let Some(Prim::Circle { c, .. } | Prim::Polygon { c, .. } | Prim::Star { c, .. } | Prim::Ellipse { c, .. }) = &e.prim {
+                    consider(*c, SnapKind::Center, &mut best);
+                }
+            }
+            for p in &self.ix.pts {
+                consider(*p, SnapKind::End, &mut best);
+            }
+            if let Some((p, k, _)) = best {
+                return Some((p, k));
+            }
+        }
+        if self.snap_grid {
+            let g = self.grid_size;
+            if g > 0.0 {
+                return Some((v2((w.x / g).round() * g, (w.y / g).round() * g), SnapKind::Grid));
+            }
+        }
+        None
+    }
+
+    pub fn pick(&self, screen: Pos2, px: f32) -> Option<Id> {
+        let w = self.view.s2w(screen);
+        let tol = px as f64 / self.view.scale;
+        let mut best: Option<(Id, f64)> = None;
+        for e in &self.doc.entities {
+            let Some(l) = self.doc.layer(e.layer) else { continue };
+            if !l.visible || l.locked {
+                continue;
+            }
+            if !e.bbox().expand(tol).contains(w) {
+                continue;
+            }
+            let d = e.distance(w);
+            if d <= tol && best.is_none_or(|b| d < b.1) {
+                best = Some((e.id, d));
+            }
+        }
+        // Click inside a closed shape (e.g. a big plate) selects it when nothing is close.
+        if best.is_none() {
+            let mut inside: Option<(Id, f64)> = None;
+            for e in &self.doc.entities {
+                let Some(l) = self.doc.layer(e.layer) else { continue };
+                if !l.visible || l.locked || !e.bbox().contains(w) {
+                    continue;
+                }
+                for c in &e.contours {
+                    if c.closed && c.contains(w) {
+                        let a = c.area().abs();
+                        if inside.is_none_or(|b| a < b.1) {
+                            inside = Some((e.id, a));
+                        }
+                    }
+                }
+            }
+            return inside.map(|x| x.0);
+        }
+        best.map(|b| b.0)
+    }
+
+    fn select_input(&mut self, resp: &egui::Response, pointer: Option<Pos2>) {
+        let mods = resp.ctx.input(|i| i.modifiers);
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && let Some(origin) = resp.ctx.input(|i| i.pointer.press_origin())
+        {
+            let hit = self.pick(origin, 7.0);
+            match hit {
+                Some(id) if self.sel.contains(&id) || !mods.shift => {
+                    if !self.sel.contains(&id) {
+                        self.sel = self.doc.expand_groups(&[id]);
+                    }
+                    let w = self.view.s2w(origin);
+                    self.ix.drag_move = Some((w, w));
+                }
+                _ => {
+                    self.ix.box_start = Some(origin);
+                }
+            }
+        }
+        if let Some((a, _)) = self.ix.drag_move
+            && resp.dragged_by(egui::PointerButton::Primary)
+        {
+            let target = self.ix.snap.filter(|s| s.1 != SnapKind::Grid).map(|s| s.0).unwrap_or_else(|| {
+                let c = self.ix.cursor;
+                if self.snap_grid && self.grid_size > 0.0 {
+                    let d = c - a;
+                    let g = self.grid_size;
+                    a + v2((d.x / g).round() * g, (d.y / g).round() * g)
+                } else {
+                    c
+                }
+            });
+            let target = if mods.shift { self.constrain_axis(a, target) } else { target };
+            self.ix.drag_move = Some((a, target));
+        }
+        if resp.drag_stopped() {
+            if let Some((a, b)) = self.ix.drag_move.take()
+                && !a.near(b, 1e-9)
+            {
+                let ids = self.sel.clone();
+                self.checkpoint();
+                self.doc.transform_entities(&ids, &Xform::translate(b - a), self.fonts.as_deref());
+                self.status(format!("Moved {} object(s)", ids.len()));
+            }
+            if let (Some(start), Some(end)) = (self.ix.box_start.take(), pointer) {
+                let r = Rect::from_two_pos(start, end);
+                let crossing = end.x < start.x;
+                let bb = BBox::from_pts(self.view.s2w(r.left_bottom()), self.view.s2w(r.right_top()));
+                let hits: Vec<Id> = self
+                    .doc
+                    .entities
+                    .iter()
+                    .filter(|e| self.doc.layer(e.layer).is_some_and(|l| l.visible && !l.locked))
+                    .filter(|e| {
+                        let eb = e.bbox();
+                        if crossing {
+                            eb.intersects(&bb) && e.contours.iter().any(|c| c.flatten(0.5).iter().any(|p| bb.contains(*p)) || c.contains(bb.center()))
+                        } else {
+                            bb.contains_box(&eb)
+                        }
+                    })
+                    .map(|e| e.id)
+                    .collect();
+                let hits = self.doc.expand_groups(&hits);
+                if mods.shift || mods.command {
+                    for h in hits {
+                        if !self.sel.contains(&h) {
+                            self.sel.push(h);
+                        }
+                    }
+                } else {
+                    self.sel = hits;
+                }
+            }
+        }
+        if resp.clicked_by(egui::PointerButton::Primary)
+            && let Some(p) = pointer
+        {
+            match self.pick(p, 7.0) {
+                Some(id) => {
+                    let ids = self.doc.expand_groups(&[id]);
+                    if mods.shift || mods.command {
+                        if self.sel.contains(&id) {
+                            self.sel.retain(|x| !ids.contains(x));
+                        } else {
+                            self.sel.extend(ids);
+                        }
+                    } else {
+                        self.sel = ids;
+                    }
+                }
+                None => {
+                    if !mods.shift && !mods.command {
+                        self.sel.clear();
+                    }
+                }
+            }
+        }
+        if resp.double_clicked() && self.sel.len() == 1 {
+            self.right_tab_focus = true;
+        }
+    }
+
+    fn constrain_axis(&self, a: V2, b: V2) -> V2 {
+        let d = b - a;
+        if d.x.abs() > d.y.abs() { v2(b.x, a.y) } else { v2(a.x, b.y) }
+    }
+
+    fn draw_input(&mut self, ui: &egui::Ui, resp: &egui::Response, cur: V2) {
+        let finish_keys = ui.input(|i| i.key_pressed(egui::Key::Enter));
+        let right = resp.clicked_by(egui::PointerButton::Secondary);
+        let dbl = resp.double_clicked();
+        let clicked = resp.clicked_by(egui::PointerButton::Primary);
+        let cur_c = if let Some(a) = self.ix.pts.first() { self.constrain(*a, cur) } else { cur };
+        match self.tool {
+            Tool::Measure => {
+                if clicked {
+                    if self.ix.pts.is_empty() {
+                        self.ix.pts.push(cur);
+                        self.ix.measure = None;
+                    } else {
+                        let a = self.ix.pts[0];
+                        self.ix.measure = Some((a, cur_c));
+                        self.ix.pts.clear();
+                    }
+                } else if let Some(&a) = self.ix.pts.first() {
+                    self.ix.measure = Some((a, cur_c));
+                }
+            }
+            Tool::Polyline => {
+                if clicked {
+                    if self.ix.pts.len() >= 3 && self.ix.pts[0].dist(cur) * self.view.scale < 8.0 {
+                        let pts = std::mem::take(&mut self.ix.pts);
+                        self.add_shape(vec![Contour::polyline(&pts, true)], None);
+                    } else if !dbl {
+                        let p = if let Some(last) = self.ix.pts.last() { self.constrain_from(*last, cur) } else { cur };
+                        if self.ix.pts.last().is_none_or(|l| !l.near(p, 1e-9)) {
+                            self.ix.pts.push(p);
+                        }
+                    }
+                }
+                if (dbl || right || finish_keys) && self.ix.pts.len() >= 2 {
+                    let pts = std::mem::take(&mut self.ix.pts);
+                    self.add_shape(vec![Contour::polyline(&pts, false)], None);
+                }
+            }
+            Tool::Text => {
+                if clicked {
+                    let mut spec = self.tool_opts.text.clone();
+                    spec.pos = cur;
+                    let prim = Prim::Text(spec);
+                    let cs = prim.build(self.fonts.as_deref());
+                    if cs.is_empty() {
+                        self.status("Fonts are still loading — try again in a second".into());
+                    } else {
+                        self.add_shape(cs, Some(prim));
+                    }
+                }
+            }
+            Tool::Arc => {
+                if clicked {
+                    if self.ix.pts.len() < 2 {
+                        self.ix.pts.push(cur);
+                    } else if let Some(prim) = self.preview_prim(cur) {
+                        let cs = prim.build(None);
+                        self.add_shape(cs, Some(prim));
+                    }
+                }
+            }
+            _ => {
+                if clicked {
+                    if self.ix.pts.is_empty() {
+                        self.ix.pts.push(cur);
+                        // With exact sizes set, one click places the shape.
+                        let o = &self.tool_opts;
+                        let one_click = match self.tool {
+                            Tool::Circle | Tool::Polygon | Tool::Star => o.exact_a > 0.0,
+                            Tool::Rect => o.exact_a > 0.0 && o.exact_b > 0.0,
+                            _ => false,
+                        };
+                        if one_click
+                            && let Some(prim) = self.preview_prim(cur + v2(1.0, 1.0))
+                        {
+                            let cs = prim.build(None);
+                            self.add_shape(cs, Some(prim));
+                        }
+                    } else if let Some(prim) = self.preview_prim(cur) {
+                        let cs = prim.build(None);
+                        self.add_shape(cs, Some(prim));
+                    }
+                }
+            }
+        }
+        if right && self.tool != Tool::Polyline {
+            self.ix.pts.clear();
+        }
+    }
+
+    fn constrain_from(&self, a: V2, b: V2) -> V2 {
+        if !self.ctx_shift {
+            return b;
+        }
+        let d = b - a;
+        let step = 15f64.to_radians();
+        let ang = (d.angle() / step).round() * step;
+        a + V2::from_angle(ang) * d.len()
+    }
+
+    fn add_shape(&mut self, contours: Vec<Contour>, prim: Option<Prim>) {
+        self.ix.pts.clear();
+        if contours.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let layer = self.active_layer();
+        let id = self.doc.add_entity(layer, contours, prim);
+        self.sel = vec![id];
+    }
+}

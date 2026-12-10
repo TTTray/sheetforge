@@ -1,0 +1,50 @@
+# SheetForge
+
+**Free, open-source 2D CAD/CAM for CNC plasma tables.** Draw or import your art, set up the cut, simulate it, and post G-code for your table. Think SheetCAM, but free, fast, and friendly.
+
+> ⚠️ Early development. Always test new programs on scrap before cutting real parts.
+
+## Features
+
+- **Import:** DXF (lines, arcs, polylines with bulges, splines, ellipses, blocks; repairs sloppy files), SVG (with text), raster images (auto-trace PNG/JPG into cut paths), and existing G-code for preview.
+- **Draw:** line, polyline, rectangle (rounded), circle, arc, polygon, star, slot, ellipse, and text from any system font. Snapping (end/mid/centre/grid) and exact-size entry.
+- **Edit:** move, rotate, mirror, scale, grid and circular arrays, offset, booleans (union/subtract/intersect), join open paths, explode, group, stencil bridges for floating letter centres.
+- **Make:** parametric generators for flanges, gussets, brackets, involute gears, sprockets, signs with borders, mandala art, bolt circles, and kerf test coupons.
+- **CAM:** auto inside/outside detection by nesting depth, kerf compensation that keeps true arcs, arc and line leads, overcut, inside-first ordering (islands before the holes that free them), small-hole slowdown with THC-off and centre pierce, and etch/mark operations.
+- **Nesting:** true-shape raster nesting with rotations; small parts drop into the holes of big ones.
+- **Simulation:** animated torch with time estimates, pierce count, and cut length.
+- **Post-processors:** editable TOML templates. Ships with:
+  - **Langmuir FireControl** (CrossFire / PRO / XR): IHS probing, H0/H1 THC control, `(PS…)` program-speed line, half-circle splitting, 4-decimal rounding, all per Langmuir's post guide.
+  - LinuxCNC QtPlasmaC, GRBL (no Z), and a generic Z + G31 template for home-built tables.
+- **Machine profiles and cut charts:** PrimeWeld CUT60 and generic 45 A starter charts, all editable.
+- **MCP server:** lets Claude or any MCP client drive SheetForge, either headless or live in the running app.
+
+## Build
+
+```bash
+cargo build --release
+./target/release/sheetforge            # the app
+./target/release/sheetforge-mcp        # MCP server (stdio)
+```
+
+Linux needs the usual X11/Wayland dev libs. Windows builds with the same commands.
+
+## MCP
+
+Add to your MCP client config (e.g. Claude Code):
+
+```bash
+claude mcp add sheetforge -- /path/to/sheetforge-mcp
+```
+
+If the SheetForge app is running (it listens on `127.0.0.1:27879`), tools act on the open document live and you can see it happen. If the app isn't running, the MCP server works headless on its own document.
+
+## Layout
+
+- `crates/sheetforge-core`: geometry, import/export, CAM, nesting, posts, the command API (no UI).
+- `crates/sheetforge`: the egui desktop app.
+- `crates/sheetforge-mcp`: the MCP server.
+
+## License
+
+MIT OR Apache-2.0

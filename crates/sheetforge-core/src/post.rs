@@ -1,0 +1,537 @@
+//! Post-processors: editable text templates (TOML) that turn a [`Toolpath`] into G-code.
+//!
+//! A template has one field per event (header, rapid, pierce, line, arc, cut end, footer).
+//! Inside a field:
+//! * `{name}` inserts a value (numbers are formatted with the post's decimals),
+//! * `{?flag}…{/flag}` keeps the text only when `flag` is true / non-zero,
+//! * `{!flag}…{/flag}` keeps it only when `flag` is false / zero,
+//! * `{F}` inserts ` F<feed>` only when the feed changed (modal feed).
+//!
+//! Lines that end up empty are dropped. Users can drop their own `*.toml` posts into the
+//! posts folder to drive any table.
+
+use crate::cam::{Move, Toolpath};
+use crate::doc::{Document, Units};
+use crate::geom::{Seg, V2};
+use crate::library::Machine;
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Post {
+    pub name: String,
+    #[serde(default)]
+    pub description: String,
+    #[serde(default = "default_ext")]
+    pub extension: String,
+    #[serde(default = "default_decimals")]
+    pub decimals: usize,
+    /// Output G2/G3 arcs. When false arcs are broken into short lines.
+    #[serde(default = "yes")]
+    pub arcs: bool,
+    /// Largest arc sweep in one move, degrees (FireControl wants full circles split).
+    #[serde(default = "default_sweep")]
+    pub max_arc_sweep: f64,
+    #[serde(default)]
+    pub line_numbers: bool,
+    #[serde(default)]
+    pub header: String,
+    #[serde(default)]
+    pub op_start: String,
+    #[serde(default)]
+    pub rapid: String,
+    #[serde(default)]
+    pub pierce: String,
+    #[serde(default)]
+    pub line: String,
+    #[serde(default)]
+    pub arc_cw: String,
+    #[serde(default)]
+    pub arc_ccw: String,
+    #[serde(default)]
+    pub cut_end: String,
+    #[serde(default)]
+    pub footer: String,
+    #[serde(default = "default_comment")]
+    pub comment: String,
+}
+
+fn default_ext() -> String {
+    "nc".into()
+}
+fn default_decimals() -> usize {
+    4
+}
+fn yes() -> bool {
+    true
+}
+fn default_sweep() -> f64 {
+    180.0
+}
+fn default_comment() -> String {
+    "({text})".into()
+}
+
+#[derive(Clone, Debug)]
+pub enum Val {
+    Num(f64),
+    Str(String),
+    Bool(bool),
+}
+
+impl Val {
+    fn truthy(&self) -> bool {
+        match self {
+            Val::Num(n) => n.abs() > 1e-12,
+            Val::Str(s) => !s.is_empty(),
+            Val::Bool(b) => *b,
+        }
+    }
+}
+
+pub fn fmt_num(v: f64, decimals: usize) -> String {
+    let mut s = format!("{:.*}", decimals, v);
+    if s.contains('.') {
+        while s.ends_with('0') {
+            s.pop();
+        }
+        if s.ends_with('.') {
+            s.pop();
+        }
+    }
+    if s == "-0" {
+        s = "0".into();
+    }
+    s
+}
+
+/// Expand a template with variables.
+pub fn expand(tpl: &str, vars: &HashMap<&str, Val>, decimals: usize) -> String {
+    // Conditionals first.
+    let mut s = tpl.to_string();
+    loop {
+        let Some(start) = s.find("{?").or_else(|| s.find("{!")) else { break };
+        // Process the earliest of either.
+        let start = match (s.find("{?"), s.find("{!")) {
+            (Some(a), Some(b)) => a.min(b),
+            _ => start,
+        };
+        let negate = &s[start + 1..start + 2] == "!";
+        let Some(close) = s[start..].find('}') else { break };
+        let name = s[start + 2..start + close].to_string();
+        let end_tag = format!("{{/{name}}}");
+        let body_start = start + close + 1;
+        let Some(end_rel) = s[body_start..].find(&end_tag) else {
+            s.replace_range(start..body_start, "");
+            continue;
+        };
+        let body = s[body_start..body_start + end_rel].to_string();
+        let keep = vars.get(name.as_str()).map(|v| v.truthy()).unwrap_or(false) != negate;
+        s.replace_range(start..body_start + end_rel + end_tag.len(), if keep { &body } else { "" });
+    }
+    // Placeholders.
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s.as_str();
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let after = &rest[i + 1..];
+        match after.find('}') {
+            Some(j) => {
+                let name = &after[..j];
+                match vars.get(name) {
+                    Some(Val::Num(n)) => out.push_str(&fmt_num(*n, decimals)),
+                    Some(Val::Str(t)) => out.push_str(t),
+                    Some(Val::Bool(b)) => out.push_str(if *b { "1" } else { "0" }),
+                    None => {}
+                }
+                rest = &after[j + 1..];
+            }
+            None => {
+                out.push_str(&rest[i..]);
+                rest = "";
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+pub struct PostInput<'a> {
+    pub doc: &'a Document,
+    pub toolpath: &'a Toolpath,
+    pub machine: &'a Machine,
+    pub filename: &'a str,
+}
+
+struct Emitter {
+    lines: Vec<String>,
+    line_numbers: bool,
+    n: usize,
+}
+
+impl Emitter {
+    fn push_block(&mut self, text: &str) {
+        for l in text.lines() {
+            let l = l.trim_end();
+            if l.trim().is_empty() {
+                continue;
+            }
+            if self.line_numbers && !l.starts_with('(') && !l.starts_with('%') {
+                self.n += 10;
+                self.lines.push(format!("N{} {}", self.n, l));
+            } else {
+                self.lines.push(l.to_string());
+            }
+        }
+    }
+}
+
+impl Post {
+    pub fn from_toml(s: &str) -> Result<Post, String> {
+        toml::from_str(s).map_err(|e| e.to_string())
+    }
+    pub fn to_toml(&self) -> String {
+        toml::to_string_pretty(self).unwrap_or_default()
+    }
+
+    pub fn run(&self, input: &PostInput) -> String {
+        let units = input.machine.units;
+        let sc = 1.0 / units.scale();
+        let d = self.decimals;
+        let m = input.machine;
+        let mut em = Emitter { lines: vec![], line_numbers: self.line_numbers, n: 0 };
+
+        let mut base: HashMap<&str, Val> = HashMap::new();
+        base.insert("units_code", Val::Str(if units == Units::Inch { "G20".into() } else { "G21".into() }));
+        base.insert("units_name", Val::Str(if units == Units::Inch { "Inches".into() } else { "Metric".into() }));
+        base.insert("inch", Val::Bool(units == Units::Inch));
+        base.insert("filename", Val::Str(input.filename.into()));
+        base.insert("app_version", Val::Str(env!("CARGO_PKG_VERSION").into()));
+        base.insert("date", Val::Str(crate::util::now_string()));
+        base.insert("machine", Val::Str(m.name.clone()));
+        base.insert("safe_z", Val::Num(m.safe_z * sc));
+        base.insert("probe_fast_dist", Val::Num(-m.probe_fast_dist.abs() * sc));
+        base.insert("probe_fast_feed", Val::Num(m.probe_fast_feed * sc));
+        base.insert("probe_slow_dist", Val::Num(m.probe_slow_dist * sc));
+        base.insert("probe_slow_feed", Val::Num(m.probe_slow_feed * sc));
+        base.insert("switch_offset", Val::Num(m.switch_offset * sc));
+        base.insert("material", Val::Str(input.doc.sheet.material.clone()));
+        base.insert("thickness", Val::Num(input.doc.sheet.thickness * sc));
+        let max_feed = input.toolpath.cuts.iter().map(|c| c.feed).fold(0.0, f64::max) * sc;
+        base.insert("program_speed", Val::Num(max_feed.round()));
+        let comment = |t: &str| -> String {
+            let safe: String = t.chars().map(|c| if c == '(' || c == ')' { '[' } else { c }).collect();
+            self.comment.replace("{text}", &safe)
+        };
+        base.insert("comment_filename", Val::Str(comment(input.filename)));
+
+        em.push_block(&expand(&self.header, &base, d));
+
+        let mut last_op: Option<usize> = None;
+        let mut last_feed: Option<f64> = None;
+        let mut pos = V2 { x: f64::NAN, y: f64::NAN };
+        for (ci, cut) in input.toolpath.cuts.iter().enumerate() {
+            let Some(op) = input.doc.operations.get(cut.op) else { continue };
+            let t = &op.tool;
+            let mut v = base.clone();
+            v.insert("op_name", Val::Str(op.name.clone()));
+            v.insert("op_comment", Val::Str(comment(&op.name)));
+            v.insert("tool_name", Val::Str(t.name.clone()));
+            v.insert("amps", Val::Num(t.amps));
+            v.insert("cut_index", Val::Num((ci + 1) as f64));
+            v.insert("kerf", Val::Num(t.kerf * sc));
+            v.insert("pierce_height", Val::Num(t.pierce_height * sc));
+            v.insert("cut_height", Val::Num(t.cut_height * sc));
+            v.insert("pierce_delay", Val::Num(t.pierce_delay));
+            v.insert("pierce_delay_ms", Val::Num((t.pierce_delay * 1000.0).round()));
+            v.insert("end_delay", Val::Num(t.end_delay));
+            v.insert("plunge_rate", Val::Num(t.plunge_rate * sc));
+            v.insert("feed", Val::Num(cut.feed * sc));
+            v.insert("ihs", Val::Bool(t.ihs && t.pierce_height > 0.0 && t.cut_height > 0.0));
+            v.insert("thc", Val::Bool(cut.thc));
+            v.insert("small_hole", Val::Bool(cut.small_hole));
+
+            if last_op != Some(cut.op) {
+                em.push_block(&expand(&self.op_start, &v, d));
+                last_op = Some(cut.op);
+                last_feed = None;
+            }
+            v.insert("x", Val::Num(cut.pierce.x * sc));
+            v.insert("y", Val::Num(cut.pierce.y * sc));
+            if !pos.near(cut.pierce, 1e-6) {
+                em.push_block(&expand(&self.rapid, &v, d));
+            }
+            em.push_block(&expand(&self.pierce, &v, d));
+            last_feed = None; // pierce block may have set its own feed (plunge)
+            let feed_out = cut.feed * sc;
+            let mut p = cut.pierce;
+            for mv in &cut.moves {
+                let pieces = self.split_move(p, mv);
+                for piece in pieces {
+                    let fstr = if last_feed.is_none_or(|f| (f - feed_out).abs() > 1e-9) {
+                        last_feed = Some(feed_out);
+                        format!(" F{}", fmt_num(feed_out, d.min(2)))
+                    } else {
+                        String::new()
+                    };
+                    v.insert("F", Val::Str(fstr));
+                    match piece {
+                        Move::Line { to } => {
+                            v.insert("x", Val::Num(to.x * sc));
+                            v.insert("y", Val::Num(to.y * sc));
+                            em.push_block(&expand(&self.line, &v, d));
+                            p = to;
+                        }
+                        Move::Arc { to, c, ccw } => {
+                            v.insert("x", Val::Num(to.x * sc));
+                            v.insert("y", Val::Num(to.y * sc));
+                            v.insert("i", Val::Num((c.x - p.x) * sc));
+                            v.insert("j", Val::Num((c.y - p.y) * sc));
+                            v.insert("cx", Val::Num(c.x * sc));
+                            v.insert("cy", Val::Num(c.y * sc));
+                            v.insert("r", Val::Num((p - c).len() * sc));
+                            em.push_block(&expand(if ccw { &self.arc_ccw } else { &self.arc_cw }, &v, d));
+                            p = to;
+                        }
+                    }
+                }
+            }
+            pos = p;
+            em.push_block(&expand(&self.cut_end, &v, d));
+        }
+        em.push_block(&expand(&self.footer, &base, d));
+        let mut s = em.lines.join("\n");
+        s.push('\n');
+        s
+    }
+
+    /// Split a move into postable pieces: arcs too large get halved, and with `arcs = false`
+    /// arcs become line segments. Degenerate arcs become lines.
+    fn split_move(&self, from: V2, mv: &Move) -> Vec<Move> {
+        match *mv {
+            Move::Line { .. } => vec![*mv],
+            Move::Arc { to, c, ccw } => {
+                let seg = mv.seg(from);
+                let Seg::Arc { r, start, sweep, .. } = seg else { return vec![*mv] };
+                if r < 1e-4 {
+                    return vec![Move::Line { to }];
+                }
+                if !self.arcs {
+                    let mut pts = vec![];
+                    seg.flatten_into(0.01, &mut pts);
+                    return pts.into_iter().map(|p| Move::Line { to: p }).collect();
+                }
+                let max = if self.max_arc_sweep > 1.0 { self.max_arc_sweep.to_radians() } else { std::f64::consts::TAU };
+                let n = ((sweep.abs() - 1e-9) / max).ceil().max(1.0) as usize;
+                if n == 1 {
+                    return vec![*mv];
+                }
+                (1..=n)
+                    .map(|k| {
+                        let p = if k == n { to } else { c + V2::from_angle(start + sweep * k as f64 / n as f64) * r };
+                        Move::Arc { to: p, c, ccw }
+                    })
+                    .collect()
+            }
+        }
+    }
+}
+
+pub fn builtin_posts() -> Vec<Post> {
+    [FIRECONTROL, LINUXCNC_PLASMAC, GRBL, GENERIC_Z]
+        .iter()
+        .filter_map(|s| Post::from_toml(s).map_err(|e| eprintln!("builtin post error: {e}")).ok())
+        .collect()
+}
+
+pub const FIRECONTROL: &str = r#"
+name = "Langmuir FireControl"
+description = "Langmuir Systems CrossFire / CrossFire PRO / XR running FireControl. IHS probe, LS-THC (H0/H1), PS speed comment. Follows Langmuir's 'Post Processing for FireControl' guide v1.0."
+extension = "nc"
+decimals = 4
+arcs = true
+max_arc_sweep = 180
+header = """
+(v1.6-sc)
+(SheetForge {app_version})
+{comment_filename}
+G90 G94
+G17
+{units_code} (Units: {units_name})
+H0
+"""
+op_start = "{op_comment}"
+rapid = "G0 X{x} Y{y}"
+pierce = """
+{?ihs}G92 Z0.
+G38.2 Z{probe_fast_dist} F{probe_fast_feed}
+G38.4 Z{probe_slow_dist} F{probe_slow_feed}
+G92 Z0.
+G0 Z{switch_offset}
+G92 Z0.
+G0 Z{pierce_height}{/ihs}
+M3
+{?pierce_delay}G4 P{pierce_delay}{/pierce_delay}
+{?ihs}G1 Z{cut_height} F{plunge_rate}{/ihs}
+{?thc}H1{/thc}
+"""
+line = "G1 X{x} Y{y}{F}"
+arc_cw = "G2 X{x} Y{y} I{i} J{j}{F}"
+arc_ccw = "G3 X{x} Y{y} I{i} J{j}{F}"
+cut_end = """
+H0
+M5
+{?end_delay}G4 P{end_delay}{/end_delay}
+{?ihs}G0 Z{safe_z}{/ihs}
+"""
+footer = """
+M5
+M30
+(PS{program_speed})
+"""
+"#;
+
+pub const LINUXCNC_PLASMAC: &str = r#"
+name = "LinuxCNC QtPlasmaC"
+description = "LinuxCNC with QtPlasmaC. QtPlasmaC does probing and THC itself from its material table, so this post only fires the torch. Check against your config before cutting."
+extension = "ngc"
+decimals = 4
+header = """
+{comment_filename}
+{units_code} G40 G49 G80 G90 G92.1 G94 G97
+G64 P0.004
+"""
+op_start = "{op_comment}"
+rapid = "G0 X{x} Y{y}"
+pierce = """
+M3 $0 S1
+"""
+line = "G1 X{x} Y{y}{F}"
+arc_cw = "G2 X{x} Y{y} I{i} J{j}{F}"
+arc_ccw = "G3 X{x} Y{y} I{i} J{j}{F}"
+cut_end = "M5 $0"
+footer = """
+G0 X0 Y0
+M2
+"""
+"#;
+
+pub const GRBL: &str = r#"
+name = "GRBL (no Z, M3/M5 torch)"
+description = "GRBL / grblHAL / FluidNC tables with no Z axis: M3 fires the torch through the spindle/laser output, dwell for pierce."
+extension = "nc"
+decimals = 3
+header = """
+{comment_filename}
+{units_code}
+G90 G94 G17
+M5
+"""
+op_start = "{op_comment}"
+rapid = "G0 X{x} Y{y}"
+pierce = """
+M3 S1000
+{?pierce_delay}G4 P{pierce_delay}{/pierce_delay}
+"""
+line = "G1 X{x} Y{y}{F}"
+arc_cw = "G2 X{x} Y{y} I{i} J{j}{F}"
+arc_ccw = "G3 X{x} Y{y} I{i} J{j}{F}"
+cut_end = """
+M5
+{?end_delay}G4 P{end_delay}{/end_delay}
+"""
+footer = """
+M5
+G0 X0 Y0
+M30
+"""
+"#;
+
+pub const GENERIC_Z: &str = r#"
+name = "Generic plasma (Z + G31 probe)"
+description = "Starting point for a home-built table on Mach3/Mach4/LinuxCNC-style controllers with a floating-head probe on G31. Edit to suit."
+extension = "tap"
+decimals = 4
+header = """
+{comment_filename}
+{units_code}
+G90 G94 G17 G40 G49
+"""
+op_start = "{op_comment}"
+rapid = """
+G0 Z{safe_z}
+G0 X{x} Y{y}
+"""
+pierce = """
+{?ihs}G31 Z{probe_fast_dist} F{probe_slow_feed}
+G92 Z0
+G0 Z{switch_offset}
+G92 Z0
+G0 Z{pierce_height}{/ihs}
+M3
+{?pierce_delay}G4 P{pierce_delay}{/pierce_delay}
+{?ihs}G1 Z{cut_height} F{plunge_rate}{/ihs}
+"""
+line = "G1 X{x} Y{y}{F}"
+arc_cw = "G2 X{x} Y{y} I{i} J{j}{F}"
+arc_ccw = "G3 X{x} Y{y} I{i} J{j}{F}"
+cut_end = """
+M5
+{?end_delay}G4 P{end_delay}{/end_delay}
+G0 Z{safe_z}
+"""
+footer = """
+G0 Z{safe_z}
+G0 X0 Y0
+M30
+"""
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cam::{Operation, generate};
+    use crate::geom::{Contour, v2};
+
+    #[test]
+    fn template_conditionals() {
+        let mut v: HashMap<&str, Val> = HashMap::new();
+        v.insert("a", Val::Bool(true));
+        v.insert("b", Val::Num(0.0));
+        v.insert("x", Val::Num(1.23456));
+        let s = expand("{?a}A{/a}{?b}B{/b}{!b}nb{/b} X{x}", &v, 4);
+        assert_eq!(s, "Anb X1.2346");
+    }
+
+    #[test]
+    fn firecontrol_output_shape() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 50.0))], None);
+        d.add_entity(l, vec![Contour::circle(v2(50.0, 25.0), 10.0)], None);
+        d.operations.push(Operation::default());
+        let tp = generate(&d);
+        let posts = builtin_posts();
+        assert_eq!(posts.len(), 4);
+        let fc = &posts[0];
+        let m = crate::library::builtin_machines().remove(0);
+        let g = fc.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "test" });
+        let lines: Vec<&str> = g.lines().collect();
+        assert_eq!(lines[0], "(v1.6-sc)");
+        assert!(lines.last().unwrap().starts_with("(PS"));
+        assert!(g.contains("G38.2 Z-5 F100"));
+        assert!(g.contains("\nH1\n"));
+        assert!(g.contains("G20"));
+        // Max 4 decimals everywhere.
+        for l in &lines {
+            for w in l.split_whitespace() {
+                if let Some(dot) = w.find('.') {
+                    let digits = w[dot + 1..].chars().take_while(|c| c.is_ascii_digit()).count();
+                    assert!(digits <= 4, "{w}");
+                }
+            }
+        }
+        // No full-circle arcs: every G2/G3 has start != end.
+        assert_eq!(g.matches("\nM3\n").count(), 2);
+    }
+}

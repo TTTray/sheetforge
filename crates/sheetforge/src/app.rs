@@ -1,0 +1,1382 @@
+//! Application state, layout (ribbon, side panels, status bar) and actions.
+
+use crate::canvas::{Interaction, SimPlan, Tool, View};
+use crate::icons::{self, Icon};
+use crate::theme;
+use egui::RichText;
+use sheetforge_core::cam::{self, Operation, Toolpath};
+use sheetforge_core::doc::{Document, Entity};
+use sheetforge_core::geom::{BBox, Contour, V2, Xform, v2};
+use sheetforge_core::import::{self, GcodePreview, ImportOpts, Imported};
+use sheetforge_core::library::{self, Machine};
+use sheetforge_core::post::{self, Post};
+use sheetforge_core::text::{FontLib, TextSpec};
+use sheetforge_core::{Id, Units};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::mpsc::Receiver;
+
+pub struct ToolOpts {
+    pub sides: usize,
+    pub star_points: usize,
+    pub star_ratio: f64,
+    pub slot_width: f64,
+    pub corner_radius: f64,
+    pub from_center: bool,
+    /// Exact size overrides (mm). 0 = follow the cursor.
+    pub exact_a: f64,
+    pub exact_b: f64,
+    pub text: TextSpec,
+}
+
+impl Default for ToolOpts {
+    fn default() -> Self {
+        ToolOpts {
+            sides: 6,
+            star_points: 5,
+            star_ratio: 0.45,
+            slot_width: 0.5 * 25.4,
+            corner_radius: 0.0,
+            from_center: false,
+            exact_a: 0.0,
+            exact_b: 0.0,
+            text: TextSpec::default(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub struct Sim {
+    pub active: bool,
+    pub playing: bool,
+    pub t: f64,
+    pub speed: f64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum LeftTab {
+    Objects,
+    Operations,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Ribbon {
+    Draw,
+    Modify,
+    Cam,
+    Make,
+}
+
+pub struct Library {
+    pub machines: Vec<Machine>,
+    pub posts: Vec<Post>,
+    pub tools: Vec<cam::Tool>,
+}
+
+pub struct App {
+    pub doc: Document,
+    pub path: Option<PathBuf>,
+    pub saved_doc: Document,
+    pub undo: Vec<Document>,
+    pub redo: Vec<Document>,
+    pub last_checkpoint: (String, f64),
+    pub sel: Vec<Id>,
+    pub view: View,
+    pub tool: Tool,
+    pub tool_opts: ToolOpts,
+    pub ix: Interaction,
+    pub fonts: Option<Arc<FontLib>>,
+    font_rx: Option<Receiver<FontLib>>,
+    pub lib: Library,
+    pub toolpath: Option<Toolpath>,
+    tp_source: Option<(Vec<Entity>, Vec<Operation>)>,
+    pub sim: Sim,
+    pub sim_plan: Option<SimPlan>,
+    pub show_toolpath: bool,
+    pub show_rapids: bool,
+    pub show_order: bool,
+    pub show_problems: bool,
+    pub snap_grid: bool,
+    pub snap_points: bool,
+    pub grid_size: f64,
+    pub ctx_shift: bool,
+    pub right_tab_focus: bool,
+    pub left_tab: LeftTab,
+    pub ribbon: Ribbon,
+    pub selected_op: Option<usize>,
+    pub status_msg: (String, f64),
+    pub gcode_preview: Option<GcodePreview>,
+    pub clipboard: Vec<Entity>,
+    pub dialogs: crate::dialogs::Dialogs,
+    pub time: f64,
+    pub control: Option<crate::control::ControlServer>,
+    pub screenshot_waiters: Vec<std::sync::mpsc::Sender<Result<serde_json::Value, String>>>,
+}
+
+pub fn config_dir() -> PathBuf {
+    if let Ok(x) = std::env::var("SHEETFORGE_CONFIG") {
+        return PathBuf::from(x);
+    }
+    #[cfg(windows)]
+    if let Ok(a) = std::env::var("APPDATA") {
+        return PathBuf::from(a).join("SheetForge");
+    }
+    if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
+        return PathBuf::from(x).join("sheetforge");
+    }
+    std::env::var("HOME").map(|h| PathBuf::from(h).join(".config/sheetforge")).unwrap_or_else(|_| PathBuf::from("."))
+}
+
+impl Library {
+    pub fn load() -> Library {
+        let dir = config_dir();
+        let mut posts = post::builtin_posts();
+        if let Ok(rd) = std::fs::read_dir(dir.join("posts")) {
+            for e in rd.flatten() {
+                if e.path().extension().is_some_and(|x| x == "toml")
+                    && let Ok(s) = std::fs::read_to_string(e.path())
+                {
+                    match Post::from_toml(&s) {
+                        Ok(p) => {
+                            posts.retain(|q| q.name != p.name);
+                            posts.push(p);
+                        }
+                        Err(err) => eprintln!("post {}: {err}", e.path().display()),
+                    }
+                }
+            }
+        }
+        let machines = std::fs::read_to_string(dir.join("machines.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<Machine>>(&s).ok())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(library::builtin_machines);
+        let tools = std::fs::read_to_string(dir.join("tools.json"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<Vec<cam::Tool>>(&s).ok())
+            .filter(|v| !v.is_empty())
+            .unwrap_or_else(library::builtin_tools);
+        Library { machines, posts, tools }
+    }
+    pub fn save(&self) -> Result<(), String> {
+        let dir = config_dir();
+        std::fs::create_dir_all(dir.join("posts")).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("machines.json"), serde_json::to_string_pretty(&self.machines).unwrap()).map_err(|e| e.to_string())?;
+        std::fs::write(dir.join("tools.json"), serde_json::to_string_pretty(&self.tools).unwrap()).map_err(|e| e.to_string())?;
+        Ok(())
+    }
+    pub fn save_post(&self, p: &Post) -> Result<PathBuf, String> {
+        let dir = config_dir().join("posts");
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let fname: String = p.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+        let path = dir.join(format!("{fname}.toml"));
+        std::fs::write(&path, p.to_toml()).map_err(|e| e.to_string())?;
+        Ok(path)
+    }
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, control_port: Option<u16>, open: Option<PathBuf>) -> App {
+        theme::apply(&cc.egui_ctx);
+        theme::install_fallback_fonts(&cc.egui_ctx);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = cc.egui_ctx.clone();
+        std::thread::spawn(move || {
+            let f = FontLib::load();
+            let _ = tx.send(f);
+            ctx.request_repaint();
+        });
+        let lib = Library::load();
+        let mut doc = Document::default();
+        if let Some(m) = lib.machines.first() {
+            doc.machine = m.name.clone();
+            doc.sheet.w = m.bed_w;
+            doc.sheet.h = m.bed_h;
+        }
+        doc.operations.push(Operation::default());
+        let control = control_port.and_then(|port| match crate::control::ControlServer::start(port, cc.egui_ctx.clone()) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                eprintln!("control server: {e}");
+                None
+            }
+        });
+        let mut app = App {
+            saved_doc: doc.clone(),
+            doc,
+            path: None,
+            undo: vec![],
+            redo: vec![],
+            last_checkpoint: (String::new(), 0.0),
+            sel: vec![],
+            view: View::default(),
+            tool: Tool::Select,
+            tool_opts: ToolOpts::default(),
+            ix: Interaction::default(),
+            fonts: None,
+            font_rx: Some(rx),
+            lib,
+            toolpath: None,
+            tp_source: None,
+            sim: Sim { speed: 4.0, ..Default::default() },
+            sim_plan: None,
+            show_toolpath: true,
+            show_rapids: true,
+            show_order: false,
+            show_problems: true,
+            snap_grid: false,
+            snap_points: true,
+            grid_size: 0.125 * 25.4,
+            ctx_shift: false,
+            right_tab_focus: false,
+            left_tab: LeftTab::Objects,
+            ribbon: Ribbon::Draw,
+            selected_op: Some(0),
+            status_msg: ("Welcome to SheetForge — import a DXF/SVG/image or start drawing".into(), 0.0),
+            gcode_preview: None,
+            clipboard: vec![],
+            dialogs: Default::default(),
+            time: 0.0,
+            control,
+            screenshot_waiters: vec![],
+        };
+        if let Some(p) = open {
+            app.open_path(&p);
+        }
+        app
+    }
+
+    pub fn machine(&self) -> Machine {
+        self.lib.machines.iter().find(|m| m.name == self.doc.machine).or(self.lib.machines.first()).cloned().unwrap_or_else(|| library::builtin_machines().remove(0))
+    }
+
+    pub fn post_for(&self, m: &Machine) -> Option<&Post> {
+        self.lib.posts.iter().find(|p| p.name == m.post).or(self.lib.posts.first())
+    }
+
+    pub fn status(&mut self, s: String) {
+        self.status_msg = (s, self.time);
+    }
+
+    pub fn checkpoint(&mut self) {
+        self.undo.push(self.doc.clone());
+        if self.undo.len() > 200 {
+            self.undo.remove(0);
+        }
+        self.redo.clear();
+        self.last_checkpoint = (String::new(), self.time);
+    }
+
+    /// Checkpoint unless the same `key` was checkpointed in the last second (slider drags).
+    pub fn checkpoint_coalesce(&mut self, key: &str, before: Document) {
+        if self.last_checkpoint.0 == key && self.time - self.last_checkpoint.1 < 1.0 {
+            self.last_checkpoint.1 = self.time;
+            return;
+        }
+        self.undo.push(before);
+        self.redo.clear();
+        self.last_checkpoint = (key.to_string(), self.time);
+    }
+
+    pub fn do_undo(&mut self) {
+        if let Some(d) = self.undo.pop() {
+            self.redo.push(std::mem::replace(&mut self.doc, d));
+            self.sel.retain(|id| self.doc.entity(*id).is_some());
+            self.status("Undo".into());
+        }
+    }
+    pub fn do_redo(&mut self) {
+        if let Some(d) = self.redo.pop() {
+            self.undo.push(std::mem::replace(&mut self.doc, d));
+            self.sel.retain(|id| self.doc.entity(*id).is_some());
+            self.status("Redo".into());
+        }
+    }
+
+    pub fn active_layer(&mut self) -> Id {
+        self.doc.default_layer()
+    }
+
+    pub fn dirty(&self) -> bool {
+        self.doc != self.saved_doc
+    }
+
+    pub fn title(&self) -> String {
+        let name = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "Untitled".into());
+        format!("{}{} — SheetForge", name, if self.dirty() { " •" } else { "" })
+    }
+
+    // ------------------------------------------------------------------ toolpath
+
+    pub fn refresh_toolpath(&mut self) {
+        let same = self.tp_source.as_ref().is_some_and(|(e, o)| *e == self.doc.entities && *o == self.doc.operations);
+        if same {
+            return;
+        }
+        let tp = cam::generate(&self.doc);
+        self.toolpath = Some(tp);
+        self.tp_source = Some((self.doc.entities.clone(), self.doc.operations.clone()));
+        self.sim_plan = SimPlan::build(self);
+        if let Some(p) = &self.sim_plan {
+            self.sim.t = self.sim.t.min(p.total);
+        }
+    }
+
+    pub fn post_gcode(&mut self) -> Result<String, String> {
+        self.refresh_toolpath();
+        let m = self.machine();
+        let post = self.post_for(&m).ok_or("No post-processor")?.clone();
+        let tp = self.toolpath.as_ref().ok_or("No toolpath")?;
+        if tp.cuts.is_empty() {
+            return Err("Nothing to cut: add shapes and an enabled operation".into());
+        }
+        let fname = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "untitled".into());
+        Ok(post.run(&post::PostInput { doc: &self.doc, toolpath: tp, machine: &m, filename: &fname }))
+    }
+
+    // ------------------------------------------------------------------ files
+
+    pub fn new_doc(&mut self) {
+        let mut doc = Document::default();
+        doc.machine = self.doc.machine.clone();
+        doc.units = self.doc.units;
+        doc.sheet = self.doc.sheet.clone();
+        doc.operations.push(self.doc.operations.first().cloned().unwrap_or_default());
+        self.checkpoint();
+        self.doc = doc;
+        self.saved_doc = self.doc.clone();
+        self.path = None;
+        self.sel.clear();
+        self.gcode_preview = None;
+        self.zoom_extents();
+    }
+
+    pub fn open_dialog(&mut self) {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("All supported", &["sfg", "dxf", "svg", "png", "jpg", "jpeg", "bmp", "webp", "gif", "nc", "tap", "gcode", "ngc"])
+            .add_filter("SheetForge project", &["sfg"])
+            .add_filter("Drawings", &["dxf", "svg"])
+            .add_filter("Images (trace)", &["png", "jpg", "jpeg", "bmp", "webp", "gif"])
+            .add_filter("G-code (preview)", &["nc", "tap", "gcode", "ngc"])
+            .pick_file()
+        {
+            self.open_path(&p);
+        }
+    }
+
+    pub fn open_path(&mut self, p: &Path) {
+        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        match ext.as_str() {
+            "sfg" | "json" => match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| Document::load_json(&s)) {
+                Ok(d) => {
+                    self.checkpoint();
+                    self.doc = d;
+                    self.saved_doc = self.doc.clone();
+                    self.path = Some(p.to_path_buf());
+                    self.sel.clear();
+                    self.zoom_extents();
+                    self.status(format!("Opened {}", p.display()));
+                }
+                Err(e) => self.error(format!("Could not open project: {e}")),
+            },
+            "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" => self.dialogs.open_trace(p),
+            "nc" | "tap" | "gcode" | "ngc" | "txt" => match std::fs::read_to_string(p) {
+                Ok(s) => {
+                    let g = import::parse_gcode(&s);
+                    self.status(format!("G-code preview: {} moves, {} pierces from {}", g.paths.len(), g.pierces.len(), p.display()));
+                    self.gcode_preview = Some(g);
+                    self.dialogs.gcode_text = s;
+                    self.dialogs.gcode_open = true;
+                    self.dialogs.gcode_external = true;
+                }
+                Err(e) => self.error(e.to_string()),
+            },
+            _ => self.import_path(p),
+        }
+    }
+
+    pub fn import_dialog(&mut self) {
+        if let Some(p) = rfd::FileDialog::new()
+            .add_filter("Drawings & images", &["dxf", "svg", "png", "jpg", "jpeg", "bmp", "webp", "gif"])
+            .pick_file()
+        {
+            self.open_path(&p);
+        }
+    }
+
+    pub fn import_path(&mut self, p: &Path) {
+        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        let opts = ImportOpts { unitless_scale: self.doc.units.scale(), ..Default::default() };
+        let res = match ext.as_str() {
+            "dxf" => import::import_dxf(p, &opts),
+            "svg" => std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| import::import_svg(&b, self.fonts.as_ref().map(|f| Arc::new(f.fontdb().clone())), &opts)),
+            _ => Err(format!("Unsupported file type: .{ext}")),
+        };
+        match res {
+            Ok(imp) => {
+                let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+                let n = self.add_imported(imp, &name, true);
+                self.status(format!("Imported {n} shapes from {}", p.display()));
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    /// Add imported contours as one group; returns the number of entities added.
+    pub fn add_imported(&mut self, mut imp: Imported, name: &str, place: bool) -> usize {
+        if imp.count() == 0 {
+            self.error("Nothing to import (no geometry found)".into());
+            return 0;
+        }
+        for w in &imp.warnings {
+            self.dialogs.log.push(format!("{name}: {w}"));
+        }
+        if place {
+            let bb = imp.bbox();
+            let margin = 0.5 * 25.4;
+            imp.transform(&Xform::translate(v2(margin, margin) - bb.min));
+        }
+        self.checkpoint();
+        let group = self.doc.add_group(name);
+        let mut ids = vec![];
+        let single_layer = imp.layers.len() == 1;
+        for (lname, cs) in imp.layers {
+            let layer = if single_layer && (lname == "0" || lname == "SVG") { self.doc.default_layer() } else { self.doc.layer_named(&lname) };
+            for c in cs {
+                let id = self.doc.add_entity(layer, vec![c], None);
+                self.doc.entity_mut(id).unwrap().group = Some(group);
+                ids.push(id);
+            }
+        }
+        let n = ids.len();
+        self.sel = ids;
+        let bb = self.doc.bbox_of(&self.sel);
+        if bb.w() > self.doc.sheet.w || bb.h() > self.doc.sheet.h {
+            self.dialogs.log.push(format!("{name}: {:.2} × {:.2} {} is bigger than the sheet", self.doc.units.from_mm(bb.w()), self.doc.units.from_mm(bb.h()), self.doc.units.suffix()));
+        }
+        self.zoom_extents();
+        n
+    }
+
+    pub fn save(&mut self, save_as: bool) {
+        let path = if save_as || self.path.is_none() {
+            match rfd::FileDialog::new().add_filter("SheetForge project", &["sfg"]).set_file_name("design.sfg").save_file() {
+                Some(p) => p.with_extension("sfg"),
+                None => return,
+            }
+        } else {
+            self.path.clone().unwrap()
+        };
+        match std::fs::write(&path, self.doc.save_json()) {
+            Ok(_) => {
+                self.saved_doc = self.doc.clone();
+                self.status(format!("Saved {}", path.display()));
+                self.path = Some(path);
+            }
+            Err(e) => self.error(format!("Save failed: {e}")),
+        }
+    }
+
+    pub fn export(&mut self, kind: &str) {
+        let (filter, ext) = match kind {
+            "dxf" => ("DXF", "dxf"),
+            _ => ("SVG", "svg"),
+        };
+        let Some(path) = rfd::FileDialog::new().add_filter(filter, &[ext]).set_file_name(format!("export.{ext}")).save_file() else { return };
+        let res = match kind {
+            "dxf" => sheetforge_core::export::export_dxf(&self.doc, self.doc.units).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())),
+            _ => std::fs::write(&path, sheetforge_core::export::export_svg(&self.doc)).map_err(|e| e.to_string()),
+        };
+        match res {
+            Ok(_) => self.status(format!("Exported {}", path.display())),
+            Err(e) => self.error(e),
+        }
+    }
+
+    pub fn save_gcode_dialog(&mut self) {
+        match self.post_gcode() {
+            Ok(g) => {
+                let m = self.machine();
+                let ext = self.post_for(&m).map(|p| p.extension.clone()).unwrap_or_else(|| "nc".into());
+                let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "program".into());
+                if let Some(path) = rfd::FileDialog::new().add_filter("G-code", &[ext.as_str(), "nc", "tap"]).set_file_name(format!("{stem}.{ext}")).save_file() {
+                    match std::fs::write(&path, &g) {
+                        Ok(_) => self.status(format!("Wrote {} ({} lines)", path.display(), g.lines().count())),
+                        Err(e) => self.error(e.to_string()),
+                    }
+                }
+            }
+            Err(e) => self.error(e),
+        }
+    }
+
+    pub fn error(&mut self, e: String) {
+        self.dialogs.log.push(format!("Error: {e}"));
+        self.status(format!("⚠ {e}"));
+    }
+
+    // ------------------------------------------------------------------ edit actions
+
+    pub fn delete_selection(&mut self) {
+        if self.sel.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let n = self.sel.len();
+        self.doc.remove_entities(&self.sel);
+        self.sel.clear();
+        self.status(format!("Deleted {n} object(s)"));
+    }
+
+    pub fn transform_selection(&mut self, xf: Xform, what: &str) {
+        if self.sel.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let ids = self.sel.clone();
+        self.doc.transform_entities(&ids, &xf, self.fonts.as_deref());
+        self.status(format!("{what} {} object(s)", ids.len()));
+    }
+
+    pub fn sel_center(&self) -> V2 {
+        self.doc.bbox_of(&self.sel).center()
+    }
+
+    pub fn rotate_selection(&mut self, deg: f64) {
+        let c = self.sel_center();
+        self.transform_selection(Xform::about(c, Xform::rotate(deg.to_radians())), "Rotated");
+    }
+
+    pub fn mirror_selection(&mut self, horizontal: bool) {
+        let c = self.sel_center();
+        let s = if horizontal { Xform::scale(-1.0, 1.0) } else { Xform::scale(1.0, -1.0) };
+        self.transform_selection(Xform::about(c, s), "Mirrored");
+    }
+
+    pub fn duplicate_selection(&mut self) {
+        if self.sel.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let bb = self.doc.bbox_of(&self.sel);
+        let off = v2(bb.w() + 0.25 * 25.4, 0.0);
+        let ids = self.sel.clone();
+        self.sel = self.doc.duplicate(&ids, off);
+    }
+
+    pub fn copy(&mut self) {
+        self.clipboard = self.doc.entities.iter().filter(|e| self.sel.contains(&e.id)).cloned().collect();
+        self.status(format!("Copied {}", self.clipboard.len()));
+    }
+
+    pub fn paste(&mut self) {
+        if self.clipboard.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let bb = self.clipboard.iter().fold(BBox::EMPTY, |b, e| b.union(&e.bbox()));
+        let off = self.ix.cursor - bb.center();
+        let mut ids = vec![];
+        for mut e in self.clipboard.clone() {
+            e.id = self.doc.new_id();
+            e.group = None;
+            e.transform(&Xform::translate(off), self.fonts.as_deref());
+            ids.push(e.id);
+            self.doc.entities.push(e);
+        }
+        self.sel = ids;
+    }
+
+    pub fn select_all(&mut self) {
+        self.sel = self.doc.entities.iter().filter(|e| self.doc.layer(e.layer).is_some_and(|l| l.visible && !l.locked)).map(|e| e.id).collect();
+    }
+
+    pub fn group_selection(&mut self) {
+        if self.sel.len() < 2 {
+            return;
+        }
+        self.checkpoint();
+        let g = self.doc.add_group("Group");
+        for id in self.sel.clone() {
+            if let Some(e) = self.doc.entity_mut(id) {
+                e.group = Some(g);
+            }
+        }
+        self.status("Grouped".into());
+    }
+
+    pub fn ungroup_selection(&mut self) {
+        self.checkpoint();
+        for id in self.sel.clone() {
+            if let Some(e) = self.doc.entity_mut(id) {
+                e.group = None;
+            }
+        }
+        self.status("Ungrouped".into());
+    }
+
+    /// Split multi-contour entities into one entity per contour.
+    pub fn explode_selection(&mut self) {
+        self.checkpoint();
+        let mut new_sel = vec![];
+        for id in self.sel.clone() {
+            let Some(e) = self.doc.entity(id).cloned() else { continue };
+            if e.contours.len() <= 1 {
+                if let Some(x) = self.doc.entity_mut(id) {
+                    x.prim = None;
+                }
+                new_sel.push(id);
+                continue;
+            }
+            self.doc.remove_entities(&[id]);
+            for c in e.contours {
+                let nid = self.doc.add_entity(e.layer, vec![c], None);
+                self.doc.entity_mut(nid).unwrap().group = e.group;
+                new_sel.push(nid);
+            }
+        }
+        self.sel = new_sel;
+    }
+
+    /// Join open paths whose ends touch.
+    pub fn join_selection(&mut self, tol: f64) {
+        let ents: Vec<Entity> = self.doc.entities.iter().filter(|e| self.sel.contains(&e.id)).cloned().collect();
+        let mut open = vec![];
+        let mut keep = vec![];
+        for e in &ents {
+            for c in &e.contours {
+                if c.closed {
+                    keep.push(c.clone());
+                } else {
+                    open.push(c.clone());
+                }
+            }
+        }
+        if open.is_empty() {
+            self.status("No open paths selected".into());
+            return;
+        }
+        let before = open.len();
+        let joined = import::chain(open, tol);
+        let closed = joined.iter().filter(|c| c.closed).count();
+        self.checkpoint();
+        let layer = ents[0].layer;
+        let group = ents[0].group;
+        self.doc.remove_entities(&self.sel.clone());
+        let mut ids = vec![];
+        for c in keep.into_iter().chain(joined.into_iter()) {
+            let id = self.doc.add_entity(layer, vec![c], None);
+            self.doc.entity_mut(id).unwrap().group = group;
+            ids.push(id);
+        }
+        self.sel = ids;
+        self.status(format!("Joined {before} open paths → {} ({closed} closed)", self.sel.len()));
+    }
+
+    pub fn boolean_selection(&mut self, op: sheetforge_core::geom::BoolOp) {
+        let ents: Vec<&Entity> = self.sel.iter().filter_map(|id| self.doc.entity(*id)).collect();
+        let loops: Vec<Contour> = ents.iter().flat_map(|e| e.contours.iter().filter(|c| c.closed).cloned()).collect();
+        if loops.len() < 2 {
+            self.error("Select at least two closed shapes".into());
+            return;
+        }
+        let layer = ents[0].layer;
+        // First selected loop (largest for subtract) is the base.
+        let mut base = vec![loops[0].clone()];
+        let mut holes: Vec<Contour> = vec![];
+        for other in &loops[1..] {
+            let mut next = vec![];
+            for b in &base {
+                let (pos, neg) = sheetforge_core::geom::boolean(b, other, op);
+                next.extend(pos);
+                holes.extend(neg);
+            }
+            base = next;
+        }
+        self.checkpoint();
+        self.doc.remove_entities(&self.sel.clone());
+        let mut all = base;
+        all.extend(holes);
+        let id = self.doc.add_entity(layer, all, None);
+        self.sel = vec![id];
+        self.status("Boolean done".into());
+    }
+
+    pub fn offset_selection(&mut self, dist: f64, keep_original: bool) {
+        let ents: Vec<Entity> = self.doc.entities.iter().filter(|e| self.sel.contains(&e.id)).cloned().collect();
+        if ents.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let mut ids = vec![];
+        for e in ents {
+            let mut out = vec![];
+            for c in &e.contours {
+                if c.closed {
+                    out.extend(sheetforge_core::geom::offset_outward(c, dist));
+                } else {
+                    out.extend(sheetforge_core::geom::offset(c, dist));
+                }
+            }
+            if !keep_original {
+                self.doc.remove_entities(&[e.id]);
+            }
+            if !out.is_empty() {
+                ids.push(self.doc.add_entity(e.layer, out, None));
+            }
+        }
+        self.sel = ids;
+    }
+
+    pub fn align_selection(&mut self, how: &str) {
+        let target = BBox::from_pts(V2::ZERO, v2(self.doc.sheet.w, self.doc.sheet.h));
+        let bb = self.doc.bbox_of(&self.sel);
+        if bb.is_empty() {
+            return;
+        }
+        let m = 0.25 * 25.4;
+        let d = match how {
+            "origin" => v2(m, m) - bb.min,
+            "center" => target.center() - bb.center(),
+            "left" => v2(target.min.x + m - bb.min.x, 0.0),
+            "right" => v2(target.max.x - m - bb.max.x, 0.0),
+            "bottom" => v2(0.0, target.min.y + m - bb.min.y),
+            "top" => v2(0.0, target.max.y - m - bb.max.y),
+            _ => V2::ZERO,
+        };
+        self.transform_selection(Xform::translate(d), "Aligned");
+    }
+
+    // ------------------------------------------------------------------ frame
+
+    fn shortcuts(&mut self, ctx: &egui::Context) {
+        use egui::{Key, KeyboardShortcut, Modifiers};
+        let cmd = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
+        let cmd_shift = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
+        self.ctx_shift = ctx.input(|i| i.modifiers.shift);
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::Z))) || ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::Y))) {
+            self.do_redo();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::Z))) {
+            self.do_undo();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::S))) {
+            self.save(true);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::S))) {
+            self.save(false);
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::O))) {
+            self.open_dialog();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::I))) {
+            self.import_dialog();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::N))) {
+            self.new_doc();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::G))) {
+            match self.post_gcode() {
+                Ok(g) => {
+                    self.dialogs.gcode_text = g;
+                    self.dialogs.gcode_open = true;
+                    self.dialogs.gcode_external = false;
+                }
+                Err(e) => self.error(e),
+            }
+        }
+        if ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::A))) {
+            self.select_all();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::D))) {
+            self.duplicate_selection();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::C))) {
+            self.copy();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::V))) {
+            self.paste();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::X))) {
+            self.copy();
+            self.delete_selection();
+        }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::R))) {
+            self.rotate_selection(90.0);
+        }
+        let pressed = |k: Key| ctx.input(|i| i.key_pressed(k) && i.modifiers.is_none());
+        if pressed(Key::Delete) || pressed(Key::Backspace) {
+            self.delete_selection();
+        }
+        if pressed(Key::Escape) {
+            if !self.ix.pts.is_empty() || self.ix.measure.is_some() {
+                self.ix.pts.clear();
+                self.ix.measure = None;
+            } else if self.tool != Tool::Select {
+                self.tool = Tool::Select;
+            } else {
+                self.sel.clear();
+            }
+        }
+        let tools = [
+            (Key::V, Tool::Select),
+            (Key::H, Tool::Pan),
+            (Key::L, Tool::Line),
+            (Key::P, Tool::Polyline),
+            (Key::R, Tool::Rect),
+            (Key::C, Tool::Circle),
+            (Key::A, Tool::Arc),
+            (Key::G, Tool::Polygon),
+            (Key::S, Tool::Star),
+            (Key::K, Tool::Slot),
+            (Key::E, Tool::Ellipse),
+            (Key::T, Tool::Text),
+            (Key::M, Tool::Measure),
+        ];
+        for (k, t) in tools {
+            if pressed(k) {
+                self.set_tool(t);
+            }
+        }
+        if pressed(Key::F) {
+            self.zoom_extents();
+        }
+        if pressed(Key::Space) && self.sim.active {
+            self.sim.playing = !self.sim.playing;
+        }
+        // Arrow nudge.
+        let step = if ctx.input(|i| i.modifiers.shift) { self.grid_size * 10.0 } else { self.grid_size.max(0.1) };
+        let mut d = V2::ZERO;
+        if ctx.input(|i| i.key_pressed(Key::ArrowLeft)) {
+            d.x -= step;
+        }
+        if ctx.input(|i| i.key_pressed(Key::ArrowRight)) {
+            d.x += step;
+        }
+        if ctx.input(|i| i.key_pressed(Key::ArrowUp)) {
+            d.y += step;
+        }
+        if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
+            d.y -= step;
+        }
+        if d != V2::ZERO && !self.sel.is_empty() {
+            let before = self.doc.clone();
+            let ids = self.sel.clone();
+            self.doc.transform_entities(&ids, &Xform::translate(d), self.fonts.as_deref());
+            self.checkpoint_coalesce("nudge", before);
+        }
+    }
+
+    pub fn set_tool(&mut self, t: Tool) {
+        self.tool = t;
+        self.ix.pts.clear();
+        self.ix.measure = None;
+        self.tool_opts.exact_a = 0.0;
+        self.tool_opts.exact_b = 0.0;
+        if t != Tool::Select && t != Tool::Pan {
+            self.sim.active = false;
+        }
+    }
+
+    fn handle_drops(&mut self, ctx: &egui::Context) {
+        let files: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+        for f in files {
+            self.open_path(&f);
+        }
+    }
+
+    fn ribbon_ui(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            for (r, name) in [(Ribbon::Draw, "Draw"), (Ribbon::Modify, "Modify"), (Ribbon::Cam, "Cut (CAM)"), (Ribbon::Make, "Make")] {
+                let sel = self.ribbon == r;
+                let txt = RichText::new(name).size(12.5).color(if sel { theme::ACCENT } else { theme::TEXT_DIM });
+                if ui.add(egui::Button::new(txt).frame(sel).selected(sel)).clicked() {
+                    self.ribbon = r;
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.label(RichText::new(self.title()).color(theme::TEXT_DIM).small());
+            });
+        });
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            let group_sep = |ui: &mut egui::Ui| {
+                ui.add_space(4.0);
+                ui.separator();
+                ui.add_space(4.0);
+            };
+            if icons::big_button(ui, Icon::Open, "Open", false, "Open project or file (Ctrl+O)").clicked() {
+                self.open_dialog();
+            }
+            if icons::big_button(ui, Icon::Import, "Import", false, "Import DXF / SVG / image (Ctrl+I) — or drag files onto the window").clicked() {
+                self.import_dialog();
+            }
+            if icons::big_button(ui, Icon::Save, "Save", false, "Save project (Ctrl+S)").clicked() {
+                self.save(false);
+            }
+            group_sep(ui);
+            match self.ribbon {
+                Ribbon::Draw => {
+                    let tools = [
+                        (Tool::Select, Icon::Select, "Select", "Select & move (V)"),
+                        (Tool::Pan, Icon::Pan, "Pan", "Pan view (H, or middle/right drag)"),
+                        (Tool::Line, Icon::Line, "Line", "Line (L)"),
+                        (Tool::Polyline, Icon::Polyline, "Polyline", "Polyline (P)"),
+                        (Tool::Rect, Icon::Rect, "Rect", "Rectangle (R)"),
+                        (Tool::Circle, Icon::Circle, "Circle", "Circle (C)"),
+                        (Tool::Arc, Icon::Arc, "Arc", "Arc (A)"),
+                        (Tool::Polygon, Icon::Polygon, "Polygon", "Polygon (G)"),
+                        (Tool::Star, Icon::Star, "Star", "Star (S)"),
+                        (Tool::Slot, Icon::Slot, "Slot", "Slot (K)"),
+                        (Tool::Ellipse, Icon::Ellipse, "Ellipse", "Ellipse (E)"),
+                        (Tool::Text, Icon::Text, "Text", "Text from any system font (T)"),
+                        (Tool::Measure, Icon::Measure, "Measure", "Measure distance (M)"),
+                    ];
+                    for (t, i, l, tip) in tools {
+                        if icons::big_button(ui, i, l, self.tool == t, tip).clicked() {
+                            self.set_tool(t);
+                        }
+                        if t == Tool::Pan || t == Tool::Ellipse {
+                            group_sep(ui);
+                        }
+                    }
+                    group_sep(ui);
+                    if icons::big_button(ui, Icon::Image, "Trace", false, "Trace an image into cut paths").clicked()
+                        && let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_file()
+                    {
+                        self.dialogs.open_trace(&p);
+                    }
+                }
+                Ribbon::Modify => {
+                    let has = !self.sel.is_empty();
+                    ui.add_enabled_ui(has, |ui| {
+                        if icons::big_button(ui, Icon::Rotate, "Rotate 90", false, "Rotate selection 90° CCW (Ctrl+R)").clicked() {
+                            self.rotate_selection(90.0);
+                        }
+                        if icons::big_button(ui, Icon::Mirror, "Mirror H", false, "Mirror left/right").clicked() {
+                            self.mirror_selection(true);
+                        }
+                        if icons::big_button(ui, Icon::Mirror, "Mirror V", false, "Mirror top/bottom").clicked() {
+                            self.mirror_selection(false);
+                        }
+                        if icons::big_button(ui, Icon::Array, "Array", false, "Linear / grid / circular copies").clicked() {
+                            self.dialogs.array_open = true;
+                        }
+                        if icons::big_button(ui, Icon::Offset, "Offset", false, "Offset outlines in or out").clicked() {
+                            self.dialogs.offset_open = true;
+                        }
+                    });
+                    group_sep(ui);
+                    ui.add_enabled_ui(self.sel.len() >= 2, |ui| {
+                        use sheetforge_core::geom::BoolOp;
+                        if icons::big_button(ui, Icon::Union, "Union", false, "Merge closed shapes").clicked() {
+                            self.boolean_selection(BoolOp::Union);
+                        }
+                        if icons::big_button(ui, Icon::Subtract, "Subtract", false, "Cut later shapes out of the first").clicked() {
+                            self.boolean_selection(BoolOp::Subtract);
+                        }
+                        if icons::big_button(ui, Icon::Intersect, "Intersect", false, "Keep the overlap").clicked() {
+                            self.boolean_selection(BoolOp::Intersect);
+                        }
+                    });
+                    group_sep(ui);
+                    ui.add_enabled_ui(has, |ui| {
+                        if icons::big_button(ui, Icon::Join, "Join", false, "Join open paths whose ends touch").clicked() {
+                            self.join_selection(0.1);
+                        }
+                        if icons::big_button(ui, Icon::Explode, "Explode", false, "Split into separate shapes").clicked() {
+                            self.explode_selection();
+                        }
+                        if icons::big_button(ui, Icon::Bridge, "Bridges", false, "Add stencil bridges so floating centres stay attached").clicked() {
+                            self.dialogs.bridge_open = true;
+                        }
+                        if icons::big_button(ui, Icon::Fit, "To origin", false, "Move selection to the sheet corner").clicked() {
+                            self.align_selection("origin");
+                        }
+                        if icons::big_button(ui, Icon::Fit, "Center", false, "Center selection on the sheet").clicked() {
+                            self.align_selection("center");
+                        }
+                    });
+                }
+                Ribbon::Cam => {
+                    if icons::big_button(ui, Icon::Toolpath, "Toolpath", self.show_toolpath, "Show the cut paths").clicked() {
+                        self.show_toolpath = !self.show_toolpath;
+                    }
+                    let playing = self.sim.active && self.sim.playing;
+                    if icons::big_button(ui, if playing { Icon::Pause } else { Icon::Play }, "Simulate", self.sim.active, "Simulate the cut (Space)").clicked() {
+                        if !self.sim.active {
+                            self.sim.active = true;
+                            self.sim.t = 0.0;
+                            self.sim.playing = true;
+                            self.show_toolpath = true;
+                        } else {
+                            self.sim.playing = !self.sim.playing;
+                        }
+                    }
+                    if icons::big_button(ui, Icon::Gcode, "G-code", self.dialogs.gcode_open, "Post-process and preview G-code (Ctrl+G)").clicked() {
+                        match self.post_gcode() {
+                            Ok(g) => {
+                                self.dialogs.gcode_text = g;
+                                self.dialogs.gcode_open = true;
+                                self.dialogs.gcode_external = false;
+                            }
+                            Err(e) => self.error(e),
+                        }
+                    }
+                    if icons::big_button(ui, Icon::Save, "Save .nc", false, "Write the G-code file for your table").clicked() {
+                        self.save_gcode_dialog();
+                    }
+                    group_sep(ui);
+                    if icons::big_button(ui, Icon::Nest, "Nest", self.dialogs.nest_open, "Nest parts on the sheet").clicked() {
+                        self.dialogs.nest_open = true;
+                    }
+                    if icons::big_button(ui, Icon::Check, "Check", self.dialogs.check_open, "Design check: open paths, tiny holes, duplicates").clicked() {
+                        self.dialogs.check_open = true;
+                        self.dialogs.check_results = crate::dialogs::design_check(self);
+                    }
+                    group_sep(ui);
+                    if icons::big_button(ui, Icon::Machine, "Machine", self.dialogs.machine_open, "Machine profiles").clicked() {
+                        self.dialogs.machine_open = true;
+                    }
+                    if icons::big_button(ui, Icon::Gcode, "Posts", self.dialogs.post_open, "Edit post-processors").clicked() {
+                        self.dialogs.post_open = true;
+                    }
+                    if icons::big_button(ui, Icon::Gear, "Cut chart", self.dialogs.tools_open, "Tool / cut chart library").clicked() {
+                        self.dialogs.tools_open = true;
+                    }
+                }
+                Ribbon::Make => {
+                    let gens = [
+                        ("Flange", Icon::Circle),
+                        ("Gusset", Icon::Polygon),
+                        ("Bracket", Icon::Rect),
+                        ("Gear", Icon::Gear),
+                        ("Sprocket", Icon::Gear),
+                        ("Sign", Icon::Text),
+                        ("Mandala", Icon::Star),
+                        ("Bolt circle", Icon::Circle),
+                        ("Kerf test", Icon::Measure),
+                    ];
+                    for (name, icon) in gens {
+                        let sel = self.dialogs.generator_open && self.dialogs.generator.kind == name;
+                        if icons::big_button(ui, icon, name, sel, &format!("Parametric {name} generator")).clicked() {
+                            self.dialogs.generator_open = true;
+                            self.dialogs.generator.kind = name.to_string();
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    fn tool_options_ui(&mut self, ui: &mut egui::Ui) {
+        let u = self.doc.units;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(self.tool.label()).strong().color(theme::ACCENT));
+            ui.separator();
+            let o = &mut self.tool_opts;
+            match self.tool {
+                Tool::Rect => {
+                    len_edit(ui, "W", &mut o.exact_a, u);
+                    len_edit(ui, "H", &mut o.exact_b, u);
+                    len_edit(ui, "Corner R", &mut o.corner_radius, u);
+                    ui.checkbox(&mut o.from_center, "From centre");
+                }
+                Tool::Circle => {
+                    len_edit(ui, "Ø", &mut o.exact_a, u);
+                }
+                Tool::Line => {
+                    len_edit(ui, "Length", &mut o.exact_a, u);
+                }
+                Tool::Polygon => {
+                    ui.label("Sides");
+                    ui.add(egui::DragValue::new(&mut o.sides).range(3..=64));
+                    len_edit(ui, "R", &mut o.exact_a, u);
+                }
+                Tool::Star => {
+                    ui.label("Points");
+                    ui.add(egui::DragValue::new(&mut o.star_points).range(2..=64));
+                    ui.label("Inner ratio");
+                    ui.add(egui::DragValue::new(&mut o.star_ratio).range(0.05..=0.95).speed(0.01));
+                    len_edit(ui, "R", &mut o.exact_a, u);
+                }
+                Tool::Slot => {
+                    len_edit(ui, "Width", &mut o.slot_width, u);
+                }
+                Tool::Text => {
+                    ui.label("Text");
+                    ui.add(egui::TextEdit::singleline(&mut o.text.text).desired_width(160.0));
+                    len_edit(ui, "Cap height", &mut o.text.size, u);
+                    if let Some(f) = &self.fonts {
+                        font_combo(ui, "tool_font", &mut o.text.family, f);
+                    }
+                    ui.checkbox(&mut o.text.bold, "Bold");
+                }
+                _ => {
+                    ui.label(RichText::new(self.tool.hint()).color(theme::TEXT_DIM));
+                }
+            }
+            if matches!(self.tool, Tool::Rect | Tool::Circle | Tool::Line | Tool::Polygon | Tool::Star) {
+                ui.label(RichText::new("0 = free").small().color(theme::TEXT_DIM));
+            }
+        });
+    }
+
+    fn status_bar(&mut self, ui: &mut egui::Ui) {
+        let u = self.doc.units;
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("X {:>9}  Y {:>9} {}", u.fmt(self.ix.cursor.x), u.fmt(self.ix.cursor.y), u.suffix())).monospace().color(theme::TEXT_DIM));
+            ui.separator();
+            ui.toggle_value(&mut self.snap_points, "Snap");
+            ui.toggle_value(&mut self.snap_grid, "Grid");
+            len_edit(ui, "", &mut self.grid_size, u);
+            ui.separator();
+            egui::ComboBox::from_id_salt("units").width(60.0).selected_text(u.suffix()).show_ui(ui, |ui| {
+                ui.selectable_value(&mut self.doc.units, Units::Inch, "inch");
+                ui.selectable_value(&mut self.doc.units, Units::Mm, "mm");
+            });
+            ui.separator();
+            if let Some(tp) = &self.toolpath {
+                let m = self.machine();
+                let st = tp.stats(&self.doc, m.rapid, m.ihs_time);
+                ui.label(RichText::new(format!(
+                    "{} pierces · cut {} {} · ≈ {}",
+                    st.pierces,
+                    u.fmt(st.cut_length),
+                    u.suffix(),
+                    sheetforge_core::util::fmt_duration(st.seconds)
+                )));
+                if !tp.warnings.is_empty() {
+                    ui.label(RichText::new(format!("⚠ {}", tp.warnings.len())).color(theme::WARN)).on_hover_text(tp.warnings.join("\n"));
+                }
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if !self.dialogs.log.is_empty() && ui.small_button(format!("Log ({})", self.dialogs.log.len())).clicked() {
+                    self.dialogs.log_open = !self.dialogs.log_open;
+                }
+                let (msg, t) = &self.status_msg;
+                let age = self.time - t;
+                let col = if age < 3.0 { theme::TEXT } else { theme::TEXT_DIM };
+                ui.label(RichText::new(msg).color(col));
+            });
+        });
+    }
+
+    fn sim_bar(&mut self, ui: &mut egui::Ui) {
+        let Some(plan) = &self.sim_plan else { return };
+        let total = plan.total;
+        let (_, cut, _) = plan.at(self.sim.t);
+        let ncuts = self.toolpath.as_ref().map(|t| t.cuts.len()).unwrap_or(0);
+        ui.horizontal(|ui| {
+            let r = 18.0;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(r + 8.0, r + 8.0), egui::Sense::click());
+            icons::paint(ui.painter(), rect, if self.sim.playing { Icon::Pause } else { Icon::Play }, theme::ACCENT);
+            if resp.clicked() {
+                if self.sim.t >= total {
+                    self.sim.t = 0.0;
+                }
+                self.sim.playing = !self.sim.playing;
+            }
+            ui.add(egui::Slider::new(&mut self.sim.t, 0.0..=total.max(0.01)).show_value(false).trailing_fill(true));
+            ui.label(format!(
+                "{} / {}   cut {}/{}",
+                sheetforge_core::util::fmt_duration(self.sim.t),
+                sheetforge_core::util::fmt_duration(total),
+                (cut + 1).min(ncuts),
+                ncuts
+            ));
+            ui.label("Speed");
+            ui.add(egui::DragValue::new(&mut self.sim.speed).range(0.25..=500.0).speed(0.2).suffix("×"));
+            if ui.button("Close").clicked() {
+                self.sim.active = false;
+                self.sim.playing = false;
+            }
+        });
+    }
+
+    fn menu_bar(&mut self, ui: &mut egui::Ui) {
+        egui::MenuBar::new().ui(ui, |ui| {
+            ui.menu_button("File", |ui| {
+                if ui.button("New (Ctrl+N)").clicked() {
+                    self.new_doc();
+                }
+                if ui.button("Open… (Ctrl+O)").clicked() {
+                    self.open_dialog();
+                }
+                if ui.button("Import… (Ctrl+I)").clicked() {
+                    self.import_dialog();
+                }
+                ui.separator();
+                if ui.button("Save (Ctrl+S)").clicked() {
+                    self.save(false);
+                }
+                if ui.button("Save as… (Ctrl+Shift+S)").clicked() {
+                    self.save(true);
+                }
+                ui.separator();
+                if ui.button("Export DXF…").clicked() {
+                    self.export("dxf");
+                }
+                if ui.button("Export SVG…").clicked() {
+                    self.export("svg");
+                }
+                if ui.button("Write G-code…").clicked() {
+                    self.save_gcode_dialog();
+                }
+                ui.separator();
+                if ui.button("Quit").clicked() {
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            });
+            ui.menu_button("Edit", |ui| {
+                if ui.add_enabled(!self.undo.is_empty(), egui::Button::new("Undo (Ctrl+Z)")).clicked() {
+                    self.do_undo();
+                }
+                if ui.add_enabled(!self.redo.is_empty(), egui::Button::new("Redo (Ctrl+Y)")).clicked() {
+                    self.do_redo();
+                }
+                ui.separator();
+                if ui.button("Select all (Ctrl+A)").clicked() {
+                    self.select_all();
+                }
+                if ui.button("Duplicate (Ctrl+D)").clicked() {
+                    self.duplicate_selection();
+                }
+                if ui.button("Delete (Del)").clicked() {
+                    self.delete_selection();
+                }
+                ui.separator();
+                if ui.button("Group").clicked() {
+                    self.group_selection();
+                }
+                if ui.button("Ungroup").clicked() {
+                    self.ungroup_selection();
+                }
+            });
+            ui.menu_button("View", |ui| {
+                if ui.button("Zoom to fit (F)").clicked() {
+                    self.zoom_extents();
+                }
+                ui.checkbox(&mut self.show_toolpath, "Show toolpath");
+                ui.checkbox(&mut self.show_rapids, "Show rapids");
+                ui.checkbox(&mut self.show_order, "Show cut order");
+                ui.checkbox(&mut self.show_problems, "Highlight open paths");
+                if self.gcode_preview.is_some() && ui.button("Clear G-code preview").clicked() {
+                    self.gcode_preview = None;
+                }
+            });
+            ui.menu_button("Help", |ui| {
+                if ui.button("Keyboard shortcuts").clicked() {
+                    self.dialogs.help_open = true;
+                }
+                if ui.button("About SheetForge").clicked() {
+                    self.dialogs.about_open = true;
+                }
+            });
+        });
+    }
+}
+
+pub fn len_edit(ui: &mut egui::Ui, label: &str, mm: &mut f64, u: Units) -> egui::Response {
+    if !label.is_empty() {
+        ui.label(label);
+    }
+    let mut v = u.from_mm(*mm);
+    let speed = if u == Units::Inch { 0.005 } else { 0.1 };
+    let r = ui.add(egui::DragValue::new(&mut v).speed(speed).max_decimals(u.decimals()).suffix(format!(" {}", u.suffix())));
+    if r.changed() {
+        *mm = u.to_mm(v);
+    }
+    r
+}
+
+pub fn feed_edit(ui: &mut egui::Ui, mm_min: &mut f64, u: Units) -> egui::Response {
+    let mut v = u.from_mm(*mm_min);
+    let r = ui.add(egui::DragValue::new(&mut v).speed(1.0).range(0.0..=100000.0).max_decimals(1).suffix(format!(" {}", u.feed_suffix())));
+    if r.changed() {
+        *mm_min = u.to_mm(v);
+    }
+    r
+}
+
+pub fn font_combo(ui: &mut egui::Ui, id: &str, family: &mut String, fonts: &FontLib) {
+    egui::ComboBox::from_id_salt(id).width(150.0).selected_text(family.as_str()).height(400.0).show_ui(ui, |ui| {
+        for f in ["Sans", "Serif", "Mono"] {
+            ui.selectable_value(family, f.to_string(), f);
+        }
+        ui.separator();
+        for f in fonts.families() {
+            ui.selectable_value(family, f.clone(), f);
+        }
+    });
+}
+
+impl eframe::App for App {
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.time = ctx.input(|i| i.time);
+        if let Some(rx) = &self.font_rx
+            && let Ok(f) = rx.try_recv()
+        {
+            self.fonts = Some(Arc::new(f));
+            self.font_rx = None;
+        }
+        let dt = ctx.input(|i| i.stable_dt) as f64;
+        if self.sim.active && self.sim.playing {
+            let total = self.sim_plan.as_ref().map(|p| p.total).unwrap_or(0.0);
+            self.sim.t += dt * self.sim.speed;
+            if self.sim.t >= total {
+                self.sim.t = total;
+                self.sim.playing = false;
+            }
+            ctx.request_repaint();
+        }
+        crate::control::pump(self, ctx);
+    }
+
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title()));
+        self.shortcuts(&ctx);
+        self.handle_drops(&ctx);
+        if self.show_toolpath || self.sim.active {
+            self.refresh_toolpath();
+        }
+
+        egui::Panel::top("menubar").frame(egui::Frame::new().fill(theme::PANEL_LO).inner_margin(egui::Margin::symmetric(6, 2))).show(ui, |ui| {
+            self.menu_bar(ui);
+        });
+        egui::Panel::top("ribbon").frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(8, 6))).show(ui, |ui| {
+            self.ribbon_ui(ui);
+        });
+        if !matches!(self.tool, Tool::Select | Tool::Pan) {
+            egui::Panel::top("toolopts").frame(egui::Frame::new().fill(theme::PANEL_HI).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
+                self.tool_options_ui(ui);
+            });
+        }
+        egui::Panel::bottom("status").frame(egui::Frame::new().fill(theme::PANEL_LO).inner_margin(egui::Margin::symmetric(8, 3))).show(ui, |ui| {
+            self.status_bar(ui);
+        });
+        if self.sim.active {
+            egui::Panel::bottom("simbar").frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
+                self.sim_bar(ui);
+            });
+        }
+        egui::Panel::left("left").resizable(true).default_size(250.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
+            crate::panels::left_panel(self, ui);
+        });
+        egui::Panel::right("right").resizable(true).default_size(290.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
+            crate::panels::right_panel(self, ui);
+        });
+        egui::CentralPanel::no_frame().show(ui, |ui| {
+            self.canvas_ui(ui);
+            if let Some(g) = &self.gcode_preview {
+                crate::panels::draw_gcode_preview(&self.view, ui.painter(), g);
+            }
+        });
+        crate::dialogs::show(self, &ctx);
+    }
+}

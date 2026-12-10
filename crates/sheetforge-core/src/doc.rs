@@ -1,0 +1,412 @@
+//! The document: layers, entities (drawn or imported shapes), the sheet, and cutting operations.
+
+use crate::cam::Operation;
+use crate::geom::{BBox, Contour, V2, Xform, v2};
+use serde::{Deserialize, Serialize};
+
+pub type Id = u64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum Units {
+    #[default]
+    Inch,
+    Mm,
+}
+
+impl Units {
+    /// Millimetres per display unit.
+    pub fn scale(self) -> f64 {
+        match self {
+            Units::Inch => 25.4,
+            Units::Mm => 1.0,
+        }
+    }
+    pub fn to_mm(self, v: f64) -> f64 {
+        v * self.scale()
+    }
+    pub fn from_mm(self, v: f64) -> f64 {
+        v / self.scale()
+    }
+    pub fn suffix(self) -> &'static str {
+        match self {
+            Units::Inch => "in",
+            Units::Mm => "mm",
+        }
+    }
+    pub fn feed_suffix(self) -> &'static str {
+        match self {
+            Units::Inch => "ipm",
+            Units::Mm => "mm/min",
+        }
+    }
+    pub fn decimals(self) -> usize {
+        match self {
+            Units::Inch => 4,
+            Units::Mm => 2,
+        }
+    }
+    pub fn fmt(self, mm: f64) -> String {
+        format!("{:.*}", self.decimals(), self.from_mm(mm))
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Layer {
+    pub id: Id,
+    pub name: String,
+    pub color: [u8; 3],
+    pub visible: bool,
+    pub locked: bool,
+}
+
+/// Parametric description of a drawn shape, kept so the properties panel can edit it.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub enum Prim {
+    Line { a: V2, b: V2 },
+    Rect { a: V2, b: V2, radius: f64 },
+    Circle { c: V2, r: f64 },
+    Arc { c: V2, r: f64, start: f64, sweep: f64 },
+    Polygon { c: V2, r: f64, sides: usize, rot: f64 },
+    Star { c: V2, r_out: f64, r_in: f64, points: usize, rot: f64 },
+    Slot { a: V2, b: V2, r: f64 },
+    Ellipse { c: V2, rx: f64, ry: f64, rot: f64 },
+    Text(crate::text::TextSpec),
+}
+
+impl Prim {
+    pub fn name(&self) -> &'static str {
+        match self {
+            Prim::Line { .. } => "Line",
+            Prim::Rect { .. } => "Rectangle",
+            Prim::Circle { .. } => "Circle",
+            Prim::Arc { .. } => "Arc",
+            Prim::Polygon { .. } => "Polygon",
+            Prim::Star { .. } => "Star",
+            Prim::Slot { .. } => "Slot",
+            Prim::Ellipse { .. } => "Ellipse",
+            Prim::Text(_) => "Text",
+        }
+    }
+    /// Build the contours of this primitive. Text needs the font library.
+    pub fn build(&self, fonts: Option<&crate::text::FontLib>) -> Vec<Contour> {
+        match self {
+            Prim::Line { a, b } => vec![Contour::line(*a, *b)],
+            Prim::Rect { a, b, radius } => vec![Contour::rounded_rect(*a, *b, *radius)],
+            Prim::Circle { c, r } => vec![Contour::circle(*c, *r)],
+            Prim::Arc { c, r, start, sweep } => vec![Contour::arc(*c, *r, *start, *sweep)],
+            Prim::Polygon { c, r, sides, rot } => vec![Contour::polygon(*c, *r, *sides, *rot)],
+            Prim::Star { c, r_out, r_in, points, rot } => vec![Contour::star(*c, *r_out, *r_in, *points, *rot)],
+            Prim::Slot { a, b, r } => vec![Contour::slot(*a, *b, *r)],
+            Prim::Ellipse { c, rx, ry, rot } => vec![Contour::ellipse(*c, *rx, *ry, *rot)],
+            Prim::Text(t) => fonts.map(|f| f.layout(t)).unwrap_or_default(),
+        }
+    }
+    /// Apply a transform to the parameters. Returns false if the primitive can't represent it.
+    pub fn transform(&mut self, xf: &Xform) -> bool {
+        let sim = xf.is_similarity();
+        let s = xf.uniform_scale();
+        let rot = v2(xf.a, xf.b).angle();
+        let mirror = xf.det() < 0.0;
+        let axis_aligned = (xf.b.abs() < 1e-12 && xf.c.abs() < 1e-12) || (xf.a.abs() < 1e-12 && xf.d.abs() < 1e-12);
+        match self {
+            Prim::Line { a, b } => {
+                *a = xf.apply(*a);
+                *b = xf.apply(*b);
+                true
+            }
+            Prim::Rect { a, b, radius } => {
+                if !axis_aligned || (!sim && *radius > 0.0) {
+                    return false;
+                }
+                *a = xf.apply(*a);
+                *b = xf.apply(*b);
+                *radius *= s;
+                true
+            }
+            Prim::Circle { c, r } => {
+                if !sim {
+                    return false;
+                }
+                *c = xf.apply(*c);
+                *r *= s;
+                true
+            }
+            Prim::Slot { a, b, r } => {
+                if !sim {
+                    return false;
+                }
+                *a = xf.apply(*a);
+                *b = xf.apply(*b);
+                *r *= s;
+                true
+            }
+            Prim::Polygon { c, r, rot: pr, .. } => {
+                if !sim || mirror {
+                    return false;
+                }
+                *c = xf.apply(*c);
+                *r *= s;
+                *pr += rot;
+                true
+            }
+            Prim::Star { c, r_out, r_in, rot: pr, .. } => {
+                if !sim || mirror {
+                    return false;
+                }
+                *c = xf.apply(*c);
+                *r_out *= s;
+                *r_in *= s;
+                *pr += rot;
+                true
+            }
+            Prim::Arc { c, r, start, sweep } => {
+                if !sim || mirror {
+                    return false;
+                }
+                *c = xf.apply(*c);
+                *r *= s;
+                *start += rot;
+                let _ = sweep;
+                true
+            }
+            Prim::Ellipse { c, rx, ry, rot: er } => {
+                if !sim || mirror {
+                    return false;
+                }
+                *c = xf.apply(*c);
+                *rx *= s;
+                *ry *= s;
+                *er += rot;
+                true
+            }
+            Prim::Text(t) => {
+                if !sim || mirror {
+                    return false;
+                }
+                t.pos = xf.apply(t.pos);
+                t.size *= s;
+                t.rotation += rot;
+                true
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Entity {
+    pub id: Id,
+    pub layer: Id,
+    #[serde(default)]
+    pub group: Option<Id>,
+    pub contours: Vec<Contour>,
+    #[serde(default)]
+    pub prim: Option<Prim>,
+}
+
+impl Entity {
+    pub fn bbox(&self) -> BBox {
+        self.contours.iter().fold(BBox::EMPTY, |b, c| b.union(&c.bbox()))
+    }
+    pub fn kind_name(&self) -> String {
+        match &self.prim {
+            Some(p) => p.name().to_string(),
+            None => {
+                if self.contours.len() == 1 {
+                    if self.contours[0].closed { "Closed path".into() } else { "Open path".into() }
+                } else {
+                    format!("{} paths", self.contours.len())
+                }
+            }
+        }
+    }
+    pub fn transform(&mut self, xf: &Xform, fonts: Option<&crate::text::FontLib>) {
+        if let Some(p) = &mut self.prim {
+            if p.transform(xf) {
+                let built = p.build(fonts);
+                if !built.is_empty() {
+                    self.contours = built;
+                    return;
+                }
+            } else {
+                self.prim = None;
+            }
+        }
+        for c in &mut self.contours {
+            c.transform(xf);
+        }
+    }
+    pub fn distance(&self, p: V2) -> f64 {
+        self.contours.iter().map(|c| c.distance(p)).fold(f64::INFINITY, f64::min)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Sheet {
+    /// Width/height of the material, mm.
+    pub w: f64,
+    pub h: f64,
+    pub material: String,
+    /// Thickness in mm (informational; picks the cut-chart preset).
+    pub thickness: f64,
+}
+
+impl Default for Sheet {
+    fn default() -> Self {
+        Sheet { w: 48.0 * 25.4, h: 30.0 * 25.4, material: "Mild steel".into(), thickness: 0.0598 * 25.4 }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Group {
+    pub id: Id,
+    pub name: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Document {
+    pub version: u32,
+    pub units: Units,
+    pub sheet: Sheet,
+    pub layers: Vec<Layer>,
+    pub entities: Vec<Entity>,
+    #[serde(default)]
+    pub groups: Vec<Group>,
+    pub operations: Vec<Operation>,
+    /// Name of the machine profile used for posting.
+    #[serde(default)]
+    pub machine: String,
+    pub next_id: Id,
+}
+
+pub const LAYER_COLORS: [[u8; 3]; 10] = [
+    [136, 192, 208],
+    [235, 203, 139],
+    [163, 190, 140],
+    [208, 135, 112],
+    [180, 142, 173],
+    [129, 161, 193],
+    [191, 97, 106],
+    [143, 188, 187],
+    [216, 222, 233],
+    [94, 129, 172],
+];
+
+impl Default for Document {
+    fn default() -> Self {
+        let mut d = Document {
+            version: 1,
+            units: Units::Inch,
+            sheet: Sheet::default(),
+            layers: vec![],
+            entities: vec![],
+            groups: vec![],
+            operations: vec![],
+            machine: String::new(),
+            next_id: 1,
+        };
+        d.add_layer("Cut");
+        d
+    }
+}
+
+impl Document {
+    pub fn new_id(&mut self) -> Id {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+    pub fn add_layer(&mut self, name: &str) -> Id {
+        let id = self.new_id();
+        let color = LAYER_COLORS[self.layers.len() % LAYER_COLORS.len()];
+        self.layers.push(Layer { id, name: name.to_string(), color, visible: true, locked: false });
+        id
+    }
+    pub fn layer(&self, id: Id) -> Option<&Layer> {
+        self.layers.iter().find(|l| l.id == id)
+    }
+    pub fn layer_mut(&mut self, id: Id) -> Option<&mut Layer> {
+        self.layers.iter_mut().find(|l| l.id == id)
+    }
+    /// Find a layer by name or create it.
+    pub fn layer_named(&mut self, name: &str) -> Id {
+        if let Some(l) = self.layers.iter().find(|l| l.name.eq_ignore_ascii_case(name)) {
+            return l.id;
+        }
+        self.add_layer(name)
+    }
+    pub fn default_layer(&mut self) -> Id {
+        if self.layers.is_empty() {
+            self.add_layer("Cut");
+        }
+        self.layers[0].id
+    }
+    pub fn add_entity(&mut self, layer: Id, contours: Vec<Contour>, prim: Option<Prim>) -> Id {
+        let id = self.new_id();
+        self.entities.push(Entity { id, layer, group: None, contours, prim });
+        id
+    }
+    pub fn add_group(&mut self, name: &str) -> Id {
+        let id = self.new_id();
+        self.groups.push(Group { id, name: name.into() });
+        id
+    }
+    pub fn entity(&self, id: Id) -> Option<&Entity> {
+        self.entities.iter().find(|e| e.id == id)
+    }
+    pub fn entity_mut(&mut self, id: Id) -> Option<&mut Entity> {
+        self.entities.iter_mut().find(|e| e.id == id)
+    }
+    pub fn bbox(&self) -> BBox {
+        self.entities.iter().fold(BBox::EMPTY, |b, e| b.union(&e.bbox()))
+    }
+    pub fn bbox_of(&self, ids: &[Id]) -> BBox {
+        self.entities.iter().filter(|e| ids.contains(&e.id)).fold(BBox::EMPTY, |b, e| b.union(&e.bbox()))
+    }
+    pub fn remove_entities(&mut self, ids: &[Id]) {
+        self.entities.retain(|e| !ids.contains(&e.id));
+    }
+    pub fn transform_entities(&mut self, ids: &[Id], xf: &Xform, fonts: Option<&crate::text::FontLib>) {
+        for e in self.entities.iter_mut().filter(|e| ids.contains(&e.id)) {
+            e.transform(xf, fonts);
+        }
+    }
+    pub fn duplicate(&mut self, ids: &[Id], offset: V2) -> Vec<Id> {
+        let src: Vec<Entity> = self.entities.iter().filter(|e| ids.contains(&e.id)).cloned().collect();
+        let mut out = vec![];
+        let mut group_map: Vec<(Id, Id)> = vec![];
+        for mut e in src {
+            e.id = self.new_id();
+            if let Some(g) = e.group {
+                let ng = match group_map.iter().find(|(o, _)| *o == g) {
+                    Some((_, n)) => *n,
+                    None => {
+                        let name = self.groups.iter().find(|x| x.id == g).map(|x| x.name.clone()).unwrap_or_default();
+                        let n = self.add_group(&format!("{name} copy"));
+                        group_map.push((g, n));
+                        n
+                    }
+                };
+                e.group = Some(ng);
+            }
+            e.transform(&Xform::translate(offset), None);
+            out.push(e.id);
+            self.entities.push(e);
+        }
+        out
+    }
+    /// Expand a selection so that grouped entities are all selected together.
+    pub fn expand_groups(&self, ids: &[Id]) -> Vec<Id> {
+        let groups: Vec<Id> = self.entities.iter().filter(|e| ids.contains(&e.id)).filter_map(|e| e.group).collect();
+        self.entities
+            .iter()
+            .filter(|e| ids.contains(&e.id) || e.group.is_some_and(|g| groups.contains(&g)))
+            .map(|e| e.id)
+            .collect()
+    }
+    pub fn save_json(&self) -> String {
+        serde_json::to_string_pretty(self).unwrap_or_default()
+    }
+    pub fn load_json(s: &str) -> Result<Document, String> {
+        serde_json::from_str(s).map_err(|e| e.to_string())
+    }
+}

@@ -1,0 +1,901 @@
+//! Floating windows: G-code viewer, image trace, nesting, design check, machine/post/tool
+//! libraries, array, offset, bridges, part generators, log, help.
+
+use crate::app::{App, len_edit};
+use crate::theme;
+use egui::RichText;
+use sheetforge_core::generators::{self, Params};
+use sheetforge_core::geom::{Contour, V2, Xform, v2};
+use sheetforge_core::import::{self, TraceOpts};
+use sheetforge_core::nest::{self, NestOpts};
+use sheetforge_core::{Id, Units};
+use std::path::{Path, PathBuf};
+
+pub struct TraceState {
+    pub path: PathBuf,
+    pub image: Option<image::RgbaImage>,
+    pub texture: Option<egui::TextureHandle>,
+    pub opts: TraceOpts,
+    pub result: Option<import::Imported>,
+    pub error: Option<String>,
+    pub dirty: bool,
+}
+
+pub struct GeneratorState {
+    pub kind: String,
+    pub params: Params,
+}
+
+impl Default for GeneratorState {
+    fn default() -> Self {
+        GeneratorState { kind: "Flange".into(), params: generators::defaults("Flange") }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ArrayKind {
+    Grid,
+    Circular,
+}
+
+pub struct Dialogs {
+    pub gcode_open: bool,
+    pub gcode_text: String,
+    pub gcode_external: bool,
+    pub log: Vec<String>,
+    pub log_open: bool,
+    pub trace: Option<TraceState>,
+    pub nest_open: bool,
+    pub nest_opts: NestOpts,
+    pub nest_report: String,
+    pub check_open: bool,
+    pub check_results: Vec<(bool, String, Vec<Id>)>,
+    pub machine_open: bool,
+    pub machine_sel: usize,
+    pub post_open: bool,
+    pub post_sel: usize,
+    pub post_text: String,
+    pub post_msg: String,
+    pub tools_open: bool,
+    pub array_open: bool,
+    pub array_kind: ArrayKind,
+    pub array_cols: usize,
+    pub array_rows: usize,
+    pub array_dx: f64,
+    pub array_dy: f64,
+    pub array_count: usize,
+    pub array_angle: f64,
+    pub array_center: V2,
+    pub array_rotate: bool,
+    pub offset_open: bool,
+    pub offset_dist: f64,
+    pub offset_keep: bool,
+    pub bridge_open: bool,
+    pub bridge_width: f64,
+    pub bridge_vertical: bool,
+    pub generator_open: bool,
+    pub generator: GeneratorState,
+    pub help_open: bool,
+    pub about_open: bool,
+}
+
+impl Default for Dialogs {
+    fn default() -> Self {
+        Dialogs {
+            gcode_open: false,
+            gcode_text: String::new(),
+            gcode_external: false,
+            log: vec![],
+            log_open: false,
+            trace: None,
+            nest_open: false,
+            nest_opts: NestOpts::default(),
+            nest_report: String::new(),
+            check_open: false,
+            check_results: vec![],
+            machine_open: false,
+            machine_sel: 0,
+            post_open: false,
+            post_sel: 0,
+            post_text: String::new(),
+            post_msg: String::new(),
+            tools_open: false,
+            array_open: false,
+            array_kind: ArrayKind::Grid,
+            array_cols: 3,
+            array_rows: 2,
+            array_dx: 0.25 * 25.4,
+            array_dy: 0.25 * 25.4,
+            array_count: 6,
+            array_angle: 360.0,
+            array_center: V2::ZERO,
+            array_rotate: true,
+            offset_open: false,
+            offset_dist: 0.125 * 25.4,
+            offset_keep: true,
+            bridge_open: false,
+            bridge_width: 0.1 * 25.4,
+            bridge_vertical: false,
+            generator_open: false,
+            generator: GeneratorState::default(),
+            help_open: false,
+            about_open: false,
+        }
+    }
+}
+
+impl Dialogs {
+    pub fn open_trace(&mut self, p: &Path) {
+        let mut st = TraceState { path: p.to_path_buf(), image: None, texture: None, opts: TraceOpts::default(), result: None, error: None, dirty: true };
+        match import::load_image(p) {
+            Ok(img) => st.image = Some(img),
+            Err(e) => st.error = Some(e),
+        }
+        self.trace = Some(st);
+    }
+}
+
+pub fn show(app: &mut App, ctx: &egui::Context) {
+    gcode_window(app, ctx);
+    trace_window(app, ctx);
+    nest_window(app, ctx);
+    check_window(app, ctx);
+    machine_window(app, ctx);
+    post_window(app, ctx);
+    tools_window(app, ctx);
+    array_window(app, ctx);
+    offset_window(app, ctx);
+    bridge_window(app, ctx);
+    generator_window(app, ctx);
+    misc_windows(app, ctx);
+}
+
+fn gcode_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.gcode_open;
+    egui::Window::new(if app.dialogs.gcode_external { "G-code preview (external file)" } else { "G-code" })
+        .open(&mut open)
+        .default_size([520.0, 560.0])
+        .show(ctx, |ui| {
+            let text = &app.dialogs.gcode_text;
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(format!("{} lines · {:.1} KB", text.lines().count(), text.len() as f64 / 1024.0)).color(theme::TEXT_DIM));
+                if !app.dialogs.gcode_external {
+                    let m = app.machine();
+                    ui.label(RichText::new(format!("post: {}", m.post)).color(theme::TEXT_DIM));
+                }
+                if ui.button("Copy").clicked() {
+                    ui.ctx().copy_text(text.clone());
+                }
+            });
+            if !app.dialogs.gcode_external && ui.button("Save G-code file…").clicked() {
+                app.save_gcode_dialog();
+            }
+            ui.separator();
+            egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+                let mut t = app.dialogs.gcode_text.as_str();
+                ui.add(egui::TextEdit::multiline(&mut t).code_editor().desired_width(f32::INFINITY));
+            });
+        });
+    app.dialogs.gcode_open = open;
+}
+
+fn trace_window(app: &mut App, ctx: &egui::Context) {
+    let Some(st) = &mut app.dialogs.trace else { return };
+    let mut open = true;
+    let mut add: Option<import::Imported> = None;
+    let u = app.doc.units;
+    egui::Window::new("Trace image").open(&mut open).default_size([560.0, 520.0]).show(ctx, |ui| {
+        ui.label(RichText::new(st.path.display().to_string()).small().color(theme::TEXT_DIM));
+        if let Some(e) = &st.error {
+            ui.label(RichText::new(e).color(theme::ERR));
+        }
+        let Some(img) = &st.image else { return };
+        if st.texture.is_none() {
+            let size = [img.width() as usize, img.height() as usize];
+            let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+            st.texture = Some(ui.ctx().load_texture("trace", ci, egui::TextureOptions::LINEAR));
+        }
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.set_width(230.0);
+                let mut changed = false;
+                ui.label("Threshold");
+                changed |= ui.add(egui::Slider::new(&mut st.opts.threshold, 1..=254)).changed();
+                changed |= ui.checkbox(&mut st.opts.adaptive, "Adaptive (uneven lighting)").changed();
+                changed |= ui.checkbox(&mut st.opts.invert, "Invert (cut the light parts)").changed();
+                ui.label("Remove specks smaller than");
+                changed |= ui.add(egui::Slider::new(&mut st.opts.speckle, 1..=100).suffix(" px")).changed();
+                ui.label("Smoothness");
+                changed |= ui.add(egui::Slider::new(&mut st.opts.corner, 10..=180).suffix("°")).changed();
+                ui.horizontal(|ui| {
+                    ui.label("Width");
+                    changed |= len_edit(ui, "", &mut st.opts.width_mm, u).changed();
+                });
+                let h = st.opts.width_mm * img.height() as f64 / img.width() as f64;
+                ui.label(RichText::new(format!("Height {} {}", u.fmt(h), u.suffix())).color(theme::TEXT_DIM));
+                if changed {
+                    st.dirty = true;
+                }
+                if ui.button("Trace").clicked() || (st.dirty && st.result.is_none()) {
+                    match import::trace_image(img, &st.opts) {
+                        Ok(r) => {
+                            st.result = Some(r);
+                            st.error = None;
+                        }
+                        Err(e) => st.error = Some(e),
+                    }
+                    st.dirty = false;
+                }
+                if let Some(r) = &st.result {
+                    ui.label(format!("{} shapes", r.count()));
+                    if st.dirty {
+                        ui.label(RichText::new("Settings changed — press Trace").color(theme::WARN).small());
+                    }
+                    if ui.add(egui::Button::new(RichText::new("Add to drawing").strong())).clicked() {
+                        add = st.result.take();
+                    }
+                }
+            });
+            ui.vertical(|ui| {
+                let avail = egui::vec2(300.0, 300.0);
+                let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
+                ui.painter().rect_filled(rect, 4.0, egui::Color32::WHITE);
+                let aspect = img.height() as f32 / img.width() as f32;
+                let (w, h) = if aspect > 1.0 { (rect.height() / aspect, rect.height()) } else { (rect.width(), rect.width() * aspect) };
+                let r = egui::Rect::from_center_size(rect.center(), egui::vec2(w, h));
+                if let Some(tex) = &st.texture {
+                    ui.painter().image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::from_white_alpha(70));
+                }
+                if let Some(res) = &st.result {
+                    let bb = res.bbox();
+                    let full_h = st.opts.width_mm * aspect as f64;
+                    let sx = w as f64 / st.opts.width_mm;
+                    let _ = bb;
+                    for (_, cs) in &res.layers {
+                        for c in cs {
+                            let pts: Vec<egui::Pos2> = c.flatten(0.5).iter().map(|p| egui::pos2(r.min.x + (p.x * sx) as f32, r.min.y + ((full_h - p.y) * sx) as f32)).collect();
+                            ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.2, theme::ORANGE)));
+                        }
+                    }
+                }
+            });
+        });
+    });
+    if let Some(imp) = add {
+        let name = app.dialogs.trace.as_ref().and_then(|t| t.path.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+        let n = app.add_imported(imp, &name, true);
+        app.status(format!("Traced {n} shapes"));
+        app.dialogs.trace = None;
+        return;
+    }
+    if !open {
+        app.dialogs.trace = None;
+    }
+}
+
+fn nest_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.nest_open;
+    let u = app.doc.units;
+    egui::Window::new("Nest parts").open(&mut open).default_width(300.0).show(ctx, |ui| {
+        let o = &mut app.dialogs.nest_opts;
+        egui::Grid::new("nest").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Part spacing");
+            len_edit(ui, "", &mut o.spacing, u);
+            ui.end_row();
+            ui.label("Sheet margin");
+            len_edit(ui, "", &mut o.margin, u);
+            ui.end_row();
+            ui.label("Rotations");
+            egui::ComboBox::from_id_salt("rot").selected_text(if o.rotation_step <= 0.0 { "None".to_string() } else { format!("every {}°", o.rotation_step) }).show_ui(ui, |ui| {
+                ui.selectable_value(&mut o.rotation_step, 0.0, "None");
+                ui.selectable_value(&mut o.rotation_step, 180.0, "0/180°");
+                ui.selectable_value(&mut o.rotation_step, 90.0, "every 90°");
+                ui.selectable_value(&mut o.rotation_step, 45.0, "every 45°");
+                ui.selectable_value(&mut o.rotation_step, 15.0, "every 15° (slow)");
+            });
+            ui.end_row();
+            ui.label("Accuracy");
+            let mut cell = o.cell;
+            egui::ComboBox::from_id_salt("cell").selected_text(if cell <= 0.0 { "Auto".into() } else { format!("{} {}", u.fmt(cell), u.suffix()) }).show_ui(ui, |ui| {
+                ui.selectable_value(&mut cell, 0.0, "Auto");
+                ui.selectable_value(&mut cell, 0.05 * 25.4, "Fine");
+                ui.selectable_value(&mut cell, 0.1 * 25.4, "Medium");
+                ui.selectable_value(&mut cell, 0.25 * 25.4, "Coarse (fast)");
+            });
+            o.cell = cell;
+            ui.end_row();
+            ui.label("Holes");
+            ui.checkbox(&mut o.fill_holes, "Place small parts inside holes");
+            ui.end_row();
+        });
+        ui.label(RichText::new("Nests the selection (or everything if nothing is selected) onto the sheet. Each outer outline plus everything inside it moves as one part.").small().color(theme::TEXT_DIM));
+        if ui.add(egui::Button::new(RichText::new("Nest now").strong())).clicked() {
+            let ids: Vec<Id> = if app.sel.is_empty() { app.doc.entities.iter().map(|e| e.id).collect() } else { app.sel.clone() };
+            let kerf = app.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+            let t = std::time::Instant::now();
+            let res = nest::nest(&app.doc, &ids, kerf, &app.dialogs.nest_opts);
+            app.checkpoint();
+            for (ents, xf) in &res.placed {
+                app.doc.transform_entities(ents, xf, app.fonts.as_deref());
+            }
+            app.dialogs.nest_report = format!(
+                "Placed {} part(s), {} didn't fit · {:.0}% of sheet used · {:.2}s",
+                res.placed.len(),
+                res.unplaced.len(),
+                res.utilisation * 100.0,
+                t.elapsed().as_secs_f64()
+            );
+            if !res.unplaced.is_empty() {
+                app.sel = res.unplaced.concat();
+            }
+            let s = app.dialogs.nest_report.clone();
+            app.status(s);
+            app.zoom_extents();
+        }
+        if !app.dialogs.nest_report.is_empty() {
+            ui.label(&app.dialogs.nest_report);
+        }
+    });
+    app.dialogs.nest_open = open;
+}
+
+/// Look for problems that ruin plasma cuts.
+pub fn design_check(app: &App) -> Vec<(bool, String, Vec<Id>)> {
+    let mut out = vec![];
+    let u = app.doc.units;
+    let thick = app.doc.sheet.thickness;
+    let kerf = app.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+    let mut open = vec![];
+    let mut tiny_holes = vec![];
+    let mut sub_kerf = vec![];
+    for e in &app.doc.entities {
+        for c in &e.contours {
+            if !c.closed {
+                open.push(e.id);
+            }
+            let bb = c.bbox();
+            let size = bb.w().min(bb.h());
+            if c.closed && size < kerf * 1.2 {
+                sub_kerf.push(e.id);
+            } else if c.closed && size < thick.max(0.1) {
+                tiny_holes.push(e.id);
+            }
+        }
+    }
+    open.dedup();
+    if !open.is_empty() {
+        out.push((true, format!("{} open path(s): they'll be cut on the line. Join them if they should be closed shapes.", open.len()), open));
+    }
+    if !sub_kerf.is_empty() {
+        out.push((true, format!("{} shape(s) smaller than the kerf ({} {}) — they'll vanish.", sub_kerf.len(), u.fmt(kerf), u.suffix()), sub_kerf));
+    }
+    if !tiny_holes.is_empty() {
+        out.push((false, format!("{} hole(s) smaller than the material thickness — plasma holes under ~1× thickness come out tapered/undersized. Consider drilling.", tiny_holes.len()), tiny_holes));
+    }
+    // Duplicates: entities with identical bboxes and vertex counts.
+    let mut dups = vec![];
+    for (i, a) in app.doc.entities.iter().enumerate() {
+        for b in &app.doc.entities[i + 1..] {
+            if a.contours.len() == b.contours.len() && a.contours.iter().zip(&b.contours).all(|(x, y)| x.verts.len() == y.verts.len() && x.bbox().min.near(y.bbox().min, 1e-3) && x.bbox().max.near(y.bbox().max, 1e-3)) {
+                dups.push(b.id);
+            }
+        }
+        if i > 3000 {
+            break;
+        }
+    }
+    if !dups.is_empty() {
+        out.push((true, format!("{} duplicate shape(s) on top of others — they'd be cut twice.", dups.len()), dups));
+    }
+    // Off-sheet.
+    let sheet = sheetforge_core::geom::BBox::from_pts(V2::ZERO, v2(app.doc.sheet.w, app.doc.sheet.h));
+    let off: Vec<Id> = app.doc.entities.iter().filter(|e| !sheet.contains_box(&e.bbox())).map(|e| e.id).collect();
+    if !off.is_empty() {
+        out.push((false, format!("{} shape(s) hang off the sheet.", off.len()), off));
+    }
+    let m = app.machine();
+    let bed = sheetforge_core::geom::BBox::from_pts(V2::ZERO, v2(m.bed_w, m.bed_h));
+    let off_bed: Vec<Id> = app.doc.entities.iter().filter(|e| !bed.contains_box(&e.bbox())).map(|e| e.id).collect();
+    if !off_bed.is_empty() {
+        out.push((true, format!("{} shape(s) are outside the machine's cutting area!", off_bed.len()), off_bed));
+    }
+    if let Some(tp) = &app.toolpath {
+        for w in &tp.warnings {
+            out.push((false, w.clone(), vec![]));
+        }
+    }
+    if out.is_empty() {
+        out.push((false, "No problems found. Ready to cut.".into(), vec![]));
+    }
+    out
+}
+
+fn check_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.check_open;
+    let mut select: Option<Vec<Id>> = None;
+    egui::Window::new("Design check").open(&mut open).default_width(380.0).show(ctx, |ui| {
+        for (bad, msg, ids) in &app.dialogs.check_results {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(RichText::new(if *bad { "✖" } else if ids.is_empty() { "✔" } else { "⚠" }).color(if *bad { theme::ERR } else if ids.is_empty() { theme::OK } else { theme::WARN }));
+                ui.label(msg);
+                if !ids.is_empty() && ui.small_button("Select").clicked() {
+                    select = Some(ids.clone());
+                }
+            });
+        }
+        if ui.button("Re-check").clicked() {
+            app.dialogs.check_results = design_check(app);
+        }
+    });
+    if let Some(s) = select {
+        app.sel = s;
+        app.left_tab = crate::app::LeftTab::Objects;
+    }
+    app.dialogs.check_open = open;
+}
+
+fn machine_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.machine_open;
+    let posts: Vec<String> = app.lib.posts.iter().map(|p| p.name.clone()).collect();
+    egui::Window::new("Machines").open(&mut open).default_width(420.0).show(ctx, |ui| {
+        let d = &mut app.dialogs;
+        if d.machine_sel >= app.lib.machines.len() {
+            d.machine_sel = 0;
+        }
+        ui.horizontal(|ui| {
+            egui::ComboBox::from_id_salt("msel").width(260.0).selected_text(app.lib.machines.get(d.machine_sel).map(|m| m.name.clone()).unwrap_or_default()).show_ui(ui, |ui| {
+                for (i, m) in app.lib.machines.iter().enumerate() {
+                    ui.selectable_value(&mut d.machine_sel, i, &m.name);
+                }
+            });
+            if ui.button("Duplicate").clicked() {
+                let mut m = app.lib.machines[d.machine_sel].clone();
+                m.name = format!("{} (copy)", m.name);
+                app.lib.machines.push(m);
+                d.machine_sel = app.lib.machines.len() - 1;
+            }
+            if app.lib.machines.len() > 1 && ui.button("Delete").clicked() {
+                app.lib.machines.remove(d.machine_sel);
+                d.machine_sel = 0;
+            }
+        });
+        let Some(m) = app.lib.machines.get_mut(d.machine_sel) else { return };
+        let u = m.units;
+        egui::Grid::new("mach").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Name");
+            ui.text_edit_singleline(&mut m.name);
+            ui.end_row();
+            ui.label("Post-processor");
+            egui::ComboBox::from_id_salt("mpost").width(220.0).selected_text(&m.post).show_ui(ui, |ui| {
+                for p in &posts {
+                    ui.selectable_value(&mut m.post, p.clone(), p);
+                }
+            });
+            ui.end_row();
+            ui.label("G-code units");
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut m.units, Units::Inch, "inch");
+                ui.selectable_value(&mut m.units, Units::Mm, "mm");
+            });
+            ui.end_row();
+            ui.label("Cutting area X");
+            len_edit(ui, "", &mut m.bed_w, u);
+            ui.end_row();
+            ui.label("Cutting area Y");
+            len_edit(ui, "", &mut m.bed_h, u);
+            ui.end_row();
+            ui.label("Rapid speed");
+            crate::app::feed_edit(ui, &mut m.rapid, u);
+            ui.end_row();
+            ui.label("Has Z / THC");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut m.has_z, "Z axis");
+                ui.checkbox(&mut m.has_thc, "THC");
+            });
+            ui.end_row();
+            ui.label("Safe Z");
+            len_edit(ui, "", &mut m.safe_z, u);
+            ui.end_row();
+            ui.label("Probe: fast down");
+            ui.horizontal(|ui| {
+                len_edit(ui, "", &mut m.probe_fast_dist, u);
+                crate::app::feed_edit(ui, &mut m.probe_fast_feed, u);
+            });
+            ui.end_row();
+            ui.label("Probe: slow up");
+            ui.horizontal(|ui| {
+                len_edit(ui, "", &mut m.probe_slow_dist, u);
+                crate::app::feed_edit(ui, &mut m.probe_slow_feed, u);
+            });
+            ui.end_row();
+            ui.label("Switch offset");
+            len_edit(ui, "", &mut m.switch_offset, u);
+            ui.end_row();
+            ui.label("IHS time (est.)");
+            ui.add(egui::DragValue::new(&mut m.ihs_time).speed(0.1).suffix(" s"));
+            ui.end_row();
+        });
+        let name = m.name.clone();
+        let (mut use_it, mut save) = (false, false);
+        ui.horizontal(|ui| {
+            use_it = ui.button("Use for this job").clicked();
+            save = ui.button("Save library").clicked();
+        });
+        if use_it {
+            app.doc.machine = name;
+        }
+        if save {
+            d.post_msg = match app.lib.save() {
+                Ok(_) => "Saved".into(),
+                Err(e) => e,
+            };
+        }
+    });
+    app.dialogs.machine_open = open;
+}
+
+fn post_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.post_open;
+    egui::Window::new("Post-processors").open(&mut open).default_size([620.0, 600.0]).show(ctx, |ui| {
+        let d = &mut app.dialogs;
+        if d.post_sel >= app.lib.posts.len() {
+            d.post_sel = 0;
+        }
+        ui.horizontal(|ui| {
+            let prev = d.post_sel;
+            egui::ComboBox::from_id_salt("psel").width(260.0).selected_text(app.lib.posts.get(d.post_sel).map(|p| p.name.clone()).unwrap_or_default()).show_ui(ui, |ui| {
+                for (i, p) in app.lib.posts.iter().enumerate() {
+                    ui.selectable_value(&mut d.post_sel, i, &p.name);
+                }
+            });
+            if prev != d.post_sel || d.post_text.is_empty() {
+                d.post_text = app.lib.posts.get(d.post_sel).map(|p| p.to_toml()).unwrap_or_default();
+            }
+            if ui.button("Apply").clicked() {
+                match sheetforge_core::post::Post::from_toml(&d.post_text) {
+                    Ok(p) => {
+                        let path = app.lib.save_post(&p);
+                        if let Some(slot) = app.lib.posts.iter_mut().find(|x| x.name == p.name) {
+                            *slot = p;
+                        } else {
+                            app.lib.posts.push(p);
+                        }
+                        d.post_msg = match path {
+                            Ok(p) => format!("Saved to {}", p.display()),
+                            Err(e) => format!("Applied (not saved: {e})"),
+                        };
+                    }
+                    Err(e) => d.post_msg = format!("Error: {e}"),
+                }
+            }
+        });
+        ui.label(RichText::new("Templates: {x} {y} {i} {j} {F} {pierce_height} {cut_height} {pierce_delay} {plunge_rate} {safe_z} {program_speed}… · {?ihs}…{/ihs} keeps text when a flag is on · change `name` to save as a new post").small().color(theme::TEXT_DIM));
+        if !d.post_msg.is_empty() {
+            ui.label(RichText::new(&d.post_msg).color(if d.post_msg.starts_with("Error") { theme::ERR } else { theme::OK }));
+        }
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
+            ui.add(egui::TextEdit::multiline(&mut d.post_text).code_editor().desired_width(f32::INFINITY).desired_rows(30));
+        });
+    });
+    app.dialogs.post_open = open;
+}
+
+fn tools_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.tools_open;
+    let u = app.doc.units;
+    egui::Window::new("Cut chart library").open(&mut open).default_size([640.0, 420.0]).show(ctx, |ui| {
+        ui.label(RichText::new("Starter values for 45 A air plasma. Tune them on scrap and save your own.").small().color(theme::TEXT_DIM));
+        let mut remove = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            egui::Grid::new("tools").striped(true).num_columns(8).spacing([8.0, 4.0]).show(ui, |ui| {
+                for h in ["Name", "Amps", "Kerf", "Feed", "Pierce H", "Delay", "Cut H", ""] {
+                    ui.label(RichText::new(h).strong());
+                }
+                ui.end_row();
+                for (i, t) in app.lib.tools.iter_mut().enumerate() {
+                    ui.add(egui::TextEdit::singleline(&mut t.name).desired_width(180.0));
+                    ui.add(egui::DragValue::new(&mut t.amps).suffix("A"));
+                    len_edit(ui, "", &mut t.kerf, u);
+                    crate::app::feed_edit(ui, &mut t.feed, u);
+                    len_edit(ui, "", &mut t.pierce_height, u);
+                    ui.add(egui::DragValue::new(&mut t.pierce_delay).speed(0.01).suffix("s"));
+                    len_edit(ui, "", &mut t.cut_height, u);
+                    if ui.small_button("×").clicked() {
+                        remove = Some(i);
+                    }
+                    ui.end_row();
+                }
+            });
+        });
+        if let Some(i) = remove {
+            app.lib.tools.remove(i);
+        }
+        ui.horizontal(|ui| {
+            if ui.button("Save library").clicked() {
+                let _ = app.lib.save();
+                app.status_msg = ("Cut chart saved".into(), app.time);
+            }
+            if ui.button("Reset to defaults").clicked() {
+                app.lib.tools = sheetforge_core::library::builtin_tools();
+            }
+        });
+    });
+    app.dialogs.tools_open = open;
+}
+
+fn array_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.array_open;
+    let u = app.doc.units;
+    let mut apply = false;
+    egui::Window::new("Array").open(&mut open).default_width(300.0).show(ctx, |ui| {
+        let d = &mut app.dialogs;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut d.array_kind, ArrayKind::Grid, "Grid");
+            ui.selectable_value(&mut d.array_kind, ArrayKind::Circular, "Circular");
+        });
+        egui::Grid::new("arr").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| match d.array_kind {
+            ArrayKind::Grid => {
+                ui.label("Columns");
+                ui.add(egui::DragValue::new(&mut d.array_cols).range(1..=200));
+                ui.end_row();
+                ui.label("Rows");
+                ui.add(egui::DragValue::new(&mut d.array_rows).range(1..=200));
+                ui.end_row();
+                ui.label("Gap X");
+                len_edit(ui, "", &mut d.array_dx, u);
+                ui.end_row();
+                ui.label("Gap Y");
+                len_edit(ui, "", &mut d.array_dy, u);
+                ui.end_row();
+            }
+            ArrayKind::Circular => {
+                ui.label("Count");
+                ui.add(egui::DragValue::new(&mut d.array_count).range(2..=360));
+                ui.end_row();
+                ui.label("Total angle");
+                ui.add(egui::DragValue::new(&mut d.array_angle).range(1.0..=360.0).suffix("°"));
+                ui.end_row();
+                ui.label("Centre X/Y");
+                ui.horizontal(|ui| {
+                    len_edit(ui, "", &mut d.array_center.x, u);
+                    len_edit(ui, "", &mut d.array_center.y, u);
+                });
+                ui.end_row();
+                ui.label("Rotate copies");
+                ui.checkbox(&mut d.array_rotate, "");
+                ui.end_row();
+            }
+        });
+        if d.array_kind == ArrayKind::Circular && ui.small_button("Centre = sheet centre").clicked() {
+            d.array_center = v2(app.doc.sheet.w / 2.0, app.doc.sheet.h / 2.0);
+        }
+        if ui.button("Create copies").clicked() {
+            apply = true;
+        }
+    });
+    app.dialogs.array_open = open;
+    if apply && !app.sel.is_empty() {
+        let d = &app.dialogs;
+        let bb = app.doc.bbox_of(&app.sel);
+        let src = app.sel.clone();
+        let mut xfs = vec![];
+        match d.array_kind {
+            ArrayKind::Grid => {
+                for r in 0..d.array_rows {
+                    for c in 0..d.array_cols {
+                        if r == 0 && c == 0 {
+                            continue;
+                        }
+                        xfs.push(Xform::translate(v2(c as f64 * (bb.w() + d.array_dx), r as f64 * (bb.h() + d.array_dy))));
+                    }
+                }
+            }
+            ArrayKind::Circular => {
+                let n = d.array_count;
+                let full = (d.array_angle - 360.0).abs() < 1e-6;
+                let step = d.array_angle.to_radians() / if full { n as f64 } else { (n - 1).max(1) as f64 };
+                for k in 1..n {
+                    let a = step * k as f64;
+                    let xf = if d.array_rotate {
+                        Xform::about(d.array_center, Xform::rotate(a))
+                    } else {
+                        let c = bb.center();
+                        let nc = d.array_center + (c - d.array_center).rot(a);
+                        Xform::translate(nc - c)
+                    };
+                    xfs.push(xf);
+                }
+            }
+        }
+        app.checkpoint();
+        let mut all = src.clone();
+        for xf in xfs {
+            let ids = app.doc.duplicate(&src, V2::ZERO);
+            app.doc.transform_entities(&ids, &xf, app.fonts.as_deref());
+            all.extend(ids);
+        }
+        app.sel = all;
+    }
+}
+
+fn offset_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.offset_open;
+    let u = app.doc.units;
+    let mut go = false;
+    egui::Window::new("Offset").open(&mut open).default_width(260.0).show(ctx, |ui| {
+        ui.horizontal(|ui| {
+            ui.label("Distance");
+            len_edit(ui, "", &mut app.dialogs.offset_dist, u);
+        });
+        ui.label(RichText::new("Positive grows shapes, negative shrinks them. Arcs stay arcs.").small().color(theme::TEXT_DIM));
+        ui.checkbox(&mut app.dialogs.offset_keep, "Keep originals");
+        if ui.button("Offset selection").clicked() {
+            go = true;
+        }
+    });
+    app.dialogs.offset_open = open;
+    if go {
+        let (d, k) = (app.dialogs.offset_dist, app.dialogs.offset_keep);
+        app.offset_selection(d, k);
+    }
+}
+
+fn bridge_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.bridge_open;
+    let u = app.doc.units;
+    let mut go = false;
+    egui::Window::new("Stencil bridges").open(&mut open).default_width(300.0).show(ctx, |ui| {
+        ui.label(RichText::new("Keeps the middles of letters like O, A, B, D (and any island) attached by leaving thin bridges of metal.").small().color(theme::TEXT_DIM));
+        ui.horizontal(|ui| {
+            ui.label("Bridge width");
+            len_edit(ui, "", &mut app.dialogs.bridge_width, u);
+        });
+        ui.checkbox(&mut app.dialogs.bridge_vertical, "Vertical bridges");
+        if ui.button("Add bridges to selection").clicked() {
+            go = true;
+        }
+    });
+    app.dialogs.bridge_open = open;
+    if go {
+        let ents: Vec<sheetforge_core::doc::Entity> = app.doc.entities.iter().filter(|e| app.sel.contains(&e.id)).cloned().collect();
+        if ents.is_empty() {
+            return;
+        }
+        let contours: Vec<Contour> = ents.iter().flat_map(|e| e.contours.clone()).collect();
+        // Are the selected shapes inside a plate (cut-outs at odd depth) or free-standing?
+        let others: Vec<&Contour> = app.doc.entities.iter().filter(|e| !app.sel.contains(&e.id)).flat_map(|e| e.contours.iter()).filter(|c| c.closed).collect();
+        let probe = contours[0].start();
+        let inside_plate = others.iter().any(|c| c.bbox().contains(probe) && c.contains(probe));
+        let out = generators::add_bridges(&contours, app.dialogs.bridge_width, app.dialogs.bridge_vertical, false);
+        let _ = inside_plate;
+        app.checkpoint();
+        let layer = ents[0].layer;
+        let group = ents[0].group;
+        app.doc.remove_entities(&app.sel.clone());
+        let id = app.doc.add_entity(layer, out, None);
+        app.doc.entity_mut(id).unwrap().group = group;
+        app.sel = vec![id];
+        app.status("Bridges added".into());
+    }
+}
+
+fn generator_window(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.generator_open;
+    let u = app.doc.units;
+    let mut place = false;
+    egui::Window::new("Part generator").open(&mut open).default_width(320.0).show(ctx, |ui| {
+        let g = &mut app.dialogs.generator;
+        ui.horizontal_wrapped(|ui| {
+            for k in generators::generator_names() {
+                if ui.selectable_label(g.kind == *k, *k).clicked() {
+                    g.kind = k.to_string();
+                }
+            }
+        });
+        if !g.params.0.iter().any(|_| true) || generators::defaults(&g.kind).0.iter().map(|x| &x.0).ne(g.params.0.iter().map(|x| &x.0)) {
+            g.params = generators::defaults(&g.kind);
+        }
+        ui.separator();
+        egui::Grid::new("gen").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            for (name, val) in g.params.0.iter_mut() {
+                ui.label(name.as_str());
+                if generators::is_length(name) {
+                    len_edit(ui, "", val, u);
+                } else {
+                    ui.add(egui::DragValue::new(val).speed(0.1));
+                }
+                ui.end_row();
+            }
+        });
+        // Live preview.
+        let cs = generators::generate(&g.kind, &g.params, V2::ZERO);
+        let (rect, _) = ui.allocate_exact_size(egui::vec2(280.0, 200.0), egui::Sense::hover());
+        ui.painter().rect_filled(rect, 4.0, theme::CANVAS);
+        let bb = cs.iter().fold(sheetforge_core::geom::BBox::EMPTY, |b, c| b.union(&c.bbox()));
+        if !bb.is_empty() {
+            let s = ((rect.width() - 20.0) as f64 / bb.w().max(1e-3)).min((rect.height() - 20.0) as f64 / bb.h().max(1e-3));
+            let c = rect.center();
+            for con in &cs {
+                let pts: Vec<egui::Pos2> = con.flatten(0.2).iter().map(|p| egui::pos2(c.x + ((p.x - bb.center().x) * s) as f32, c.y - ((p.y - bb.center().y) * s) as f32)).collect();
+                ui.painter().add(egui::Shape::line(pts, egui::Stroke::new(1.2, theme::ACCENT)));
+            }
+            ui.label(RichText::new(format!("{} × {} {} · {} loops", u.fmt(bb.w()), u.fmt(bb.h()), u.suffix(), cs.len())).color(theme::TEXT_DIM));
+        }
+        if ui.add(egui::Button::new(RichText::new("Place on sheet").strong())).clicked() {
+            place = true;
+        }
+        if ui.small_button("Reset values").clicked() {
+            g.params = generators::defaults(&g.kind);
+        }
+    });
+    app.dialogs.generator_open = open;
+    if place {
+        let g = &app.dialogs.generator;
+        let at = v2(0.5 * 25.4, 0.5 * 25.4);
+        let cs = generators::generate(&g.kind, &g.params, at);
+        let name = g.kind.clone();
+        app.checkpoint();
+        let layer = app.active_layer();
+        let group = app.doc.add_group(&name);
+        let mut ids = vec![];
+        for c in cs {
+            let id = app.doc.add_entity(layer, vec![c], None);
+            app.doc.entity_mut(id).unwrap().group = Some(group);
+            ids.push(id);
+        }
+        app.sel = ids;
+        app.status(format!("Placed {name}"));
+    }
+}
+
+fn misc_windows(app: &mut App, ctx: &egui::Context) {
+    let mut open = app.dialogs.log_open;
+    egui::Window::new("Log").open(&mut open).default_size([420.0, 260.0]).show(ctx, |ui| {
+        egui::ScrollArea::vertical().stick_to_bottom(true).show(ui, |ui| {
+            for l in &app.dialogs.log {
+                ui.label(l);
+            }
+        });
+        if ui.button("Clear").clicked() {
+            app.dialogs.log.clear();
+        }
+    });
+    app.dialogs.log_open = open;
+
+    let mut open = app.dialogs.help_open;
+    egui::Window::new("Keyboard shortcuts").open(&mut open).show(ctx, |ui| {
+        egui::Grid::new("keys").striped(true).show(ui, |ui| {
+            for (k, d) in [
+                ("V / H", "Select / Pan"),
+                ("L P R C A", "Line, Polyline, Rectangle, Circle, Arc"),
+                ("G S K E T M", "Polygon, Star, Slot, Ellipse, Text, Measure"),
+                ("Shift (drawing)", "Constrain to 15° / square"),
+                ("Scroll / middle-drag", "Zoom / pan"),
+                ("F", "Zoom to fit"),
+                ("Ctrl+Z / Ctrl+Y", "Undo / redo"),
+                ("Ctrl+C / V / X / D", "Copy / paste / cut / duplicate"),
+                ("Ctrl+R", "Rotate 90°"),
+                ("Arrows (+Shift)", "Nudge by grid (×10)"),
+                ("Del", "Delete"),
+                ("Ctrl+G", "Post G-code"),
+                ("Space", "Play/pause simulation"),
+                ("Esc", "Cancel / back to select"),
+            ] {
+                ui.label(RichText::new(k).monospace().color(theme::ACCENT));
+                ui.label(d);
+                ui.end_row();
+            }
+        });
+    });
+    app.dialogs.help_open = open;
+
+    let mut open = app.dialogs.about_open;
+    egui::Window::new("About SheetForge").open(&mut open).show(ctx, |ui| {
+        ui.heading("SheetForge");
+        ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+        ui.label("Free, open-source 2D CAD/CAM for CNC plasma tables.");
+        ui.label("Built in Rust with egui, cavalier_contours, dxf-rs, usvg, vtracer, ttf-parser.");
+        ui.label(RichText::new("Always test new programs on scrap first.").color(theme::WARN));
+    });
+    app.dialogs.about_open = open;
+}

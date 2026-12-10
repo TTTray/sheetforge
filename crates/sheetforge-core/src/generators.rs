@@ -1,0 +1,429 @@
+//! Parametric part generators and geometry helpers (bridges, arrays). All sizes in mm.
+
+use crate::geom::{BoolOp, Contour, V2, Xform, boolean, point_in_poly, v2};
+use serde::{Deserialize, Serialize};
+use std::f64::consts::{PI, TAU};
+
+const IN: f64 = 25.4;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Params(pub Vec<(String, f64)>);
+
+impl Params {
+    pub fn get(&self, k: &str) -> f64 {
+        self.0.iter().find(|(n, _)| n == k).map(|(_, v)| *v).unwrap_or(0.0)
+    }
+    pub fn set(&mut self, k: &str, v: f64) {
+        if let Some(x) = self.0.iter_mut().find(|(n, _)| n == k) {
+            x.1 = v;
+        } else {
+            self.0.push((k.into(), v));
+        }
+    }
+}
+
+/// Parameter kinds: lengths are converted for display, counts and angles are not.
+pub fn is_length(name: &str) -> bool {
+    !matches!(name, "teeth" | "holes" | "petals" | "rings" | "count" | "pressure angle" | "start angle" | "module" | "symmetry" | "rows" | "cols")
+}
+
+pub fn generator_names() -> &'static [&'static str] {
+    &["Flange", "Gusset", "Bracket", "Gear", "Sprocket", "Sign", "Mandala", "Bolt circle", "Kerf test"]
+}
+
+pub fn defaults(kind: &str) -> Params {
+    let p = |v: &[(&str, f64)]| Params(v.iter().map(|(n, x)| (n.to_string(), *x)).collect());
+    match kind {
+        "Flange" => p(&[("outer diameter", 6.0 * IN), ("bore", 2.0 * IN), ("bolt circle", 4.5 * IN), ("holes", 6.0), ("hole diameter", 0.5 * IN)]),
+        "Gusset" => p(&[("width", 4.0 * IN), ("height", 4.0 * IN), ("chamfer", 0.5 * IN), ("hole diameter", 0.0), ("lightening hole", 1.25 * IN)]),
+        "Bracket" => p(&[("width", 4.0 * IN), ("height", 3.0 * IN), ("corner radius", 0.25 * IN), ("hole diameter", 0.375 * IN), ("hole inset", 0.5 * IN), ("slot length", 0.0)]),
+        "Gear" => p(&[("teeth", 24.0), ("module", 4.0), ("pressure angle", 20.0), ("bore", 0.75 * IN)]),
+        "Sprocket" => p(&[("teeth", 18.0), ("pitch", 0.5 * IN), ("roller diameter", 0.306 * IN), ("bore", 0.75 * IN)]),
+        "Sign" => p(&[("width", 18.0 * IN), ("height", 6.0 * IN), ("corner radius", 0.5 * IN), ("border", 0.375 * IN), ("border width", 0.25 * IN), ("hole diameter", 0.25 * IN)]),
+        "Mandala" => p(&[("diameter", 12.0 * IN), ("rings", 4.0), ("petals", 12.0), ("web", 0.2 * IN), ("bore", 1.0 * IN)]),
+        "Bolt circle" => p(&[("bolt circle", 4.0 * IN), ("holes", 8.0), ("hole diameter", 0.375 * IN), ("start angle", 0.0)]),
+        "Kerf test" => p(&[("square", 1.0 * IN), ("hole diameter", 0.5 * IN), ("count", 3.0)]),
+        _ => Params(vec![]),
+    }
+}
+
+/// Generate a part's contours with its lower-left near `at`.
+pub fn generate(kind: &str, p: &Params, at: V2) -> Vec<Contour> {
+    let mut out = match kind {
+        "Flange" => flange(p),
+        "Gusset" => gusset(p),
+        "Bracket" => bracket(p),
+        "Gear" => gear(p),
+        "Sprocket" => sprocket(p),
+        "Sign" => sign(p),
+        "Mandala" => mandala(p),
+        "Bolt circle" => bolt_circle(p),
+        "Kerf test" => kerf_test(p),
+        _ => vec![],
+    };
+    let bb = out.iter().fold(crate::geom::BBox::EMPTY, |b, c| b.union(&c.bbox()));
+    if !bb.is_empty() {
+        let xf = Xform::translate(at - bb.min);
+        for c in &mut out {
+            c.transform(&xf);
+        }
+    }
+    out
+}
+
+fn flange(p: &Params) -> Vec<Contour> {
+    let c = V2::ZERO;
+    let mut v = vec![Contour::circle(c, p.get("outer diameter") / 2.0)];
+    if p.get("bore") > 0.0 {
+        v.push(Contour::circle(c, p.get("bore") / 2.0));
+    }
+    let n = p.get("holes").round().max(0.0) as usize;
+    for i in 0..n {
+        let a = TAU * i as f64 / n as f64;
+        v.push(Contour::circle(V2::from_angle(a) * (p.get("bolt circle") / 2.0), p.get("hole diameter") / 2.0));
+    }
+    v
+}
+
+fn bolt_circle(p: &Params) -> Vec<Contour> {
+    let n = p.get("holes").round().max(1.0) as usize;
+    let a0 = p.get("start angle").to_radians();
+    (0..n).map(|i| Contour::circle(V2::from_angle(a0 + TAU * i as f64 / n as f64) * (p.get("bolt circle") / 2.0), p.get("hole diameter") / 2.0)).collect()
+}
+
+fn gusset(p: &Params) -> Vec<Contour> {
+    let (w, h, ch) = (p.get("width"), p.get("height"), p.get("chamfer"));
+    let mut pts = vec![v2(0.0, 0.0), v2(w, 0.0)];
+    if ch > 0.0 {
+        pts.push(v2(w, ch));
+        pts.push(v2(ch, h));
+    }
+    pts.push(v2(0.0, h));
+    let mut v = vec![Contour::polyline(&pts, true)];
+    let lh = p.get("lightening hole");
+    if lh > 0.0 {
+        // Incircle-ish position of the triangle.
+        let r = lh / 2.0;
+        v.push(Contour::circle(v2(w * 0.3, h * 0.3), r));
+    }
+    let hd = p.get("hole diameter");
+    if hd > 0.0 {
+        v.push(Contour::circle(v2(w * 0.8, hd * 1.5), hd / 2.0));
+        v.push(Contour::circle(v2(hd * 1.5, h * 0.8), hd / 2.0));
+    }
+    v
+}
+
+fn bracket(p: &Params) -> Vec<Contour> {
+    let (w, h, r) = (p.get("width"), p.get("height"), p.get("corner radius"));
+    let mut v = vec![Contour::rounded_rect(V2::ZERO, v2(w, h), r)];
+    let hd = p.get("hole diameter");
+    let ins = p.get("hole inset");
+    let sl = p.get("slot length");
+    if hd > 0.0 {
+        for c in [v2(ins, ins), v2(w - ins, ins), v2(ins, h - ins), v2(w - ins, h - ins)] {
+            if sl > 0.0 {
+                v.push(Contour::slot(c - v2(sl / 2.0, 0.0), c + v2(sl / 2.0, 0.0), hd / 2.0));
+            } else {
+                v.push(Contour::circle(c, hd / 2.0));
+            }
+        }
+    }
+    v
+}
+
+fn gear(p: &Params) -> Vec<Contour> {
+    let z = p.get("teeth").round().max(6.0);
+    let m = p.get("module").max(0.1);
+    let pa = p.get("pressure angle").to_radians();
+    let rp = m * z / 2.0;
+    let rb = rp * pa.cos();
+    let ra = rp + m;
+    let rf = (rp - 1.25 * m).max(0.1);
+    let inv = |a: f64| a.tan() - a;
+    // Half tooth angle at pitch circle.
+    let half_pitch_ang = PI / (2.0 * z);
+    let mut pts: Vec<V2> = vec![];
+    let n = 10;
+    for k in 0..z as usize {
+        let center = TAU * k as f64 / z;
+        // Involute flank from base (or root) to tip.
+        let mut flank: Vec<(f64, f64)> = vec![]; // (radius, angle offset from tooth centre)
+        let r0 = rb.max(rf);
+        for i in 0..=n {
+            let r = r0 + (ra - r0) * i as f64 / n as f64;
+            let a = (rb / r).clamp(-1.0, 1.0).acos();
+            let ap = (rb / rp).clamp(-1.0, 1.0).acos();
+            let off = half_pitch_ang + inv(ap) - inv(a);
+            flank.push((r, off));
+        }
+        // Root point before the flank.
+        let root_off = flank[0].1 + (PI / z - flank[0].1) * 0.5;
+        pts.push(V2::from_angle(center - root_off) * rf);
+        if rf < rb {
+            pts.push(V2::from_angle(center - flank[0].1) * rf);
+        }
+        for &(r, off) in &flank {
+            pts.push(V2::from_angle(center - off) * r);
+        }
+        for &(r, off) in flank.iter().rev() {
+            pts.push(V2::from_angle(center + off) * r);
+        }
+        if rf < rb {
+            pts.push(V2::from_angle(center + flank[0].1) * rf);
+        }
+    }
+    let mut v = vec![crate::curves::fit_arcs(&pts, true, 0.005)];
+    if p.get("bore") > 0.0 {
+        v.push(Contour::circle(V2::ZERO, p.get("bore") / 2.0));
+    }
+    v
+}
+
+fn sprocket(p: &Params) -> Vec<Contour> {
+    let n = p.get("teeth").round().max(6.0);
+    let pitch = p.get("pitch");
+    let dr = p.get("roller diameter");
+    let pd = pitch / (PI / n).sin();
+    let seat = 0.505 * dr + 0.069 * (dr / IN).powf(1.0 / 3.0) * IN; // ANSI seating radius
+    let od = pitch * (0.6 + 1.0 / (PI / n).tan());
+    let ro = od / 2.0;
+    let rp = pd / 2.0;
+    let mut pts = vec![];
+    for k in 0..n as usize {
+        let a = TAU * k as f64 / n;
+        let c = V2::from_angle(a) * rp;
+        // Seat arc facing outward around the roller centre.
+        let steps = 12;
+        let half = 1.1f64;
+        for i in 0..=steps {
+            let t = a + PI - half + 2.0 * half * i as f64 / steps as f64;
+            pts.push(c + V2::from_angle(t) * seat);
+        }
+        // Tooth tip between this seat and the next.
+        let a2 = a + TAU / n / 2.0;
+        pts.push(V2::from_angle(a2) * ro);
+    }
+    // The seat arcs above trace inward; reverse their order per seat so the outline is simple.
+    let mut fixed = vec![];
+    let per = 14;
+    for k in 0..n as usize {
+        let seg = &pts[k * per..k * per + per];
+        let mut seat_pts = seg[..13].to_vec();
+        seat_pts.reverse();
+        fixed.extend(seat_pts);
+        fixed.push(seg[13]);
+    }
+    let mut v = vec![crate::curves::fit_arcs(&fixed, true, 0.01)];
+    if p.get("bore") > 0.0 {
+        v.push(Contour::circle(V2::ZERO, p.get("bore") / 2.0));
+    }
+    v
+}
+
+fn sign(p: &Params) -> Vec<Contour> {
+    let (w, h, r) = (p.get("width"), p.get("height"), p.get("corner radius"));
+    let mut v = vec![Contour::rounded_rect(V2::ZERO, v2(w, h), r)];
+    let b = p.get("border");
+    let bw = p.get("border width");
+    if b > 0.0 && bw > 0.0 {
+        // Border ring cut as a thin slot band with 4 bridges so the centre stays attached.
+        let outer = Contour::rounded_rect(v2(b, b), v2(w - b, h - b), (r - b).max(0.0));
+        let inner = Contour::rounded_rect(v2(b + bw, b + bw), v2(w - b - bw, h - b - bw), (r - b - bw).max(0.0));
+        let gap = bw * 1.5;
+        let bridges = [
+            Contour::rect(v2(w / 2.0 - gap / 2.0, 0.0), v2(w / 2.0 + gap / 2.0, h)),
+            Contour::rect(v2(0.0, h / 2.0 - gap / 2.0), v2(w, h / 2.0 + gap / 2.0)),
+        ];
+        let mut pieces = vec![outer];
+        let _ = &inner;
+        // ring = outer - inner, then minus bridges: do it piecewise.
+        let mut ring_pieces = vec![];
+        for o in pieces.drain(..) {
+            let (pos, _neg) = boolean(&o, &inner, BoolOp::Subtract);
+            ring_pieces.extend(pos);
+        }
+        // If the subtraction produced a single loop with a hole (cavalier returns the outer
+        // only), fall back to cutting the bridges out of both loops.
+        let mut loops = vec![];
+        let ring_ok = ring_pieces.len() == 1 && (ring_pieces[0].area().abs() - (Contour::rounded_rect(v2(b, b), v2(w - b, h - b), (r - b).max(0.0)).area().abs() - inner.area().abs())).abs() < 1.0;
+        if !ring_ok {
+            loops = ring_pieces;
+        } else {
+            // Split the ring band with bridges: ring - bridges = (outer - (inner ∪ bridges)).
+            let mut k = inner.clone();
+            for br in &bridges {
+                let (u, _) = boolean(&k, br, BoolOp::Union);
+                if let Some(x) = u.into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) {
+                    k = x;
+                }
+            }
+            let outer = Contour::rounded_rect(v2(b, b), v2(w - b, h - b), (r - b).max(0.0));
+            let (pos, _) = boolean(&outer, &k, BoolOp::Subtract);
+            loops.extend(pos);
+        }
+        v.extend(loops);
+    }
+    let hd = p.get("hole diameter");
+    if hd > 0.0 {
+        let ins = (b / 2.0).max(hd);
+        v.push(Contour::circle(v2(ins, h / 2.0), hd / 2.0));
+        v.push(Contour::circle(v2(w - ins, h / 2.0), hd / 2.0));
+    }
+    v
+}
+
+fn mandala(p: &Params) -> Vec<Contour> {
+    let d = p.get("diameter");
+    let rings = p.get("rings").round().max(1.0) as usize;
+    let petals = p.get("petals").round().max(3.0) as usize;
+    let web = p.get("web").max(0.5);
+    let r_out = d / 2.0;
+    let bore = p.get("bore") / 2.0;
+    let mut v = vec![Contour::circle(V2::ZERO, r_out)];
+    let band = (r_out - bore - web) / rings as f64;
+    for ring in 0..rings {
+        let r0 = bore + web + ring as f64 * band;
+        let r1 = r0 + band - web;
+        if r1 <= r0 + 0.5 {
+            continue;
+        }
+        let n = petals * (1 + ring % 2) + ring * 2;
+        let twist = if ring % 2 == 1 { PI / n as f64 } else { 0.0 };
+        for k in 0..n {
+            let a = TAU * k as f64 / n as f64 + twist;
+            let half = PI / n as f64 - web / ((r0 + r1) / 2.0);
+            if half <= 0.02 {
+                continue;
+            }
+            // Petal: teardrop between r0 and r1 within ±half.
+            let mut pts = vec![];
+            let steps = 16;
+            for i in 0..=steps {
+                let t = i as f64 / steps as f64;
+                let ang = a - half + 2.0 * half * t;
+                let bulge = (PI * t).sin();
+                let rr = r0 + (r1 - r0) * (0.55 + 0.45 * bulge);
+                pts.push(V2::from_angle(ang) * rr);
+            }
+            pts.push(V2::from_angle(a) * r0);
+            v.push(crate::curves::fit_arcs(&pts, true, 0.02));
+        }
+    }
+    if bore > 0.0 {
+        v.push(Contour::circle(V2::ZERO, bore));
+    }
+    v
+}
+
+fn kerf_test(p: &Params) -> Vec<Contour> {
+    let s = p.get("square");
+    let hd = p.get("hole diameter");
+    let n = p.get("count").round().max(1.0) as usize;
+    let mut v = vec![];
+    for i in 0..n {
+        let x = i as f64 * (s * 1.5);
+        let sq = Contour::rect(v2(x, 0.0), v2(x + s, s));
+        v.push(sq);
+        if hd > 0.0 && hd < s * 0.8 {
+            v.push(Contour::circle(v2(x + s / 2.0, s / 2.0), hd / 2.0));
+        }
+    }
+    v
+}
+
+/// Add stencil bridges: for each "cut-out" loop that has islands inside it, cut thin bands
+/// across so the islands stay attached. Returns the new set of contours.
+pub fn add_bridges(contours: &[Contour], width: f64, vertical: bool, cutout_depth_odd: bool) -> Vec<Contour> {
+    let n = contours.len();
+    let polys: Vec<Vec<V2>> = contours.iter().map(|c| c.flatten(0.05)).collect();
+    let areas: Vec<f64> = contours.iter().map(|c| c.area().abs()).collect();
+    let mut parent: Vec<Option<usize>> = vec![None; n];
+    for i in 0..n {
+        if !contours[i].closed {
+            continue;
+        }
+        let probe = contours[i].seg(0).at(0.5);
+        let mut best: Option<usize> = None;
+        for j in 0..n {
+            if i == j || !contours[j].closed || areas[j] <= areas[i] {
+                continue;
+            }
+            if contours[j].bbox().contains_box(&contours[i].bbox()) && point_in_poly(&polys[j], probe) && best.is_none_or(|b| areas[j] < areas[b]) {
+                best = Some(j);
+            }
+        }
+        parent[i] = best;
+    }
+    let depth = |mut i: usize| {
+        let mut d = 0;
+        while let Some(p) = parent[i] {
+            d += 1;
+            i = p;
+        }
+        d
+    };
+    let mut out: Vec<Contour> = vec![];
+    let mut consumed = vec![false; n];
+    for i in 0..n {
+        if !contours[i].closed || (depth(i) % 2 == 1) != cutout_depth_odd {
+            continue;
+        }
+        let kids: Vec<usize> = (0..n).filter(|&k| parent[k] == Some(i)).collect();
+        if kids.is_empty() {
+            continue;
+        }
+        let obb = contours[i].bbox();
+        let mut pieces = vec![contours[i].clone()];
+        for &k in &kids {
+            let kb = contours[k].bbox();
+            let c = kb.center();
+            let band = if vertical {
+                Contour::rect(v2(c.x - width / 2.0, obb.min.y - 1.0), v2(c.x + width / 2.0, obb.max.y + 1.0))
+            } else {
+                Contour::rect(v2(obb.min.x - 1.0, c.y - width / 2.0), v2(obb.max.x + 1.0, c.y + width / 2.0))
+            };
+            let (u, _) = boolean(&contours[k], &band, BoolOp::Union);
+            let Some(kb2) = u.into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) else { continue };
+            let mut next = vec![];
+            for pc in &pieces {
+                let (pos, _neg) = boolean(pc, &kb2, BoolOp::Subtract);
+                next.extend(pos);
+            }
+            pieces = next;
+            consumed[k] = true;
+        }
+        consumed[i] = true;
+        out.extend(pieces);
+    }
+    for i in 0..n {
+        if !consumed[i] {
+            out.push(contours[i].clone());
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn all_generators_produce_closed_loops() {
+        for k in generator_names() {
+            let cs = generate(k, &defaults(k), V2::ZERO);
+            assert!(!cs.is_empty(), "{k}");
+            for c in &cs {
+                assert!(c.closed && c.area().abs() > 0.0, "{k}");
+            }
+        }
+    }
+
+    #[test]
+    fn bridges_split_ring() {
+        let ring = vec![Contour::circle(V2::ZERO, 20.0), Contour::circle(V2::ZERO, 10.0)];
+        let out = add_bridges(&ring, 2.0, false, false);
+        // Two halves of the ring, no island left.
+        assert_eq!(out.len(), 2, "{out:?}");
+    }
+}

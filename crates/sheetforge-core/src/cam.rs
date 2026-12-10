@@ -1,0 +1,729 @@
+//! Plasma CAM: turn the document's contours into ordered cut paths with kerf compensation,
+//! lead-ins/outs, overcut, small-hole handling and inside-first ordering.
+
+use crate::doc::{Document, Id};
+use crate::geom::{BBox, Contour, Seg, V2, offset_outward, point_in_poly};
+use serde::{Deserialize, Serialize};
+
+/// Cut parameters for one process (amperage, consumables, material thickness). Lengths in mm,
+/// feeds in mm/min, times in seconds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Tool {
+    pub name: String,
+    pub amps: f64,
+    pub kerf: f64,
+    pub feed: f64,
+    pub pierce_height: f64,
+    pub cut_height: f64,
+    pub pierce_delay: f64,
+    pub plunge_rate: f64,
+    #[serde(default)]
+    pub end_delay: f64,
+    pub thc: bool,
+    pub ihs: bool,
+    #[serde(default)]
+    pub air_psi: f64,
+    #[serde(default)]
+    pub notes: String,
+}
+
+impl Default for Tool {
+    fn default() -> Self {
+        crate::library::default_tool()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum CutSide {
+    /// Outer boundaries cut outside, holes cut inside (by nesting depth).
+    #[default]
+    Auto,
+    Outside,
+    Inside,
+    /// Cut on the line, no kerf compensation (etching, marking, open paths).
+    OnLine,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum LeadKind {
+    None,
+    Line,
+    #[default]
+    Arc,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Lead {
+    pub kind: LeadKind,
+    /// Line length, or arc radius (mm).
+    pub length: f64,
+    /// Line: angle from the path tangent. Arc: sweep. Degrees.
+    pub angle: f64,
+}
+
+impl Lead {
+    pub fn arc(r: f64) -> Lead {
+        Lead { kind: LeadKind::Arc, length: r, angle: 90.0 }
+    }
+    pub fn none() -> Lead {
+        Lead { kind: LeadKind::None, length: 0.0, angle: 90.0 }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct HoleOpts {
+    pub enabled: bool,
+    /// Holes whose largest dimension is at or below this are "small" (mm).
+    pub max_size: f64,
+    /// Feed for small holes as a percentage of the tool feed.
+    pub feed_pct: f64,
+    /// Turn THC off for small holes (the slowdown would make it dive).
+    pub thc_off: bool,
+    /// Pierce in the centre of small round holes with a straight lead.
+    pub center_pierce: bool,
+}
+
+impl Default for HoleOpts {
+    fn default() -> Self {
+        HoleOpts { enabled: true, max_size: 1.5 * 25.4, feed_pct: 60.0, thc_off: true, center_pierce: true }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum StartMode {
+    /// Corner if the shape has a sharp one, otherwise nearest to the previous cut.
+    #[default]
+    Auto,
+    Nearest,
+    Corner,
+    /// Middle of the longest straight edge.
+    LongestEdge,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Operation {
+    pub name: String,
+    pub enabled: bool,
+    /// Layers this operation cuts. Empty = all layers.
+    pub layers: Vec<Id>,
+    pub side: CutSide,
+    pub tool: Tool,
+    pub lead_in: Lead,
+    pub lead_out: Lead,
+    /// Overcut past the start point on closed loops (mm).
+    pub overcut: f64,
+    pub hole: HoleOpts,
+    pub start: StartMode,
+    /// Reverse the natural cut direction (CW outside / CCW holes). For CCW-swirl torches.
+    #[serde(default)]
+    pub reverse: bool,
+}
+
+impl Default for Operation {
+    fn default() -> Self {
+        Operation {
+            name: "Plasma cut".into(),
+            enabled: true,
+            layers: vec![],
+            side: CutSide::Auto,
+            tool: Tool::default(),
+            lead_in: Lead::arc(0.15 * 25.4),
+            lead_out: Lead { kind: LeadKind::Line, length: 0.06 * 25.4, angle: 90.0 },
+            overcut: 0.03 * 25.4,
+            hole: HoleOpts::default(),
+            start: StartMode::Auto,
+            reverse: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Move {
+    Line { to: V2 },
+    /// Arc to `to` around centre `c`.
+    Arc { to: V2, c: V2, ccw: bool },
+}
+
+impl Move {
+    pub fn to(&self) -> V2 {
+        match *self {
+            Move::Line { to } | Move::Arc { to, .. } => to,
+        }
+    }
+    pub fn seg(&self, from: V2) -> Seg {
+        match *self {
+            Move::Line { to } => Seg::Line { a: from, b: to },
+            Move::Arc { to, c, ccw } => {
+                let r = (from - c).len();
+                let start = (from - c).angle();
+                let end = (to - c).angle();
+                let mut sweep = end - start;
+                if ccw {
+                    while sweep <= 1e-12 {
+                        sweep += std::f64::consts::TAU;
+                    }
+                } else {
+                    while sweep >= -1e-12 {
+                        sweep -= std::f64::consts::TAU;
+                    }
+                }
+                Seg::Arc { a: from, b: to, c, r, start, sweep }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CutKind {
+    Outer,
+    Hole,
+    Open,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Cut {
+    pub op: usize,
+    pub entity: Id,
+    pub kind: CutKind,
+    pub pierce: V2,
+    pub moves: Vec<Move>,
+    /// Index in `moves` where the real profile starts (after the lead-in).
+    pub profile_start: usize,
+    /// Index in `moves` where the lead-out/overcut starts.
+    pub profile_end: usize,
+    pub feed: f64,
+    pub thc: bool,
+    pub small_hole: bool,
+}
+
+impl Cut {
+    pub fn segs(&self) -> Vec<Seg> {
+        let mut out = Vec::with_capacity(self.moves.len());
+        let mut p = self.pierce;
+        for m in &self.moves {
+            out.push(m.seg(p));
+            p = m.to();
+        }
+        out
+    }
+    pub fn end(&self) -> V2 {
+        self.moves.last().map(|m| m.to()).unwrap_or(self.pierce)
+    }
+    pub fn length(&self) -> f64 {
+        self.segs().iter().map(|s| s.length()).sum()
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Toolpath {
+    pub cuts: Vec<Cut>,
+    pub warnings: Vec<String>,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Stats {
+    pub pierces: usize,
+    pub cut_length: f64,
+    pub rapid_length: f64,
+    pub seconds: f64,
+}
+
+impl Toolpath {
+    pub fn stats(&self, doc: &Document, rapid_mm_min: f64, ihs_seconds: f64) -> Stats {
+        let mut s = Stats::default();
+        let mut pos = V2::ZERO;
+        for c in &self.cuts {
+            let r = pos.dist(c.pierce);
+            s.rapid_length += r;
+            s.seconds += r / rapid_mm_min.max(1.0) * 60.0;
+            let l = c.length();
+            s.cut_length += l;
+            s.seconds += l / c.feed.max(1.0) * 60.0;
+            if let Some(op) = doc.operations.get(c.op) {
+                s.seconds += op.tool.pierce_delay + op.tool.end_delay;
+                if op.tool.ihs {
+                    s.seconds += ihs_seconds;
+                }
+            }
+            s.pierces += 1;
+            pos = c.end();
+        }
+        s
+    }
+}
+
+struct Item {
+    entity: Id,
+    contour: Contour,
+    poly: Vec<V2>,
+    bbox: BBox,
+    area: f64,
+    parent: Option<usize>,
+    depth: usize,
+    children: Vec<usize>,
+}
+
+/// Generate the full toolpath for every enabled operation.
+pub fn generate(doc: &Document) -> Toolpath {
+    let mut tp = Toolpath::default();
+    let mut cursor = V2::ZERO;
+    for (oi, op) in doc.operations.iter().enumerate() {
+        if !op.enabled {
+            continue;
+        }
+        generate_op(doc, oi, op, &mut cursor, &mut tp);
+    }
+    tp
+}
+
+fn generate_op(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, tp: &mut Toolpath) {
+    let mut items: Vec<Item> = vec![];
+    let mut opens: Vec<(Id, Contour)> = vec![];
+    for e in &doc.entities {
+        if !op.layers.is_empty() && !op.layers.contains(&e.layer) {
+            continue;
+        }
+        for c in &e.contours {
+            let mut c = c.clone();
+            c.cleanup(1e-5);
+            if c.verts.len() < 2 && !(c.closed && c.verts.len() == 2) {
+                continue;
+            }
+            if !c.closed && c.verts.len() > 2 && c.start().near(c.end(), 0.01) {
+                c.verts.pop();
+                c.closed = true;
+            }
+            if !c.closed || op.side == CutSide::OnLine {
+                opens.push((e.id, c));
+                continue;
+            }
+            let poly = c.flatten(0.05);
+            let bbox = c.bbox();
+            let area = c.area().abs();
+            if area < 1e-6 {
+                continue;
+            }
+            items.push(Item { entity: e.id, contour: c, poly, bbox, area, parent: None, depth: 0, children: vec![] });
+        }
+    }
+
+    // Containment tree: sort by area descending, then each contour's parent is the smallest
+    // earlier contour that contains it.
+    items.sort_by(|a, b| b.area.partial_cmp(&a.area).unwrap_or(std::cmp::Ordering::Equal));
+    for i in 0..items.len() {
+        let probe = items[i].contour.seg(0).at(0.5);
+        let mut parent: Option<usize> = None;
+        for j in (0..i).rev() {
+            if items[j].bbox.contains_box(&items[i].bbox) && point_in_poly(&items[j].poly, probe) {
+                parent = Some(j);
+                break;
+            }
+        }
+        items[i].parent = parent;
+        items[i].depth = parent.map(|p| items[p].depth + 1).unwrap_or(0);
+        if let Some(p) = parent {
+            items[p].children.push(i);
+        }
+    }
+
+    let ctx = Ctx { op, oi };
+
+    // Open paths first (etching / marking happens before parts can move).
+    let mut open_left: Vec<usize> = (0..opens.len()).collect();
+    while !open_left.is_empty() {
+        let (k, _) = open_left
+            .iter()
+            .enumerate()
+            .map(|(k, &i)| {
+                let c = &opens[i].1;
+                let d = if c.closed { c.distance(*cursor) } else { c.start().dist(*cursor).min(c.end().dist(*cursor)) };
+                (k, d)
+            })
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .unwrap();
+        let i = open_left.swap_remove(k);
+        let (id, c) = &opens[i];
+        let mut c = c.clone();
+        if !c.closed && c.end().dist(*cursor) < c.start().dist(*cursor) {
+            c.reverse();
+        }
+        if let Some(cut) = ctx.open_cut(*id, c, cursor) {
+            *cursor = cut.end();
+            tp.cuts.push(cut);
+        }
+    }
+
+    // Parts: top-level contours ordered nearest-neighbour; each part cuts its holes (and anything
+    // inside those holes) first.
+    let mut roots: Vec<usize> = (0..items.len()).filter(|&i| items[i].parent.is_none()).collect();
+    while !roots.is_empty() {
+        let k = nearest(&items, &roots, *cursor);
+        let i = roots.swap_remove(k);
+        ctx.cut_part(&items, i, cursor, tp);
+    }
+}
+
+fn nearest(items: &[Item], list: &[usize], cursor: V2) -> usize {
+    let mut best = 0;
+    let mut bd = f64::INFINITY;
+    for (k, &i) in list.iter().enumerate() {
+        // Cheap bbox distance first, then exact.
+        let bb = &items[i].bbox;
+        let dx = (bb.min.x - cursor.x).max(cursor.x - bb.max.x).max(0.0);
+        let dy = (bb.min.y - cursor.y).max(cursor.y - bb.max.y).max(0.0);
+        let lower = dx.hypot(dy);
+        if lower > bd {
+            continue;
+        }
+        let d = items[i].contour.distance(cursor);
+        if d < bd {
+            bd = d;
+            best = k;
+        }
+    }
+    best
+}
+
+struct Ctx<'a> {
+    op: &'a Operation,
+    oi: usize,
+}
+
+impl Ctx<'_> {
+    fn kind_of(&self, depth: usize) -> CutKind {
+        match self.op.side {
+            CutSide::Outside => CutKind::Outer,
+            CutSide::Inside => CutKind::Hole,
+            CutSide::OnLine => CutKind::Open,
+            CutSide::Auto => {
+                if depth % 2 == 0 {
+                    CutKind::Outer
+                } else {
+                    CutKind::Hole
+                }
+            }
+        }
+    }
+
+    fn cut_part(&self, items: &[Item], i: usize, cursor: &mut V2, tp: &mut Toolpath) {
+        // Children of i are at depth+1 (holes when i is an outer). Their children (islands) must be
+        // cut before the hole that frees them.
+        let mut kids = items[i].children.clone();
+        while !kids.is_empty() {
+            let k = nearest(items, &kids, *cursor);
+            let h = kids.swap_remove(k);
+            self.cut_part(items, h, cursor, tp);
+        }
+        let kind = self.kind_of(items[i].depth);
+        self.closed_cut(&items[i], kind, cursor, tp);
+    }
+
+    fn closed_cut(&self, item: &Item, kind: CutKind, cursor: &mut V2, tp: &mut Toolpath) {
+        let op = self.op;
+        let half = op.tool.kerf * 0.5;
+        let comp = match kind {
+            CutKind::Outer => offset_outward(&item.contour, half),
+            CutKind::Hole => offset_outward(&item.contour, -half),
+            CutKind::Open => vec![item.contour.clone()],
+        };
+        if comp.is_empty() {
+            tp.warnings.push(format!("A {} ({:.2} mm across) is smaller than the kerf and was skipped", if kind == CutKind::Hole { "hole" } else { "shape" }, item.bbox.w().max(item.bbox.h())));
+            return;
+        }
+        let size = item.bbox.w().max(item.bbox.h());
+        let small = kind == CutKind::Hole && op.hole.enabled && size <= op.hole.max_size;
+        for mut path in comp {
+            if !path.closed || path.verts.len() < 2 {
+                continue;
+            }
+            // Natural direction: CW for outer (part on the right), CCW for holes.
+            let want_ccw = (kind == CutKind::Hole) != op.reverse;
+            if path.is_ccw() != want_ccw {
+                path.reverse();
+            }
+            self.choose_start(&mut path, *cursor);
+            let round = is_round(&path);
+            let cut = self.build_closed(item.entity, kind, path, item, small, round);
+            *cursor = cut.end();
+            tp.cuts.push(cut);
+        }
+    }
+
+    fn choose_start(&self, path: &mut Contour, cursor: V2) {
+        let mode = self.op.start;
+        let n = path.seg_count();
+        if n == 0 {
+            return;
+        }
+        let corner = || -> Option<usize> {
+            // Sharpest tangent discontinuity, preferring the one nearest the cursor among sharp ones.
+            let mut best: Option<(usize, f64)> = None;
+            for i in 0..n {
+                let prev = path.seg((i + n - 1) % n);
+                let next = path.seg(i);
+                let t0 = prev.tangent(1.0);
+                let t1 = next.tangent(0.0);
+                let turn = t0.cross(t1).atan2(t0.dot(t1)).abs();
+                if turn > 0.5 {
+                    let score = path.verts[i].p.dist(cursor) - turn * 1.0;
+                    if best.is_none_or(|b| score < b.1) {
+                        best = Some((i, score));
+                    }
+                }
+            }
+            best.map(|b| b.0)
+        };
+        match mode {
+            StartMode::Auto | StartMode::Corner => {
+                if let Some(i) = corner() {
+                    path.set_start(i, 0.0);
+                    return;
+                }
+                if mode == StartMode::Corner {
+                    return;
+                }
+                if let Some((s, t, _)) = path.closest(cursor) {
+                    path.set_start(s, t);
+                }
+            }
+            StartMode::Nearest => {
+                if let Some((s, t, _)) = path.closest(cursor) {
+                    path.set_start(s, t);
+                }
+            }
+            StartMode::LongestEdge => {
+                let mut best = (0usize, -1.0);
+                for i in 0..n {
+                    let s = path.seg(i);
+                    if matches!(s, Seg::Line { .. }) && s.length() > best.1 {
+                        best = (i, s.length());
+                    }
+                }
+                if best.1 > 0.0 {
+                    path.set_start(best.0, 0.5);
+                }
+            }
+        }
+    }
+
+    fn build_closed(&self, entity: Id, kind: CutKind, path: Contour, item: &Item, small: bool, round: bool) -> Cut {
+        let op = self.op;
+        let s = path.start();
+        let first = path.seg(0);
+        let t_in = first.tangent(0.0);
+        let mut moves: Vec<Move> = vec![];
+        let feed = if small { op.tool.feed * op.hole.feed_pct / 100.0 } else { op.tool.feed };
+        let thc = op.tool.thc && !(small && op.hole.thc_off);
+
+        // --- lead-in
+        let mut pierce = s;
+        let lead_in = op.lead_in;
+        let centre = item.contour.centroid();
+        let mut done = false;
+        if kind == CutKind::Hole && small && round && op.hole.center_pierce && item.contour.contains(centre) {
+            pierce = centre;
+            moves.push(Move::Line { to: s });
+            done = true;
+        }
+        if !done && lead_in.kind != LeadKind::None && lead_in.length > 1e-6 {
+            let mut len = lead_in.length;
+            for _ in 0..6 {
+                let (p, m) = lead_in_geom(lead_in.kind, len, lead_in.angle, s, t_in);
+                let ok = match kind {
+                    CutKind::Hole => item.contour.contains(p) && path.distance(p) > len * 0.3,
+                    CutKind::Outer => !item.contour.contains(p),
+                    CutKind::Open => true,
+                };
+                if ok {
+                    pierce = p;
+                    moves.push(m);
+                    done = true;
+                    break;
+                }
+                len *= 0.5;
+            }
+            if !done && kind == CutKind::Hole && item.contour.contains(centre) {
+                pierce = centre;
+                moves.push(Move::Line { to: s });
+            }
+        }
+        let profile_start = moves.len();
+        for seg in path.segs() {
+            moves.push(seg_move(&seg));
+        }
+        let profile_end = moves.len();
+
+        // --- overcut: follow the path again from the start.
+        let mut end = s;
+        let mut t_out = path.seg(path.seg_count() - 1).tangent(1.0);
+        if op.overcut > 1e-6 {
+            let mut left = op.overcut;
+            for seg in path.segs() {
+                let l = seg.length();
+                if l <= 1e-9 {
+                    continue;
+                }
+                if l >= left {
+                    let t = left / l;
+                    let (b1, _) = seg.split_bulges(t);
+                    let sub = Seg::new(seg.start(), seg.at(t), b1);
+                    moves.push(seg_move(&sub));
+                    end = seg.at(t);
+                    t_out = seg.tangent(t);
+                    break;
+                }
+                moves.push(seg_move(&seg));
+                end = seg.end();
+                t_out = seg.tangent(1.0);
+                left -= l;
+            }
+        }
+        // --- lead-out (skip for small holes: the slug is gone, nothing to protect).
+        let lo = op.lead_out;
+        if lo.kind != LeadKind::None && lo.length > 1e-6 && !(small && round) {
+            let mut len = lo.length;
+            for _ in 0..4 {
+                let (q, m) = lead_out_geom(lo.kind, len, lo.angle, end, t_out);
+                let ok = match kind {
+                    CutKind::Hole => item.contour.contains(q),
+                    _ => !item.contour.contains(q),
+                };
+                if ok {
+                    moves.push(m);
+                    break;
+                }
+                len *= 0.5;
+            }
+        }
+        Cut { op: self.oi, entity, kind, pierce, moves, profile_start, profile_end, feed, thc, small_hole: small }
+    }
+
+    fn open_cut(&self, entity: Id, c: Contour, _cursor: &mut V2) -> Option<Cut> {
+        if c.seg_count() == 0 {
+            return None;
+        }
+        let op = self.op;
+        let mut moves = vec![];
+        let pierce = c.start();
+        for seg in c.segs() {
+            moves.push(seg_move(&seg));
+        }
+        let n = moves.len();
+        Some(Cut { op: self.oi, entity, kind: CutKind::Open, pierce, moves, profile_start: 0, profile_end: n, feed: op.tool.feed, thc: op.tool.thc, small_hole: false })
+    }
+}
+
+fn seg_move(s: &Seg) -> Move {
+    match *s {
+        Seg::Line { b, .. } => Move::Line { to: b },
+        Seg::Arc { b, c, sweep, .. } => Move::Arc { to: b, c, ccw: sweep > 0.0 },
+    }
+}
+
+/// Lead-in that ends at `s` travelling along `t`, coming from the left (scrap) side.
+fn lead_in_geom(kind: LeadKind, len: f64, angle_deg: f64, s: V2, t: V2) -> (V2, Move) {
+    let n = t.perp();
+    let a = angle_deg.to_radians();
+    match kind {
+        LeadKind::Arc => {
+            let c = s + n * len;
+            let p = c + (s - c).rot(-a);
+            (p, Move::Arc { to: s, c, ccw: true })
+        }
+        _ => {
+            let p = s - t * (len * a.cos()) + n * (len * a.sin());
+            (p, Move::Line { to: s })
+        }
+    }
+}
+
+fn lead_out_geom(kind: LeadKind, len: f64, angle_deg: f64, e: V2, t: V2) -> (V2, Move) {
+    let n = t.perp();
+    let a = angle_deg.to_radians();
+    match kind {
+        LeadKind::Arc => {
+            let c = e + n * len;
+            let q = c + (e - c).rot(a);
+            (q, Move::Arc { to: q, c, ccw: true })
+        }
+        _ => {
+            let q = e + t * (len * a.cos()) + n * (len * a.sin());
+            (q, Move::Line { to: q })
+        }
+    }
+}
+
+fn is_round(c: &Contour) -> bool {
+    if c.verts.is_empty() {
+        return false;
+    }
+    let mut center: Option<(V2, f64)> = None;
+    for s in c.segs() {
+        match s {
+            Seg::Arc { c: cc, r, .. } => match center {
+                None => center = Some((cc, r)),
+                Some((c0, r0)) => {
+                    if !c0.near(cc, 1e-3) || (r0 - r).abs() > 1e-3 {
+                        return false;
+                    }
+                }
+            },
+            Seg::Line { a, b } => {
+                if a.dist(b) > 1e-4 {
+                    return false;
+                }
+            }
+        }
+    }
+    center.is_some()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::geom::v2;
+
+    fn doc_with(contours: Vec<Contour>) -> Document {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        for c in contours {
+            d.add_entity(l, vec![c], None);
+        }
+        d.operations.push(Operation::default());
+        d
+    }
+
+    #[test]
+    fn plate_with_hole_cuts_hole_first() {
+        let d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)), Contour::circle(v2(50.0, 50.0), 10.0)]);
+        let tp = generate(&d);
+        assert_eq!(tp.cuts.len(), 2);
+        assert_eq!(tp.cuts[0].kind, CutKind::Hole);
+        assert_eq!(tp.cuts[1].kind, CutKind::Outer);
+        // Hole path shrinks by half kerf.
+        let k = d.operations[0].tool.kerf;
+        let hole = &tp.cuts[0];
+        let r = hole.moves[hole.profile_start].to().dist(v2(50.0, 50.0));
+        assert!((r - (10.0 - k / 2.0)).abs() < 1e-6, "r={r}");
+        // Small round hole pierces at its centre.
+        assert!(hole.pierce.near(v2(50.0, 50.0), 1e-6));
+        // Outer is clockwise: grows by half kerf.
+        let outer = &tp.cuts[1];
+        let bb = outer.segs()[outer.profile_start..outer.profile_end].iter().fold(BBox::EMPTY, |b, s| b.union(&s.bbox()));
+        assert!((bb.w() - (100.0 + k)).abs() < 1e-6);
+        // Pierce is outside the part.
+        assert!(!Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)).contains(outer.pierce));
+    }
+
+    #[test]
+    fn island_inside_hole_cut_before_hole() {
+        let d = doc_with(vec![
+            Contour::rect(v2(0.0, 0.0), v2(200.0, 200.0)),
+            Contour::rect(v2(50.0, 50.0), v2(150.0, 150.0)),
+            Contour::circle(v2(100.0, 100.0), 20.0),
+        ]);
+        let tp = generate(&d);
+        let kinds: Vec<CutKind> = tp.cuts.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, vec![CutKind::Outer, CutKind::Hole, CutKind::Outer]);
+    }
+}
