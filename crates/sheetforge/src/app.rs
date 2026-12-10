@@ -111,6 +111,9 @@ pub struct App {
     pub time: f64,
     pub control: Option<crate::control::ControlServer>,
     pub screenshot_waiters: Vec<std::sync::mpsc::Sender<Result<serde_json::Value, String>>>,
+    /// Synthetic input from the control port, one batch of events per frame.
+    pub input_queue: std::collections::VecDeque<Vec<egui::Event>>,
+    pub input_waiter: Option<(std::sync::mpsc::Sender<Result<serde_json::Value, String>>, u32)>,
 }
 
 pub fn config_dir() -> PathBuf {
@@ -239,6 +242,8 @@ impl App {
             time: 0.0,
             control,
             screenshot_waiters: vec![],
+            input_queue: Default::default(),
+            input_waiter: None,
         };
         if let Some(p) = open {
             app.open_path(&p);
@@ -1328,7 +1333,24 @@ pub fn font_combo(ui: &mut egui::Ui, id: &str, family: &mut String, fonts: &Font
 }
 
 impl eframe::App for App {
+    fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
+        if let Some(batch) = self.input_queue.pop_front() {
+            raw.events.extend(batch);
+            ctx.request_repaint();
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if self.input_queue.is_empty()
+            && let Some((tx, frames)) = self.input_waiter.take()
+        {
+            if frames == 0 {
+                let _ = tx.send(Ok(serde_json::json!({"ok": true})));
+            } else {
+                self.input_waiter = Some((tx, frames - 1));
+                ctx.request_repaint();
+            }
+        }
         self.time = ctx.input(|i| i.time);
         if let Some(rx) = &self.font_rx
             && let Ok(f) = rx.try_recv()

@@ -91,6 +91,19 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             ctx.request_repaint();
             return None;
         }
+        "ui_input" => {
+            match input_batches(p) {
+                Ok(batches) => {
+                    let n = batches.len();
+                    app.input_queue.extend(batches);
+                    app.input_waiter = Some((req.reply.clone(), 2));
+                    ctx.request_repaint();
+                    let _ = n;
+                    return None;
+                }
+                Err(e) => Err(e),
+            }
+        }
         "zoom_fit" => {
             app.zoom_extents();
             Ok(json!({"ok": true}))
@@ -163,4 +176,67 @@ fn save_png(img: &egui::ColorImage, path: &str) -> Result<(), String> {
         buf.extend_from_slice(&p.to_array());
     }
     image::save_buffer(path, &buf, w as u32, h as u32, image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())
+}
+
+/// Turn `{"events": [...]}` into per-frame batches of egui events.
+/// Event kinds: move{x,y} · click{x,y,button?,double?} · drag{x1,y1,x2,y2,button?} ·
+/// key{key, ctrl?, shift?, alt?} · text{text} · scroll{x,y,dy}. Coordinates are window points.
+pub fn input_batches(p: &Value) -> Result<Vec<Vec<egui::Event>>, String> {
+    use egui::{Event, Modifiers, PointerButton, pos2};
+    let evs = p.get("events").and_then(|v| v.as_array()).ok_or("events: [...] required")?;
+    let mut out: Vec<Vec<Event>> = vec![];
+    let f = |e: &Value, k: &str| e.get(k).and_then(|v| v.as_f64()).unwrap_or(0.0) as f32;
+    let button = |e: &Value| match e.get("button").and_then(|v| v.as_str()) {
+        Some("right") => PointerButton::Secondary,
+        Some("middle") => PointerButton::Middle,
+        _ => PointerButton::Primary,
+    };
+    let mods = |e: &Value| Modifiers {
+        ctrl: e.get("ctrl").and_then(|v| v.as_bool()).unwrap_or(false),
+        command: e.get("ctrl").and_then(|v| v.as_bool()).unwrap_or(false),
+        shift: e.get("shift").and_then(|v| v.as_bool()).unwrap_or(false),
+        alt: e.get("alt").and_then(|v| v.as_bool()).unwrap_or(false),
+        ..Default::default()
+    };
+    for e in evs {
+        let kind = e.get("type").and_then(|v| v.as_str()).unwrap_or("");
+        let m = mods(e);
+        match kind {
+            "move" => out.push(vec![Event::PointerMoved(pos2(f(e, "x"), f(e, "y")))]),
+            "click" => {
+                let pos = pos2(f(e, "x"), f(e, "y"));
+                let b = button(e);
+                let times = if e.get("double").and_then(|v| v.as_bool()).unwrap_or(false) { 2 } else { 1 };
+                out.push(vec![Event::PointerMoved(pos)]);
+                for _ in 0..times {
+                    out.push(vec![Event::PointerButton { pos, button: b, pressed: true, modifiers: m }]);
+                    out.push(vec![Event::PointerButton { pos, button: b, pressed: false, modifiers: m }]);
+                }
+            }
+            "drag" => {
+                let a = pos2(f(e, "x1"), f(e, "y1"));
+                let z = pos2(f(e, "x2"), f(e, "y2"));
+                let b = button(e);
+                out.push(vec![Event::PointerMoved(a)]);
+                out.push(vec![Event::PointerButton { pos: a, button: b, pressed: true, modifiers: m }]);
+                for i in 1..=10 {
+                    out.push(vec![Event::PointerMoved(a + (z - a) * (i as f32 / 10.0))]);
+                }
+                out.push(vec![Event::PointerButton { pos: z, button: b, pressed: false, modifiers: m }]);
+            }
+            "key" => {
+                let name = e.get("key").and_then(|v| v.as_str()).ok_or("key needs key")?;
+                let key = egui::Key::from_name(name).ok_or_else(|| format!("unknown key '{name}'"))?;
+                out.push(vec![Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: m }]);
+                out.push(vec![Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: m }]);
+            }
+            "text" => out.push(vec![Event::Text(e.get("text").and_then(|v| v.as_str()).unwrap_or("").to_string())]),
+            "scroll" => out.push(vec![
+                Event::PointerMoved(pos2(f(e, "x"), f(e, "y"))),
+                Event::MouseWheel { unit: egui::MouseWheelUnit::Point, delta: egui::vec2(0.0, f(e, "dy")), source: egui::MouseWheelSource::Unknown, modifiers: m, phase: egui::TouchPhase::Move },
+            ]),
+            other => return Err(format!("unknown event type '{other}'")),
+        }
+    }
+    Ok(out)
 }
