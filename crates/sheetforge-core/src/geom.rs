@@ -653,6 +653,224 @@ impl Contour {
     }
 }
 
+/// Parameter (0..1) of a point known to lie on a segment.
+fn param_on(s: &Seg, p: V2) -> Option<f64> {
+    let (t, d) = s.closest(p);
+    if d < 1e-6 { Some(t) } else { None }
+}
+
+/// Intersections of two segments as (t on a, t on b).
+pub fn seg_intersections(a: &Seg, b: &Seg) -> Vec<(f64, f64)> {
+    let mut pts: Vec<V2> = vec![];
+    match (*a, *b) {
+        (Seg::Line { a: p0, b: p1 }, Seg::Line { a: q0, b: q1 }) => {
+            let r = p1 - p0;
+            let s = q1 - q0;
+            let den = r.cross(s);
+            if den.abs() < 1e-12 {
+                return vec![];
+            }
+            let t = (q0 - p0).cross(s) / den;
+            let u = (q0 - p0).cross(r) / den;
+            if (-1e-9..=1.0 + 1e-9).contains(&t) && (-1e-9..=1.0 + 1e-9).contains(&u) {
+                return vec![(t.clamp(0.0, 1.0), u.clamp(0.0, 1.0))];
+            }
+            return vec![];
+        }
+        (Seg::Line { a: p0, b: p1 }, Seg::Arc { c, r, .. }) | (Seg::Arc { c, r, .. }, Seg::Line { a: p0, b: p1 }) => {
+            let d = p1 - p0;
+            let f = p0 - c;
+            let qa = d.dot(d);
+            let qb = 2.0 * f.dot(d);
+            let qc = f.dot(f) - r * r;
+            let disc = qb * qb - 4.0 * qa * qc;
+            if disc < 0.0 || qa < 1e-18 {
+                return vec![];
+            }
+            let sq = disc.sqrt();
+            for t in [(-qb - sq) / (2.0 * qa), (-qb + sq) / (2.0 * qa)] {
+                if (-1e-9..=1.0 + 1e-9).contains(&t) {
+                    pts.push(p0 + d * t.clamp(0.0, 1.0));
+                }
+            }
+        }
+        (Seg::Arc { c: c0, r: r0, .. }, Seg::Arc { c: c1, r: r1, .. }) => {
+            let d = c1 - c0;
+            let dist = d.len();
+            if dist < 1e-12 || dist > r0 + r1 + 1e-9 || dist < (r0 - r1).abs() - 1e-9 {
+                return vec![];
+            }
+            let a_ = (r0 * r0 - r1 * r1 + dist * dist) / (2.0 * dist);
+            let h = (r0 * r0 - a_ * a_).max(0.0).sqrt();
+            let m = c0 + d * (a_ / dist);
+            let n = d.perp() * (1.0 / dist);
+            pts.push(m + n * h);
+            if h > 1e-9 {
+                pts.push(m - n * h);
+            }
+        }
+    }
+    pts.into_iter().filter_map(|p| Some((param_on(a, p)?, param_on(b, p)?))).collect()
+}
+
+impl Contour {
+    /// The open sub-path between global parameters `a` < `b` (segment index + t). For closed
+    /// contours `b` may run past the end and wrap around.
+    pub fn sub_path(&self, a: f64, b: f64) -> Contour {
+        let n = self.seg_count();
+        let mut verts: Vec<Vertex> = vec![];
+        if n == 0 || b <= a {
+            return Contour::new(verts, false);
+        }
+        let mut s = a;
+        while s < b - 1e-12 {
+            let i = (s.floor() as usize).min(if self.closed { usize::MAX } else { n - 1 });
+            let seg = self.seg(i % n);
+            let t0 = s - i as f64;
+            let t1 = (b - i as f64).min(1.0);
+            if t1 - t0 > 1e-12 {
+                // Bulge of the [t0, t1] piece.
+                let sub_b = match seg {
+                    Seg::Line { .. } => 0.0,
+                    Seg::Arc { sweep, .. } => (sweep * (t1 - t0) / 4.0).tan(),
+                };
+                verts.push(Vertex { p: seg.at(t0), b: sub_b });
+                if t1 >= 1.0 - 1e-12 || i as f64 + t1 >= b - 1e-12 {
+                    if i as f64 + t1 >= b - 1e-12 {
+                        verts.push(Vertex { p: seg.at(t1), b: 0.0 });
+                        break;
+                    }
+                }
+            }
+            s = i as f64 + 1.0;
+            if !self.closed && s >= n as f64 {
+                verts.push(Vertex { p: seg.end(), b: 0.0 });
+                break;
+            }
+        }
+        let mut c = Contour::new(verts, false);
+        c.cleanup(1e-9);
+        c
+    }
+}
+
+/// The piece that trimming at `click` would remove (for previews).
+pub fn trim_preview(c: &Contour, cutters: &[&Contour], click: V2) -> Option<Contour> {
+    let rest = trim_contour(c, cutters, click)?;
+    if rest.is_empty() {
+        return Some(c.clone());
+    }
+    // The removed piece is what lies between the remaining pieces' ends around the click.
+    let n = c.seg_count() as f64;
+    let (si, t, _) = c.closest(click)?;
+    let sc = si as f64 + t;
+    let param = |p: V2| c.closest(p).map(|(i, t, _)| i as f64 + t);
+    let mut lo: Option<f64> = None;
+    let mut hi: Option<f64> = None;
+    for r in &rest {
+        for e in [r.start(), r.end()] {
+            if let Some(x) = param(e) {
+                if x <= sc + 1e-9 && lo.is_none_or(|l| x > l) {
+                    lo = Some(x);
+                }
+                if x >= sc - 1e-9 && hi.is_none_or(|h| x < h) {
+                    hi = Some(x);
+                }
+            }
+        }
+    }
+    let (a, b) = match (lo, hi) {
+        (Some(a), Some(b)) => (a, b),
+        (None, Some(b)) => if c.closed { (rest.iter().filter_map(|r| param(r.end())).fold(0.0, f64::max) - n, b) } else { (0.0, b) },
+        (Some(a), None) => if c.closed { (a, rest.iter().filter_map(|r| param(r.start())).fold(n, f64::min) + n) } else { (a, n) },
+        (None, None) => return Some(c.clone()),
+    };
+    if a < 0.0 {
+        let mut p = c.sub_path(a + n, n);
+        let q = c.sub_path(0.0, b);
+        if let Some(first) = q.verts.first().copied() {
+            if p.verts.last().is_some_and(|l| l.p.near(first.p, 1e-9)) {
+                p.verts.pop();
+            }
+            p.verts.extend(q.verts);
+        }
+        return Some(p);
+    }
+    Some(c.sub_path(a, b))
+}
+
+/// What trimming the piece of `c` nearest `click` leaves behind, given the other contours that
+/// cut it. Returns None if `click` isn't near `c`.
+pub fn trim_contour(c: &Contour, cutters: &[&Contour], click: V2) -> Option<Vec<Contour>> {
+    let n = c.seg_count();
+    if n == 0 {
+        return None;
+    }
+    let (si, t, _) = c.closest(click)?;
+    let sc = si as f64 + t;
+    let mut cuts: Vec<f64> = vec![];
+    for i in 0..n {
+        let s1 = c.seg(i);
+        let bb = s1.bbox().expand(1e-6);
+        for other in cutters {
+            for s2 in other.segs() {
+                if !bb.intersects(&s2.bbox()) {
+                    continue;
+                }
+                for (ta, _) in seg_intersections(&s1, &s2) {
+                    cuts.push(i as f64 + ta);
+                }
+            }
+        }
+        // Self intersections with non-adjacent segments.
+        for j in 0..n {
+            let adjacent = j == i || (j + 1) % n == i || (i + 1) % n == j;
+            if adjacent && (c.closed || (j as isize - i as isize).abs() <= 1) {
+                continue;
+            }
+            for (ta, _) in seg_intersections(&s1, &c.seg(j)) {
+                cuts.push(i as f64 + ta);
+            }
+        }
+    }
+    let end = n as f64;
+    cuts.retain(|&x| x > 1e-7 && x < end - 1e-7 || c.closed);
+    cuts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
+    if cuts.is_empty() {
+        return Some(vec![]); // nothing crosses it: the whole thing goes
+    }
+    let lo = cuts.iter().copied().filter(|&x| x < sc).last();
+    let hi = cuts.iter().copied().find(|&x| x > sc);
+    let mut out = vec![];
+    if c.closed {
+        if cuts.len() == 1 {
+            return Some(vec![]);
+        }
+        let lo = lo.unwrap_or(*cuts.last().unwrap() - end);
+        let hi = hi.unwrap_or(cuts[0] + end);
+        // Keep from `hi` round to `lo` (+ one lap).
+        let piece = c.sub_path(hi, lo + end);
+        if piece.verts.len() >= 2 {
+            out.push(piece);
+        }
+    } else {
+        if let Some(lo) = lo {
+            let p = c.sub_path(0.0, lo);
+            if p.verts.len() >= 2 {
+                out.push(p);
+            }
+        }
+        if let Some(hi) = hi {
+            let p = c.sub_path(hi, end);
+            if p.verts.len() >= 2 {
+                out.push(p);
+            }
+        }
+    }
+    Some(out)
+}
+
 pub fn point_in_poly(pts: &[V2], p: V2) -> bool {
     let mut inside = false;
     let n = pts.len();
@@ -868,6 +1086,37 @@ mod tests {
         let a = ci.area();
         ci.set_start(0, 0.25);
         assert!((ci.area() - a).abs() < 1e-9);
+    }
+
+    #[test]
+    fn intersections_basic() {
+        let l1 = Seg::Line { a: v2(0.0, 0.0), b: v2(10.0, 0.0) };
+        let l2 = Seg::Line { a: v2(5.0, -5.0), b: v2(5.0, 5.0) };
+        assert_eq!(seg_intersections(&l1, &l2).len(), 1);
+        // Rotate the circle's seams off the line so each crossing is counted once.
+        let circle = Contour::circle(v2(5.0, 0.0), 3.0).transformed(&Xform::about(v2(5.0, 0.0), Xform::rotate(0.3)));
+        let hits: usize = circle.segs().map(|s| seg_intersections(&l1, &s).len()).sum();
+        assert_eq!(hits, 2);
+        let c2 = Contour::circle(v2(9.0, 0.0), 3.0);
+        let hits: usize = circle.segs().flat_map(|a| c2.segs().map(move |b| seg_intersections(&a, &b).len())).sum();
+        assert_eq!(hits, 2);
+    }
+
+    #[test]
+    fn trim_cross() {
+        // A line crossed by another: trimming its right end leaves the left part.
+        let line = Contour::line(v2(0.0, 0.0), v2(10.0, 0.0));
+        let cutter = Contour::line(v2(4.0, -5.0), v2(4.0, 5.0));
+        let left = trim_contour(&line, &[&cutter], v2(8.0, 0.1)).unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(left[0].end().near(v2(4.0, 0.0), 1e-9) && left[0].start().near(v2(0.0, 0.0), 1e-9));
+        // Trimming the middle of a square crossed by a line opens it.
+        let sq = Contour::rect(v2(0.0, 0.0), v2(10.0, 10.0));
+        let cut = Contour::line(v2(5.0, -2.0), v2(5.0, 12.0));
+        let rest = trim_contour(&sq, &[&cut], v2(10.0, 5.0)).unwrap();
+        assert_eq!(rest.len(), 1);
+        assert!(!rest[0].closed);
+        assert!((rest[0].length() - 20.0).abs() < 1e-9, "{}", rest[0].length());
     }
 
     #[test]

@@ -68,6 +68,8 @@ pub fn commands() -> Vec<CommandInfo> {
             schema: || obj(json!({"ids": {"type": "array", "items": {"type": "integer"}}, "translate": {"type": "array"}, "rotate": {"type": "number"}, "scale": {"type": "number"}, "mirror": {"type": "string"}, "move_to": {"type": "array"}}), &[]),
         },
         CommandInfo { name: "delete", description: "Delete shapes by id (ids omitted = everything).", schema: || obj(json!({"ids": {"type": "array", "items": {"type": "integer"}}}), &[]) },
+        CommandInfo { name: "join", description: "Join open paths whose ends touch (within tolerance, doc units) into longer paths / closed loops. ids omitted = all.", schema: || obj(json!({"ids": {"type": "array"}, "tolerance": {"type": "number"}}), &[]) },
+        CommandInfo { name: "trim", description: "Trim at a point: removes the piece of the nearest line/arc around x,y back to where other shapes cross it (like CAD trim). Coordinates in doc units.", schema: || obj(json!({"x": {"type": "number"}, "y": {"type": "number"}}), &["x", "y"]) },
         CommandInfo { name: "remove_duplicates", description: "Delete shapes stacked exactly on top of others (common in downloaded DXFs; they'd be cut twice). ids omitted = all.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
         CommandInfo { name: "duplicate", description: "Copy shapes, offset by [dx,dy] in doc units. Returns new ids.", schema: || obj(json!({"ids": {"type": "array"}, "offset": {"type": "array"}}), &["ids"]) },
         CommandInfo { name: "boolean", description: "Union / subtract / intersect closed shapes (first id is the base).", schema: || obj(json!({"ids": {"type": "array"}, "op": {"type": "string", "enum": ["union", "subtract", "intersect"]}}), &["ids", "op"]) },
@@ -388,6 +390,61 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             let ids = ids(doc, p);
             doc.remove_entities(&ids);
             Ok(json!({"deleted": ids.len()}))
+        }
+        "join" => {
+            let ids = ids(doc, p);
+            let tol = num(p, "tolerance").map(mm).unwrap_or(0.1);
+            let ents: Vec<_> = doc.entities.iter().filter(|e| ids.contains(&e.id)).cloned().collect();
+            if ents.is_empty() {
+                return Err("no shapes".into());
+            }
+            let (mut open, mut closed) = (vec![], vec![]);
+            for e in &ents {
+                for c in &e.contours {
+                    if c.closed { closed.push(c.clone()) } else { open.push(c.clone()) }
+                }
+            }
+            let n_open = open.len();
+            let joined = crate::import::chain(open, tol);
+            let now_closed = joined.iter().filter(|c| c.closed).count();
+            doc.remove_entities(&ids);
+            let layer = ents[0].layer;
+            let new: Vec<Id> = closed.into_iter().chain(joined).map(|c| doc.add_entity(layer, vec![c], None)).collect();
+            Ok(json!({"ids": new, "open_before": n_open, "closed_loops_made": now_closed}))
+        }
+        "trim" => {
+            let at = v2(mm(num(p, "x").ok_or("missing x")?), mm(num(p, "y").ok_or("missing y")?));
+            let mut best: Option<(Id, usize, f64)> = None;
+            for e in &doc.entities {
+                if matches!(e.prim, Some(Prim::Sketch(_))) {
+                    continue;
+                }
+                for (ci, c) in e.contours.iter().enumerate() {
+                    let d = c.distance(at);
+                    if best.is_none_or(|b| d < b.2) {
+                        best = Some((e.id, ci, d));
+                    }
+                }
+            }
+            let (id, ci, d) = best.ok_or("nothing to trim")?;
+            if d > 5.0 {
+                return Err("no line/arc within 5 mm of that point".into());
+            }
+            let target = doc.entity(id).unwrap().contours[ci].clone();
+            let cutters: Vec<Contour> = doc.entities.iter().flat_map(|e| e.contours.iter().enumerate().filter(move |(k, _)| !(e.id == id && *k == ci)).map(|(_, c)| c.clone())).collect();
+            let refs: Vec<&Contour> = cutters.iter().collect();
+            let rest = crate::geom::trim_contour(&target, &refs, at).ok_or("nothing to trim")?;
+            let e = doc.entity_mut(id).unwrap();
+            e.prim = None;
+            e.contours.remove(ci);
+            let n = rest.len();
+            for (k, r) in rest.into_iter().enumerate() {
+                e.contours.insert(ci + k, r);
+            }
+            if e.contours.is_empty() {
+                doc.remove_entities(&[id]);
+            }
+            Ok(json!({"pieces_left": n}))
         }
         "remove_duplicates" => {
             let ids = ids(doc, p);

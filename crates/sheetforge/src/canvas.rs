@@ -72,6 +72,7 @@ pub enum Tool {
     Measure,
     StartPoint,
     Points,
+    Trim,
 }
 
 impl Tool {
@@ -92,6 +93,7 @@ impl Tool {
             Tool::Measure => "Measure",
             Tool::StartPoint => "Start point",
             Tool::Points => "Points",
+            Tool::Trim => "Trim",
         }
     }
     pub fn hint(self) -> &'static str {
@@ -111,6 +113,7 @@ impl Tool {
             Tool::Measure => "Click two points to measure",
             Tool::StartPoint => "Click on a shape's edge to start (pierce) its cut there · right-click a shape to clear",
             Tool::Points => "Click a shape · drag points · drag round handles to bend · double-click to add a point · Del removes",
+            Tool::Trim => "Click the piece of a line/arc to remove — it's cut back to where other shapes cross it",
         }
     }
 }
@@ -837,6 +840,12 @@ impl App {
 
     fn draw_preview(&self, p: &egui::Painter, cur: V2) {
         let v = &self.view;
+        if self.tool == Tool::Trim
+            && let Some(c) = self.trim_preview_at(v.w2s(cur))
+        {
+            let pts = contour_screen(v, &c, None);
+            p.add(Shape::line(pts, Stroke::new(4.0, Color32::from_rgb(236, 112, 190))));
+        }
         let st = Stroke::new(1.5, theme::ACCENT);
         if let Some((a, b)) = self.ix.measure {
             let (sa, sb) = (v.w2s(a), v.w2s(b));
@@ -1288,6 +1297,13 @@ impl App {
         let clicked = resp.clicked_by(egui::PointerButton::Primary);
         let cur_c = if let Some(a) = self.ix.pts.first() { self.constrain(*a, cur) } else { cur };
         match self.tool {
+            Tool::Trim => {
+                if clicked
+                    && let Some(p) = ui.input(|i| i.pointer.hover_pos())
+                {
+                    self.trim_at(p);
+                }
+            }
             Tool::StartPoint => {
                 let pointer = ui.input(|i| i.pointer.hover_pos());
                 if (clicked || right)
@@ -1396,6 +1412,73 @@ impl App {
         if right && self.tool != Tool::Polyline {
             self.ix.pts.clear();
         }
+    }
+
+    /// Nearest plain contour to a screen point: (entity, contour index).
+    fn contour_at(&self, screen: Pos2) -> Option<(Id, usize)> {
+        let w = self.view.s2w(screen);
+        let tol = 8.0 / self.view.scale;
+        let mut best: Option<(Id, usize, f64)> = None;
+        for e in &self.doc.entities {
+            if !self.doc.layer(e.layer).is_some_and(|l| l.visible && !l.locked) || matches!(e.prim, Some(Prim::Sketch(_))) {
+                continue;
+            }
+            if !e.bbox().expand(tol).contains(w) {
+                continue;
+            }
+            for (ci, c) in e.contours.iter().enumerate() {
+                let d = c.distance(w);
+                if d <= tol && best.is_none_or(|b| d < b.2) {
+                    best = Some((e.id, ci, d));
+                }
+            }
+        }
+        best.map(|b| (b.0, b.1))
+    }
+
+    fn trim_cutters(&self, id: Id, ci: usize) -> Vec<Contour> {
+        let target = &self.doc.entity(id).unwrap().contours[ci];
+        let bb = target.bbox().expand(1e-3);
+        self.doc
+            .entities
+            .iter()
+            .filter(|e| self.doc.layer(e.layer).is_some_and(|l| l.visible))
+            .flat_map(|e| e.contours.iter().enumerate().filter(move |(k, _)| !(e.id == id && *k == ci)).map(|(_, c)| c))
+            .filter(|c| c.bbox().intersects(&bb))
+            .cloned()
+            .collect()
+    }
+
+    pub fn trim_preview_at(&self, screen: Pos2) -> Option<Contour> {
+        let (id, ci) = self.contour_at(screen)?;
+        let cutters = self.trim_cutters(id, ci);
+        let refs: Vec<&Contour> = cutters.iter().collect();
+        let c = &self.doc.entity(id)?.contours[ci];
+        sheetforge_core::geom::trim_preview(c, &refs, self.view.s2w(screen))
+    }
+
+    fn trim_at(&mut self, screen: Pos2) {
+        let Some((id, ci)) = self.contour_at(screen) else {
+            self.status("Nothing to trim there".into());
+            return;
+        };
+        let cutters = self.trim_cutters(id, ci);
+        let refs: Vec<&Contour> = cutters.iter().collect();
+        let c = self.doc.entity(id).unwrap().contours[ci].clone();
+        let Some(rest) = sheetforge_core::geom::trim_contour(&c, &refs, self.view.s2w(screen)) else { return };
+        self.checkpoint();
+        let e = self.doc.entity_mut(id).unwrap();
+        e.prim = None;
+        e.contours.remove(ci);
+        let n = rest.len();
+        for (k, r) in rest.into_iter().enumerate() {
+            e.contours.insert(ci + k, r);
+        }
+        if e.contours.is_empty() {
+            self.doc.remove_entities(&[id]);
+            self.sel.retain(|x| *x != id);
+        }
+        self.status(if n == 0 { "Removed".into() } else { format!("Trimmed ({n} piece(s) left)") });
     }
 
     fn constrain_from(&self, a: V2, b: V2) -> V2 {

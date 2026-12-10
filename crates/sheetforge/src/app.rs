@@ -1091,6 +1091,7 @@ impl App {
             (Key::T, Tool::Text),
             (Key::M, Tool::Measure),
             (Key::N, Tool::Points),
+            (Key::X, Tool::Trim),
         ];
         for (k, t) in tools {
             if pressed(k) {
@@ -1202,6 +1203,7 @@ impl App {
                         (Tool::Slot, Icon::Slot, "Slot", "Slot (K)"),
                         (Tool::Ellipse, Icon::Ellipse, "Ellipse", "Ellipse (E)"),
                         (Tool::Text, Icon::Text, "Text", "Text from any system font (T)"),
+                        (Tool::Trim, Icon::Explode, "Trim", "Trim lines/arcs back to where they cross (X)"),
                         (Tool::Measure, Icon::Measure, "Measure", "Measure distance (M)"),
                     ];
                     for (t, i, l, tip) in tools {
