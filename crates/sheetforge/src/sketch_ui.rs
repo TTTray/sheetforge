@@ -357,7 +357,7 @@ impl App {
                         }
                     } else {
                         // Pick another shape to edit.
-                        let hit = self.pick(p, 7.0);
+                        let hit = self.pick(p, self.tol());
                         self.node.target = hit;
                         self.node.sel.clear();
                         self.sel = hit.into_iter().collect();

@@ -782,8 +782,17 @@ impl App {
         let p = ui.painter_at(rect);
         // Background gradient-free: two flat bands (floor / wall feel).
         p.rect_filled(rect, 0.0, theme::hex(0x1b1f26));
-        // Camera input.
-        if resp.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
+        // Camera input. Touch: one finger orbits, two fingers pinch to zoom and slide to pan.
+        let multi = ui.input(|i| i.multi_touch()).filter(|m| rect.contains(m.center_pos));
+        if let Some(mt) = multi {
+            let d = mt.translation_delta;
+            let (_, r, u, _) = self.twin.cam.basis();
+            let k = self.twin.cam.dist * 0.0012;
+            self.twin.cam.target = add(self.twin.cam.target, add(mul(r, -d.x as f64 * k), mul(u, d.y as f64 * k)));
+            self.twin.cam.dist = (self.twin.cam.dist / mt.zoom_delta.max(0.01) as f64).clamp(80.0, 60000.0);
+            self.twin.follow = false;
+        }
+        if multi.is_none() && resp.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
             let d = resp.drag_delta();
             self.twin.cam.yaw -= d.x as f64 * 0.008;
             self.twin.cam.pitch = (self.twin.cam.pitch + d.y as f64 * 0.006).clamp(0.05, std::f64::consts::FRAC_PI_2 - 1e-4);
@@ -797,7 +806,7 @@ impl App {
             self.twin.cam.target = add(self.twin.cam.target, mv);
             self.twin.follow = false;
         }
-        if resp.hovered() {
+        if resp.hovered() && multi.is_none() {
             let (scroll, zoom) = ui.input(|i| (i.smooth_scroll_delta.y, i.zoom_delta()));
             let f = (-(scroll as f64) * 0.0015).exp() / zoom as f64;
             self.twin.cam.dist = (self.twin.cam.dist * f).clamp(80.0, 60000.0);
@@ -925,7 +934,9 @@ impl App {
             let pos = rect.left_top() + vec2(14.0, 12.0);
             p.text(pos, egui::Align2::LEFT_TOP, badge, egui::FontId::proportional(15.0), if pose.torch { theme::ORANGE } else { theme::TEXT_DIM });
         }
-        p.text(rect.left_bottom() + vec2(12.0, -10.0), egui::Align2::LEFT_BOTTOM, "Drag: orbit · Shift/right-drag: pan · Scroll: zoom · Space: play/pause", egui::FontId::proportional(11.0), theme::TEXT_DIM);
+        let touch = self.ix.touch || ui.input(|i| i.has_touch_screen());
+        let hint = if touch { "Drag: orbit · two fingers: pan · pinch: zoom" } else { "Drag: orbit · Shift/right-drag: pan · Scroll: zoom · Space: play/pause" };
+        p.text(rect.left_bottom() + vec2(12.0, -10.0), egui::Align2::LEFT_BOTTOM, hint, egui::FontId::proportional(11.0), theme::TEXT_DIM);
     }
 }
 

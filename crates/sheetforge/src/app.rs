@@ -145,6 +145,8 @@ pub struct App {
     /// Side panels shown (they fold away on small screens: phones, small tablets).
     pub show_left: bool,
     pub show_right: bool,
+    /// Touch spacing has been applied.
+    pub touch_styled: bool,
     layout_checked: bool,
     last_autosave: f64,
     autosaved_doc: Option<Document>,
@@ -328,6 +330,7 @@ impl App {
             egui_ctx: cc.egui_ctx.clone(),
             show_left: true,
             show_right: true,
+            touch_styled: false,
             layout_checked: false,
             last_autosave: 0.0,
             autosaved_doc: None,
@@ -736,11 +739,14 @@ impl App {
     fn welcome_card(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
         // Fits a phone screen: narrower card, buttons wrap onto two rows.
-        let size = egui::vec2(460.0f32.min(rect.width() - 16.0).max(200.0), 330.0);
+        // On a short screen the card scrolls instead of running under the toolbars.
+        let size = egui::vec2(460.0f32.min(rect.width() - 16.0).max(200.0), 330.0f32.min(rect.height() - 16.0).max(120.0));
         let r = egui::Rect::from_center_size(rect.center(), size);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
+        child.set_clip_rect(rect);
         egui::Frame::new().fill(theme::PANEL.gamma_multiply(0.97)).stroke(egui::Stroke::new(1.0, theme::BORDER)).corner_radius(12).inner_margin(18).show(&mut child, |ui| {
             ui.set_width(size.x - 36.0);
+            egui::ScrollArea::vertical().id_salt("welcome").max_height(size.y - 36.0).show(ui, |ui| {
             ui.label(RichText::new("SheetForge").size(22.0).strong().color(theme::ACCENT));
             ui.label(RichText::new("Plasma CAD/CAM — draw, nest, cut.").color(theme::TEXT_DIM));
             ui.add_space(10.0);
@@ -781,6 +787,7 @@ impl App {
             ui.add_space(6.0);
             let m = self.machine();
             ui.add(egui::Label::new(RichText::new(format!("Machine: {} · post: {}", m.name, m.post)).small().color(theme::TEXT_DIM)).wrap());
+            });
         });
     }
 
@@ -1523,8 +1530,10 @@ impl App {
             egui::ScrollArea::horizontal().id_salt("ribbon_tabs").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
-                    self.panel_toggles(ui, true);
-                    self.panel_toggles(ui, false);
+                    // Elsewhere the bottom touch bar has the panel buttons.
+                    if self.ribbon == Ribbon::Simulate {
+                        self.panel_toggles(ui, false);
+                    }
                     self.ribbon_tabs(ui);
                 });
             });
@@ -1835,6 +1844,17 @@ impl App {
     }
 
     fn status_bar(&mut self, ui: &mut egui::Ui) {
+        if self.narrow(ui.ctx()) {
+            // Too much for a phone's width: the message on its own line, the rest swipes sideways.
+            let (msg, _) = &self.status_msg;
+            ui.add(egui::Label::new(RichText::new(msg.clone()).small()).truncate());
+            egui::ScrollArea::horizontal().id_salt("status_scroll").show(ui, |ui| self.status_row(ui));
+        } else {
+            self.status_row(ui);
+        }
+    }
+
+    fn status_row(&mut self, ui: &mut egui::Ui) {
         let u = self.doc.units;
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("X {:>9}  Y {:>9} {}", u.fmt(self.ix.cursor.x), u.fmt(self.ix.cursor.y), u.suffix())).monospace().color(theme::TEXT_DIM));
@@ -1874,6 +1894,120 @@ impl App {
                 let col = if age < 3.0 { theme::TEXT } else { theme::TEXT_DIM };
                 ui.add(egui::Label::new(RichText::new(msg).color(col)).truncate()).on_hover_text(msg);
             });
+        });
+    }
+
+    /// Phones and small tablets: big buttons along the bottom edge, where thumbs reach.
+    fn touch_bar(&mut self, ui: &mut egui::Ui) {
+        egui::ScrollArea::horizontal().id_salt("touchbar").show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if icons::big_button(ui, Icon::PanelLeft, "Objects", self.show_left, "Layers, shapes, operations and parts").clicked() {
+                    self.show_left = !self.show_left;
+                    self.show_right = false;
+                }
+                let box_mode = self.ix.touch_box;
+                if icons::big_button(ui, Icon::Select, "Select", self.tool == Tool::Select && !box_mode, "Tap a shape to pick it, drag it to move it. Drag empty space to pan; pinch to zoom; press and hold for more.").clicked() {
+                    self.set_tool(Tool::Select);
+                    self.ix.touch_box = false;
+                }
+                if self.ix.touch && icons::big_button(ui, Icon::BoxSelect, "Box", self.tool == Tool::Select && box_mode, "Drag on empty space to select everything inside a box (instead of panning)").clicked() {
+                    self.set_tool(Tool::Select);
+                    self.ix.touch_box = !box_mode;
+                }
+                if icons::big_button(ui, Icon::Pan, "Pan", self.tool == Tool::Pan, "Drag anywhere to move the view").clicked() {
+                    self.set_tool(Tool::Pan);
+                }
+                if icons::big_button(ui, Icon::Fit, "Fit", false, "Zoom to show everything").clicked() {
+                    self.zoom_extents();
+                }
+                ui.add_enabled_ui(!self.undo.is_empty(), |ui| {
+                    if icons::big_button(ui, Icon::Undo, "Undo", false, "Undo").clicked() {
+                        self.do_undo();
+                    }
+                });
+                ui.add_enabled_ui(!self.redo.is_empty(), |ui| {
+                    if icons::big_button(ui, Icon::Redo, "Redo", false, "Redo").clicked() {
+                        self.do_redo();
+                    }
+                });
+                ui.add_enabled_ui(!self.sel.is_empty(), |ui| {
+                    if icons::big_button(ui, Icon::Trash, "Delete", false, "Delete the selected shapes").clicked() {
+                        self.delete_selection();
+                    }
+                });
+                if icons::big_button(ui, Icon::PanelRight, "Properties", self.show_right, "Sheet & machine, the selection's size and settings, the operation editor").clicked() {
+                    self.show_right = !self.show_right;
+                    self.show_left = false;
+                }
+            });
+        });
+    }
+
+    /// On a small screen a side panel slides over the drawing instead of squeezing it.
+    fn drawer(&mut self, ctx: &egui::Context, area: egui::Rect, left: bool) {
+        let w = (area.width() * 0.92).min(360.0);
+        let r = if left {
+            egui::Rect::from_min_size(area.min, egui::vec2(w, area.height()))
+        } else {
+            egui::Rect::from_min_size(egui::pos2(area.max.x - w, area.min.y), egui::vec2(w, area.height()))
+        };
+        let mut close = false;
+        egui::Area::new(egui::Id::NULL.with(if left { "drawer_left" } else { "drawer_right" }))
+            .order(egui::Order::Middle)
+            .fixed_pos(r.min)
+            .constrain(false)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(theme::PANEL)
+                    .stroke(egui::Stroke::new(1.0, theme::BORDER))
+                    .inner_margin(8)
+                    .shadow(egui::Shadow { offset: [0, 0], blur: 16, spread: 0, color: egui::Color32::from_black_alpha(140) })
+                    .show(ui, |ui| {
+                        let inner = egui::vec2(r.width() - 16.0, r.height() - 16.0);
+                        ui.set_min_size(inner);
+                        ui.set_max_size(inner);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new(if left { "Objects" } else { "Properties" }).strong());
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add(egui::Button::new(RichText::new("✕").size(16.0)).min_size(egui::vec2(36.0, 30.0))).on_hover_text("Close").clicked() {
+                                    close = true;
+                                }
+                            });
+                        });
+                        ui.separator();
+                        if left {
+                            crate::panels::left_panel(self, ui);
+                        } else if self.ribbon == Ribbon::Simulate {
+                            egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| self.twin_side_panel(ui));
+                        } else {
+                            crate::panels::right_panel(self, ui);
+                        }
+                    });
+            });
+        if close {
+            if left {
+                self.show_left = false;
+            } else {
+                self.show_right = false;
+            }
+        }
+    }
+
+    /// Fingers need bigger targets: roomier buttons and spacing once a touch screen is used.
+    fn touch_style(&mut self, ctx: &egui::Context) {
+        if !self.ix.touch || self.touch_styled {
+            return;
+        }
+        self.touch_styled = true;
+        ctx.all_styles_mut(|s| {
+            s.spacing.interact_size.y = s.spacing.interact_size.y.max(30.0);
+            s.spacing.button_padding = egui::vec2(10.0, 6.0);
+            s.spacing.item_spacing = egui::vec2(8.0, 7.0);
+            s.spacing.icon_width = 18.0;
+            s.spacing.icon_width_inner = 10.0;
+            s.spacing.scroll.bar_width = 12.0;
+            s.spacing.combo_height = 320.0;
         });
     }
 
@@ -2176,6 +2310,8 @@ impl eframe::App for App {
             self.refresh_toolpath();
         }
 
+        self.touch_style(&ctx);
+        let narrow = self.narrow(&ctx);
         // Small screen (phone, small tablet): start with the side panels folded away.
         if !self.layout_checked {
             self.layout_checked = true;
@@ -2198,13 +2334,17 @@ impl eframe::App for App {
             egui::Panel::bottom("twintime").frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| {
                 self.twin_timeline(ui);
             });
-            if self.show_right {
+            if self.show_right && !narrow {
                 egui::Panel::right("twinright").resizable(true).default_size(330.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
                     self.twin_side_panel(ui);
                 });
             }
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 self.twin_view(ui);
+                if narrow && self.show_right {
+                    let r = ui.max_rect();
+                    self.drawer(&ctx, r, false);
+                }
             });
             crate::dialogs::show(self, &ctx);
             return;
@@ -2223,6 +2363,11 @@ impl eframe::App for App {
                 self.tool_options_ui(ui);
             });
         }
+        if narrow {
+            egui::Panel::bottom("touchbar").frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(4, 3))).show(ui, |ui| {
+                self.touch_bar(ui);
+            });
+        }
         egui::Panel::bottom("status").frame(egui::Frame::new().fill(theme::PANEL_LO).inner_margin(egui::Margin::symmetric(8, 3))).show(ui, |ui| {
             self.status_bar(ui);
         });
@@ -2231,12 +2376,12 @@ impl eframe::App for App {
                 self.sim_bar(ui);
             });
         }
-        if self.show_left {
+        if self.show_left && !narrow {
             egui::Panel::left("left").resizable(true).default_size(250.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
                 crate::panels::left_panel(self, ui);
             });
         }
-        if self.show_right {
+        if self.show_right && !narrow {
             egui::Panel::right("right").resizable(true).default_size(290.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
                 crate::panels::right_panel(self, ui);
             });
@@ -2248,6 +2393,10 @@ impl eframe::App for App {
             }
             if let Some(g) = &self.gcode_preview {
                 crate::panels::draw_gcode_preview(&self.view, ui.painter(), g);
+            }
+            if narrow && (self.show_left || self.show_right) {
+                let r = ui.max_rect();
+                self.drawer(&ctx, r, self.show_left);
             }
         });
         crate::dialogs::show(self, &ctx);

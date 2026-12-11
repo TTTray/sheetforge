@@ -163,6 +163,16 @@ pub struct Interaction {
     pub pending_tangent: Option<usize>,
     /// Working inside this group: clicks pick single shapes in it instead of the whole group.
     pub group_focus: Option<Id>,
+    /// A touch screen has been used: bigger pick and snap distances for fingers.
+    pub touch: bool,
+    /// Two fingers are (or were, until all lift) on the canvas: pinch zoom and pan only.
+    pub touch_gesture: bool,
+    /// One finger dragging on empty canvas pans the view (touch, Select tool).
+    pub touch_pan: bool,
+    /// Touch: one-finger drags on empty canvas draw a selection box instead of panning.
+    pub touch_box: bool,
+    /// Last place the pointer or finger was seen over the canvas.
+    pub last_pointer: Option<Pos2>,
 }
 
 /// An arc leaving `a` along direction `t` and ending at `b` (None if `b` is straight ahead).
@@ -355,12 +365,58 @@ impl App {
         self.draw_underlay(ui, &painter);
 
         // ---------------------------------------------------------------- input
-        let pointer = ui.input(|i| i.pointer.hover_pos());
+        // A lifted finger leaves no hover position in the very frame its tap lands: use where it
+        // last was, so taps (select, place a point) still know where they happened.
+        let hover = ui.input(|i| i.pointer.hover_pos());
+        let lifted = resp.clicked() || resp.secondary_clicked() || resp.drag_stopped();
+        let pointer = hover.or(if lifted { self.ix.last_pointer } else { None });
+        if hover.is_some() {
+            self.ix.last_pointer = hover;
+        }
         let hovering = pointer.is_some_and(|p| rect.contains(p));
         if let Some(p) = pointer {
             self.ix.cursor = view.s2w(p);
         }
-        if hovering {
+        // Touch: two fingers pinch-zoom and pan; whatever one finger had started is dropped.
+        let (multi, touching, has_touch) = ui.input(|i| (i.multi_touch(), i.any_touches(), i.has_touch_screen()));
+        self.ix.touch |= has_touch;
+        if let Some(mt) = multi.filter(|m| rect.contains(m.center_pos) || self.ix.touch_gesture) {
+            self.ix.touch_gesture = true;
+            self.ix.drag_move = None;
+            self.ix.handle = None;
+            self.ix.box_start = None;
+            self.ix.touch_pan = false;
+            if mt.zoom_delta != 1.0 {
+                self.view.zoom_at(mt.center_pos, mt.zoom_delta as f64);
+            }
+            let d = mt.translation_delta;
+            self.view.center -= v2(d.x as f64 / self.view.scale, -d.y as f64 / self.view.scale);
+        } else if !touching {
+            self.ix.touch_gesture = false;
+        }
+        let gesture = self.ix.touch_gesture;
+        if touching {
+            // A finger held still sends no events; keep looking so press-and-hold opens the menu.
+            ui.ctx().request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        // Touch, Select tool: a drag pans unless it starts on a handle or an already-selected
+        // shape (so a stray finger can't move a part: tap it first, then drag it).
+        if resp.drag_started_by(egui::PointerButton::Primary)
+            && touching
+            && !gesture
+            && self.tool == Tool::Select
+            && !self.ix.touch_box
+            && self.sketch_edit.is_none()
+            && let Some(o) = ui.input(|i| i.pointer.press_origin())
+            && self.handle_at(o).is_none()
+            && self.pick(o, self.tol()).is_none_or(|id| !self.sel.contains(&id))
+        {
+            self.ix.touch_pan = true;
+        }
+        if !resp.dragged() && !resp.drag_stopped() {
+            self.ix.touch_pan = false;
+        }
+        if hovering && multi.is_none() && !gesture {
             let (scroll, zoom, mods) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.modifiers));
             if let Some(p) = pointer {
                 if zoom != 1.0 {
@@ -373,11 +429,13 @@ impl App {
                 }
             }
         }
-        let panning = resp.dragged_by(egui::PointerButton::Middle)
+        let panning = gesture
+            || (self.ix.touch_pan && resp.dragged())
+            || resp.dragged_by(egui::PointerButton::Middle)
             || resp.dragged_by(egui::PointerButton::Secondary)
             || (self.tool == Tool::Pan && resp.dragged_by(egui::PointerButton::Primary))
             || (ui.input(|i| i.key_down(egui::Key::Space)) && resp.dragged_by(egui::PointerButton::Primary));
-        if panning {
+        if panning && !gesture {
             let d = resp.drag_delta();
             self.view.center -= v2(d.x as f64 / self.view.scale, -d.y as f64 / self.view.scale);
         }
@@ -397,13 +455,13 @@ impl App {
         self.ix.hover = None;
         if hovering && !panning && self.ix.box_start.is_none() && self.ix.drag_move.is_none() && self.ix.handle.is_none()
             && let Some(p) = pointer {
-                self.ix.hover = self.pick(p, 7.0);
+                self.ix.hover = self.pick(p, self.tol());
             }
 
         if self.tool == Tool::Select && self.sketch_edit.is_none() {
             if resp.secondary_clicked()
                 && let Some(p) = pointer
-                && let Some(id) = self.pick(p, 7.0)
+                && let Some(id) = self.pick(p, self.tol())
                 && !self.sel.contains(&id)
             {
                 let alt = resp.ctx.input(|i| i.modifiers.alt);
@@ -543,7 +601,12 @@ impl App {
         painter.text(
             rect.left_top() + vec2(10.0, 8.0),
             egui::Align2::LEFT_TOP,
-            self.tool.hint(),
+            match self.tool {
+                Tool::Select if self.ix.touch && self.ix.touch_box => "Drag a box to select · tap a shape to pick it · pinch to zoom",
+                Tool::Select if self.ix.touch => "Tap to pick · drag a picked shape to move it · drag empty space to pan · pinch to zoom · hold for more",
+                Tool::Pan if self.ix.touch => "Drag to pan · pinch to zoom",
+                t => t.hint(),
+            },
             egui::FontId::proportional(11.5),
             theme::TEXT_DIM,
         );
@@ -1235,7 +1298,7 @@ impl App {
     fn find_snap(&self, screen: Pos2) -> Option<(V2, SnapKind)> {
         let v = &self.view;
         let w = v.s2w(screen);
-        let radius_px = 10.0f32;
+        let radius_px = if self.ix.touch { 20.0f32 } else { 10.0 };
         let tol = radius_px as f64 / v.scale;
         if self.snap_points {
             let mut best: Option<(V2, SnapKind, f64)> = None;
@@ -1341,6 +1404,11 @@ impl App {
         best.map(|b| b.0)
     }
 
+    /// How close (screen px) a click or tap must be to a shape or handle: bigger for fingers.
+    pub fn tol(&self) -> f32 {
+        if self.ix.touch { 18.0 } else { 7.0 }
+    }
+
     /// What a click on shape `id` selects: the whole group, or just the shape when Alt is held
     /// or we're working inside its group. Clicking outside the focused group leaves it.
     fn pick_ids(&mut self, id: Id, alt: bool) -> Vec<Id> {
@@ -1367,7 +1435,7 @@ impl App {
         } else if resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(origin) = resp.ctx.input(|i| i.pointer.press_origin())
         {
-            let hit = self.pick(origin, 7.0);
+            let hit = self.pick(origin, self.tol());
             match hit {
                 Some(id) if self.sel.contains(&id) || !mods.shift => {
                     if !self.sel.contains(&id) {
@@ -1463,7 +1531,7 @@ impl App {
         if resp.clicked_by(egui::PointerButton::Primary)
             && let Some(p) = pointer
         {
-            match self.pick(p, 7.0) {
+            match self.pick(p, self.tol()) {
                 Some(id) => {
                     let ids = self.pick_ids(id, mods.alt);
                     if mods.shift || mods.command {
@@ -1486,7 +1554,7 @@ impl App {
         }
         if resp.double_clicked()
             && let Some(p) = pointer
-            && let Some(id) = self.pick(p, 7.0)
+            && let Some(id) = self.pick(p, self.tol())
         {
             if self.sketch_of(id).is_some() {
                 self.enter_sketch(id);
@@ -1530,7 +1598,7 @@ impl App {
         if bb.is_empty() {
             return None;
         }
-        self.handle_positions(&bb).into_iter().find(|(_, q)| q.distance(p) <= 7.0).map(|(h, _)| (h, bb))
+        self.handle_positions(&bb).into_iter().find(|(_, q)| q.distance(p) <= self.tol()).map(|(h, _)| (h, bb))
     }
 
     /// Transform for dragging handle `h` of `bb` to world point `cur`.
@@ -1620,7 +1688,7 @@ impl App {
         match self.tool {
             Tool::Trim => {
                 if clicked
-                    && let Some(p) = ui.input(|i| i.pointer.hover_pos())
+                    && let Some(p) = ui.input(|i| i.pointer.hover_pos()).or(self.ix.last_pointer)
                 {
                     if self.sketch_edit.is_some() {
                         let w = self.view.s2w(p);
@@ -1641,10 +1709,10 @@ impl App {
                 }
             }
             Tool::StartPoint => {
-                let pointer = ui.input(|i| i.pointer.hover_pos());
+                let pointer = ui.input(|i| i.pointer.hover_pos()).or(self.ix.last_pointer);
                 if (clicked || right)
                     && let Some(p) = pointer
-                    && let Some(id) = self.pick(p, 9.0)
+                    && let Some(id) = self.pick(p, self.tol().max(9.0))
                 {
                     let w = self.view.s2w(p);
                     self.checkpoint();

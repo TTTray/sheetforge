@@ -6,3 +6,4 @@ __pycache__/
 integrations/fusion360/SendToSheetForge/settings.json
 /web/pkg
 /web/_test
+/web/index-dpr1.html

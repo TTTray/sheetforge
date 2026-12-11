@@ -221,7 +221,9 @@ SheetForge also runs in a web browser on a phone, tablet or any computer, built 
 
 - **Open / Import / Trace** use the browser's file picker; you can also drag files onto the page. On a phone that means the photo library or camera, so **Trace ▸ Straighten photo** works straight from a picture you just took.
 - **Save**, **Save .nc** and **Export** download the file (to Downloads on a phone). Copy the `.nc` to the table's PC or a USB stick.
-- On a small screen the side panels start folded away: **◀ Objects** and **Properties ▶** at the top open them. The tab and tool rows swipe sideways.
+- **Phones:** a toolbar along the bottom has the everyday buttons: **Objects**, **Select**, **Box**, **Pan**, **Fit**, **Undo**, **Redo**, **Delete**, **Properties**. Objects and Properties slide over the drawing (✕ closes them). The tab and tool rows at the top swipe sideways.
+- **Touch:** tap a shape to pick it; drag a picked shape to move it; drag anywhere else to pan (so a stray finger can't move a part); pinch to zoom; press and hold for the shape menu (duplicate, rotate, mirror, group…). **Box** switches one-finger drags to drawing a selection box. In Simulate, one finger orbits, two fingers pan, pinch zooms.
+- **Put it online** so it works anywhere: `scripts/publish-web.sh OWNER/REPO` publishes it to GitHub Pages (any static web host works: upload the `web/` folder). The host only hands out the app's files; all the work happens on your phone, and your drawings never leave it. On the phone, open the link and choose **Add to Home Screen**: it gets an icon, opens full screen, and works offline after the first visit.
 - Fonts: the web version carries its own (DejaVu Sans and Serif), since a browser can't read the device's fonts.
 - Not in the web version: the inbox folder, recent files and the AI control port.
 

@@ -46,6 +46,10 @@ pub enum Icon {
     Bridge,
     Explode,
     Join,
+    Trash,
+    PanelLeft,
+    PanelRight,
+    BoxSelect,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
@@ -62,6 +66,38 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
         }).collect()
     };
     match icon {
+        Icon::Trash => {
+            p.line_segment([at(0.12, 0.2), at(0.88, 0.2)], s);
+            p.line_segment([at(0.38, 0.2), at(0.42, 0.06)], thin);
+            p.line_segment([at(0.42, 0.06), at(0.58, 0.06)], thin);
+            p.line_segment([at(0.58, 0.06), at(0.62, 0.2)], thin);
+            p.add(Shape::closed_line(vec![at(0.2, 0.2), at(0.27, 0.95), at(0.73, 0.95), at(0.8, 0.2)], s));
+            for x in [0.4, 0.6] {
+                p.line_segment([at(x, 0.35), at(x, 0.8)], thin);
+            }
+        }
+        Icon::PanelLeft | Icon::PanelRight => {
+            p.rect_stroke(Rect::from_min_max(at(0.05, 0.12), at(0.95, 0.88)), 2.0, s, egui::StrokeKind::Middle);
+            let (a, b) = if icon == Icon::PanelLeft { (0.05, 0.38) } else { (0.62, 0.95) };
+            p.rect_filled(Rect::from_min_max(at(a, 0.12), at(b, 0.88)), 1.0, c.gamma_multiply(0.45));
+            for k in 0..3 {
+                let y = 0.3 + k as f32 * 0.17;
+                p.line_segment([at(a + 0.06, y), at(b - 0.06, y)], thin);
+            }
+        }
+        Icon::BoxSelect => {
+            let r = Rect::from_min_max(at(0.08, 0.15), at(0.92, 0.85));
+            let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+            for w2 in pts.windows(2) {
+                let n = 4;
+                for k in 0..n {
+                    let t0 = k as f32 / n as f32;
+                    let t1 = t0 + 0.5 / n as f32;
+                    p.line_segment([w2[0].lerp(w2[1], t0), w2[0].lerp(w2[1], t1)], s);
+                }
+            }
+            p.rect_filled(Rect::from_center_size(ctr, vec2(w * 0.3, w * 0.25)), 1.0, c.gamma_multiply(0.6));
+        }
         Icon::Select => {
             let pts = vec![at(0.2, 0.05), at(0.2, 0.85), at(0.42, 0.65), at(0.58, 0.98), at(0.7, 0.92), at(0.55, 0.6), at(0.85, 0.6)];
             p.add(Shape::convex_polygon(pts.clone(), c.gamma_multiply(0.25), Stroke::NONE));

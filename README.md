@@ -150,7 +150,9 @@ cargo install wasm-bindgen-cli --version 0.2.130   # match the version in Cargo.
 ./scripts/serve-web.sh      # prints a link your phone can open on the same Wi-Fi
 ```
 
-The web version opens files with the browser's picker (or drag and drop), and Save / Save .nc download the file. Side panels fold away on small screens (◀ Objects / Properties ▶ buttons), and the tab and tool rows swipe sideways. A phone-first layout is still to come; a tablet or a phone held sideways works best for now.
+The web version opens files with the browser's picker (or drag and drop), and Save / Save .nc download the file. On a phone it has a bottom toolbar, slide-over panels and touch gestures (tap to pick, pinch to zoom, drag to pan, press and hold for the menu).
+
+To use it anywhere, publish it as a static site: `./scripts/publish-web.sh OWNER/REPO` pushes it to GitHub Pages (or upload `web/` to any static host). All the computing happens on the device that opens it, and it works offline after the first visit; use **Add to Home Screen** for an app icon.
 
 ## AI / MCP
 
