@@ -2,6 +2,20 @@
 
 From art to a cut part in five steps, plus the tools that make plasma art easier.
 
+## The tabs
+
+The buttons across the top pick a set of tools (hover over any of them for a reminder, or press Alt+1 … Alt+5):
+
+| Tab | What it's for |
+|---|---|
+| **Draw** | Bring art in and draw it: open, import, save, lines, shapes, text, constraint sketches, and **Trace** (pictures to cut paths). |
+| **Modify** | Change shapes you already have: rotate, mirror, array, offset, corners, union/subtract, **weld** overlapping letters, **join** open paths, **bridges**, a backing **plate**, centre on the sheet. |
+| **Cut (CAM)** | How it gets cut: the toolpath and solid-metal preview, the hole preview, start points, **nesting**, the design **check**, your machine, posts, cut chart and kerf wizard, then **Save .nc** for the table. |
+| **Make** | Ready-made things: the sign, monogram, stacked-layer and text-on-curve makers, plus parametric flanges, gussets, brackets, gears, sprockets, mandalas, bolt circles, pattern fill and scripts. |
+| **Simulate** | A 3D model of your table running the real G-code. |
+
+On the left, **Objects** lists layers and shapes, **Operations** holds the cut settings (click an operation to edit it on the right), and **Parts** is your saved parts library. Most settings explain themselves when you hover over their name.
+
 ## 1. Get your design in
 
 | You have | Do this |
@@ -36,7 +50,12 @@ From art to a cut part in five steps, plus the tools that make plasma art easier
 
 **Use as reference image** puts the picture under the drawing instead (set its opacity under Sheet & machine) so you can trace over it by hand with Points, Polyline or a Sketch.
 
-Imported art lands at the sheet corner as one **group**: click it to select it all. Use **Ungroup** to edit single pieces.
+Imported and generated art lands as one **group**: click it to select it all. To work on one piece without ungrouping:
+- **double-click** a shape in the group: just that shape is selected and you're *inside* the group (a dashed purple box shows it). Clicks then pick single shapes in it, Shift adds more, and dragging moves only what's selected. Click outside the group or press **Esc** to go back to the whole group.
+- **Alt+click** picks a single shape straight away.
+- In **Objects**, click ▸ next to a group to list its shapes and click one.
+
+Use **Ungroup** only when you want the pieces apart for good.
 
 **Size it:** select it, then type a width or height in **Properties** (aspect ratio stays locked), or drag a corner handle. Drag the round knob above the selection to rotate (Shift snaps to 15°).
 
@@ -125,12 +144,14 @@ Open the **Operations** tab (left panel):
 2. **Cut side**: *Auto* is right almost always. It cuts outside parts, inside holes, and islands before the holes that free them.
 3. **Leads**: an arc lead-in and a short line lead-out are good defaults. Leads always start in scrap and never pierce a neighboring part.
 4. **Hole size groups** control how small holes are cut. Each group has a size limit (in inches/mm, × kerf, or × material thickness) and an action: *Normal*, *Best effort*, *On the line*, *Drill mark* or *Skip*, plus its own feed %, THC off, centre pierce and lead-out. The defaults are:
-   - smaller than the kerf → drill mark,
+   - smaller than the kerf → drill mark (see below),
    - under 2× kerf → best effort at 40% feed,
    - under the material thickness → best effort at 50% feed,
    - up to 1.5″ → normal cut at 60% feed with THC off.
 
    **Round holes under ½″ (pilot)** is on by default: plasma can't hold size on small round holes, so it cuts a 1/8″ pilot at the same centre for you to drill or ream to size. Untick the group to cut them full size, or change the pilot diameter. A group can be set to **Round holes only**, so slots, squares and other shapes fall through to the next group. Circles from DXFs drawn as many short lines count as round too.
+
+   A **drill mark** doesn't cut the hole: the torch probes, fires for a moment at the hole's centre and goes off, leaving a dimple that starts a drill bit in the right place. Set it under **Drill marks** at the bottom of the operation: **Torch on for** (0.05–0.15 s dimples thin sheet; longer for thick plate, too long pierces through) and **Mark height** (closer = a smaller, sharper dimple; off = the pierce height). Test on scrap.
 
    **Cut ▸ Holes** shows a hole preview: every small hole gets a coloured ring with its size and what will happen to it (orange = pilot, with the pilot size drawn inside; pink = drill mark; yellow = best effort; blue = normal cut).
 
@@ -168,7 +189,7 @@ The panel on the right shows the state (Rapid, IHS probe, Piercing, Cutting), X,
 
 **Twin setup** (or Cut ▸ Machine ▸ *Digital twin*) sets what the twin looks like for each machine profile:
 
-- **Table**: open frame on legs (CrossFire PRO style, modelled to the published size: 69.5″ × 54.2″ overall, 30.4″ to the rails, 2″ legs 62.5″ × 29″ apart, with the end-plate motors, Z column and cable support arm; it stretches with your bed size), benchtop (CrossFire style), full-size (XR / production style) or home-built gantry; frame and gantry colours; slat spacing; water tray.
+- **Table**: open frame on legs (CrossFire PRO style, modelled to the published size: 69.5″ × 54.2″ overall, 30.4″ to the rails, 2″ legs 62.5″ × 29″ apart, with the end-plate motors and Z column; it stretches with your bed size), benchtop (CrossFire style), full-size (XR / production style) or home-built gantry; frame and gantry colours; slat spacing; water tray.
 - **Torch holder**: floating head with IHS switch, rigid clamp, or magnetic breakaway.
 - **Torch**: Hypertherm Duramax-type, Duramax Lock-type, PrimeWeld CUT60-type, a hand torch in a holder, or Custom with your own length, diameter and tip length.
 
@@ -193,6 +214,8 @@ Before cutting real parts, **Save dry run…** in the G-code window gives you th
 
 | Key | Action |
 |---|---|
+| Alt+1 … Alt+5 | Draw, Modify, Cut (CAM), Make, Simulate tabs |
+| Double-click / Alt+click | Pick one shape inside a group (Esc goes back to the whole group) |
 | V / H | Select / pan |
 | L P R C A G S K E T M | Line, polyline, rectangle, circle, arc, polygon, star, slot, ellipse, text, measure |
 | Shift while drawing | Constrain to 15° or square |

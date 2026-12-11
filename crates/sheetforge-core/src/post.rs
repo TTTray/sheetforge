@@ -266,7 +266,9 @@ impl Post {
             v.insert("amps", Val::Num(t.amps));
             v.insert("cut_index", Val::Num((ci + 1) as f64));
             v.insert("kerf", Val::Num(t.kerf * sc));
-            v.insert("pierce_height", Val::Num(t.pierce_height * sc));
+            // A drill mark can fire closer than a pierce for a sharper dimple.
+            let ph = if cut.mark && op.hole.mark_height > 0.0 { op.hole.mark_height } else { t.pierce_height };
+            v.insert("pierce_height", Val::Num(ph * sc));
             v.insert("cut_height", Val::Num(t.cut_height * sc));
             // A common-line piece starts in an existing kerf: nothing to pierce.
             v.insert("pierce_delay", Val::Num(if cut.mark { op.hole.mark_delay } else if cut.edge_start { 0.0 } else { t.pierce_delay }));
@@ -638,5 +640,27 @@ mod tests {
         }
         // No full-circle arcs: every G2/G3 has start != end.
         assert_eq!(g.matches("\nM3\n").count(), 2);
+    }
+
+    #[test]
+    fn drill_marks_fire_at_their_own_height() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 50.0))], None);
+        // A 0.6 mm hole: smaller than the kerf, so it becomes a drill mark.
+        d.add_entity(l, vec![Contour::circle(v2(50.0, 25.0), 0.3)], None);
+        let mut op = Operation::default();
+        op.hole.mark_delay = 0.25;
+        op.hole.mark_height = 0.5 * 25.4 / 10.0; // 0.05"
+        d.operations.push(op);
+        let tp = generate(&d);
+        assert!(tp.cuts.iter().any(|c| c.mark), "the tiny hole should be a drill mark");
+        let posts = builtin_posts();
+        let m = crate::library::builtin_machines().remove(0);
+        let g = posts[0].run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "test" });
+        let mark = &g[g.find("drill mark").expect("drill mark comment")..];
+        let mark = &mark[..mark.find("M5").unwrap()];
+        assert!(mark.contains("Z0.05"), "mark height in the pierce block: {mark}");
+        assert!(mark.contains("P0.25"), "mark time as the dwell: {mark}");
     }
 }

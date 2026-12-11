@@ -161,6 +161,8 @@ pub struct Interaction {
     pub dwell: (bool, Option<f64>),
     /// The new piece should be tangent to this curve.
     pub pending_tangent: Option<usize>,
+    /// Working inside this group: clicks pick single shapes in it instead of the whole group.
+    pub group_focus: Option<Id>,
 }
 
 /// An arc leaving `a` along direction `t` and ending at `b` (None if `b` is straight ahead).
@@ -404,7 +406,8 @@ impl App {
                 && let Some(id) = self.pick(p, 7.0)
                 && !self.sel.contains(&id)
             {
-                self.sel = self.doc.expand_groups(&[id]);
+                let alt = resp.ctx.input(|i| i.modifiers.alt);
+                self.sel = self.pick_ids(id, alt);
             }
             resp.context_menu(|ui| self.context_menu(ui));
         }
@@ -439,6 +442,21 @@ impl App {
             self.draw_metal(&painter);
         }
         self.draw_entities(&painter, moving.as_ref());
+        // Working inside a group: a dashed box round the whole group, with its name.
+        if let Some(g) = self.ix.group_focus {
+            let bb = self.doc.entities.iter().filter(|e| e.group == Some(g)).fold(BBox::EMPTY, |b, e| b.union(&e.bbox()));
+            // Nothing in the group selected any more (deleted, deselected, undo…): we've left it.
+            let still_in = self.sel.iter().any(|id| self.doc.entity(*id).is_some_and(|e| e.group == Some(g)));
+            if bb.is_empty() || !still_in {
+                self.ix.group_focus = None;
+            } else {
+                let r = Rect::from_two_pos(self.view.w2s(bb.min), self.view.w2s(bb.max)).expand(10.0);
+                let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+                painter.add(Shape::dashed_line(&pts, Stroke::new(1.2, theme::PURPLE), 7.0, 4.0));
+                let name = self.doc.groups.iter().find(|x| x.id == g).map(|x| x.name.clone()).unwrap_or_else(|| "Group".into());
+                painter.text(r.left_top() + vec2(0.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("Inside {name} · Esc to leave"), egui::FontId::proportional(11.0), theme::PURPLE);
+            }
+        }
         if self.show_toolpath && self.sketch_edit.is_none() {
             self.draw_toolpath(&painter);
         }
@@ -1323,6 +1341,21 @@ impl App {
         best.map(|b| b.0)
     }
 
+    /// What a click on shape `id` selects: the whole group, or just the shape when Alt is held
+    /// or we're working inside its group. Clicking outside the focused group leaves it.
+    fn pick_ids(&mut self, id: Id, alt: bool) -> Vec<Id> {
+        let g = self.doc.entity(id).and_then(|e| e.group);
+        if g.is_some() && g == self.ix.group_focus {
+            return vec![id];
+        }
+        self.ix.group_focus = None;
+        if alt && g.is_some() {
+            self.ix.group_focus = g;
+            return vec![id];
+        }
+        self.doc.expand_groups(&[id])
+    }
+
     fn select_input(&mut self, resp: &egui::Response, pointer: Option<Pos2>) {
         let mods = resp.ctx.input(|i| i.modifiers);
         if resp.drag_started_by(egui::PointerButton::Primary)
@@ -1338,7 +1371,7 @@ impl App {
             match hit {
                 Some(id) if self.sel.contains(&id) || !mods.shift => {
                     if !self.sel.contains(&id) {
-                        self.sel = self.doc.expand_groups(&[id]);
+                        self.sel = self.pick_ids(id, mods.alt);
                     }
                     let w = self.view.s2w(origin);
                     self.ix.drag_move = Some((w, w));
@@ -1408,7 +1441,14 @@ impl App {
                     })
                     .map(|e| e.id)
                     .collect();
-                let hits = self.doc.expand_groups(&hits);
+                // Inside a group (or with Alt) a box picks single shapes.
+                let focus = self.ix.group_focus;
+                let hits = if mods.alt || (focus.is_some() && hits.iter().all(|h| self.doc.entity(*h).and_then(|e| e.group) == focus)) {
+                    hits
+                } else {
+                    self.ix.group_focus = None;
+                    self.doc.expand_groups(&hits)
+                };
                 if mods.shift || mods.command {
                     for h in hits {
                         if !self.sel.contains(&h) {
@@ -1425,7 +1465,7 @@ impl App {
         {
             match self.pick(p, 7.0) {
                 Some(id) => {
-                    let ids = self.doc.expand_groups(&[id]);
+                    let ids = self.pick_ids(id, mods.alt);
                     if mods.shift || mods.command {
                         if self.sel.contains(&id) {
                             self.sel.retain(|x| !ids.contains(x));
@@ -1439,6 +1479,7 @@ impl App {
                 None => {
                     if !mods.shift && !mods.command {
                         self.sel.clear();
+                        self.ix.group_focus = None;
                     }
                 }
             }
@@ -1449,6 +1490,14 @@ impl App {
         {
             if self.sketch_of(id).is_some() {
                 self.enter_sketch(id);
+            } else if let Some(g) = self.doc.entity(id).and_then(|e| e.group)
+                && self.ix.group_focus != Some(g)
+            {
+                // Double-click into a group: pick its shapes one at a time, without ungrouping.
+                self.ix.group_focus = Some(g);
+                self.sel = vec![id];
+                let name = self.doc.groups.iter().find(|x| x.id == g).map(|x| x.name.clone()).unwrap_or_else(|| "group".into());
+                self.status(format!("Inside \"{name}\": click its shapes one at a time (Shift adds). Click outside it or press Esc to go back to the whole group."));
             } else {
                 self.right_tab_focus = true;
             }
@@ -1523,8 +1572,12 @@ impl App {
                 } else {
                     (sx, 1.0)
                 };
-                let sx = if sx.abs() < 1e-3 { 1e-3 } else { sx };
-                let sy = if sy.abs() < 1e-3 { 1e-3 } else { sy };
+                // Never smaller than 0.05" and never turned inside out by dragging past the
+                // opposite side (Mirror does that on purpose).
+                const MIN_SIZE: f64 = 1.27;
+                let sx = sx.max((MIN_SIZE / bb.w().max(1e-9)).min(1.0));
+                let sy = sy.max((MIN_SIZE / bb.h().max(1e-9)).min(1.0));
+                let (sx, sy) = if corner && !self.ctx_shift { let s = sx.max(sy); (s, s) } else { (sx, sy) };
                 Xform::about(anchor, Xform::scale(sx, sy))
             }
         }

@@ -1224,6 +1224,12 @@ impl App {
                 Err(e) => self.error(e),
             }
         }
+        // Alt+1…5 switch ribbon tabs (works in every tab, Simulate included).
+        for (k, r) in [(Key::Num1, Ribbon::Draw), (Key::Num2, Ribbon::Modify), (Key::Num3, Ribbon::Cam), (Key::Num4, Ribbon::Make), (Key::Num5, Ribbon::Simulate)] {
+            if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, k))) {
+                self.set_ribbon(r);
+            }
+        }
         if ctx.egui_wants_keyboard_input() {
             return;
         }
@@ -1268,6 +1274,10 @@ impl App {
                 self.end_chain();
             } else if self.tool != Tool::Select {
                 self.set_tool(Tool::Select);
+            } else if let Some(g) = self.ix.group_focus.take() {
+                // Leave the group: select it whole again.
+                self.sel = self.doc.entities.iter().filter(|e| e.group == Some(g)).map(|e| e.id).collect();
+                self.status("Back to the whole group".into());
             } else {
                 self.sel.clear();
             }
@@ -1403,10 +1413,23 @@ impl App {
 
     fn ribbon_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (r, name) in [(Ribbon::Draw, "Draw"), (Ribbon::Modify, "Modify"), (Ribbon::Cam, "Cut (CAM)"), (Ribbon::Make, "Make"), (Ribbon::Simulate, "Simulate")] {
+            ui.spacing_mut().item_spacing.x = 4.0;
+            let tabs = [
+                (Ribbon::Draw, "Draw", "1", "Draw and bring art in: open, import, save, lines, shapes, text, constraint sketches, and Trace (pictures to cut paths)."),
+                (Ribbon::Modify, "Modify", "2", "Change shapes you already have: rotate, mirror, array, offset, corners, union/subtract, weld letters, join open paths, bridges, backing plate, centre on the sheet."),
+                (Ribbon::Cam, "Cut (CAM)", "3", "How it gets cut: toolpath and metal preview, hole preview, start points, nesting, the design check, machine, posts, cut chart and kerf wizard. Then Save .nc for the table."),
+                (Ribbon::Make, "Make", "4", "Ready-made parts and makers: sign, monogram, stacked layers, text on a curve, flanges, gussets, brackets, gears, sprockets, mandalas, bolt circles, pattern fill and scripts."),
+                (Ribbon::Simulate, "Simulate", "5", "Watch a 3D model of your table run the real G-code: probing, pierces, cut heights, THC, with a timeline and run time."),
+            ];
+            for (r, name, key, tip) in tabs {
                 let sel = self.ribbon == r;
-                let txt = RichText::new(name).size(12.5).color(if sel { theme::ACCENT } else { theme::TEXT_DIM });
-                if ui.add(egui::Button::new(txt).frame(sel).selected(sel)).clicked() {
+                let txt = RichText::new(name).size(13.0).strong().color(if sel { egui::Color32::WHITE } else { theme::TEXT });
+                let btn = egui::Button::new(txt)
+                    .min_size(egui::vec2(96.0, 26.0))
+                    .corner_radius(5.0)
+                    .fill(if sel { theme::ACCENT_DIM } else { theme::PANEL_HI })
+                    .stroke(egui::Stroke::new(1.0, if sel { theme::ACCENT } else { theme::BORDER }));
+                if ui.add(btn).on_hover_text(format!("{tip}\n\nShortcut: Alt+{key}")).clicked() {
                     self.set_ribbon(r);
                 }
             }

@@ -436,10 +436,14 @@ pub fn input_batches(p: &Value) -> Result<Vec<Vec<egui::Event>>, String> {
                 let pos = pos2(f(e, "x"), f(e, "y"));
                 let b = button(e);
                 let times = if e.get("double").and_then(|v| v.as_bool()).unwrap_or(false) { 2 } else { 1 };
-                out.push(vec![Event::PointerMoved(pos)]);
+                // Shift/Ctrl/Alt-clicks: egui reads held keys from ModifiersChanged, not the click.
+                out.push(vec![Event::ModifiersChanged(m), Event::PointerMoved(pos)]);
                 for _ in 0..times {
                     out.push(vec![Event::PointerButton { pos, button: b, pressed: true, modifiers: m }]);
                     out.push(vec![Event::PointerButton { pos, button: b, pressed: false, modifiers: m }]);
+                }
+                if !m.is_none() {
+                    out.push(vec![Event::ModifiersChanged(Modifiers::NONE)]);
                 }
             }
             "drag" => {

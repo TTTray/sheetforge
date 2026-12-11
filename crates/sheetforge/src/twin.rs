@@ -139,24 +139,6 @@ impl Mesh {
         self.faces.push(Face { pts: hi.clone(), col });
         self.faces.push(Face { pts: lo.into_iter().rev().collect(), col });
     }
-    /// Round tube between two points (any direction).
-    fn tube(&mut self, a: V3, b: V3, r: f64, n: usize, col: Color32) {
-        let ax = norm(sub(b, a));
-        let helper = if ax.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) };
-        let u = norm(cross(ax, helper));
-        let w = cross(ax, u);
-        let ring = |c: V3| -> Vec<V3> { (0..n).map(|k| {
-            let t = k as f64 / n as f64 * std::f64::consts::TAU;
-            add(c, add(mul(u, r * t.cos()), mul(w, r * t.sin())))
-        }).collect() };
-        let (lo, hi) = (ring(a), ring(b));
-        for k in 0..n {
-            let k2 = (k + 1) % n;
-            self.quad(lo[k], lo[k2], hi[k2], hi[k], col);
-        }
-        self.faces.push(Face { pts: hi, col });
-        self.faces.push(Face { pts: lo.into_iter().rev().collect(), col });
-    }
 }
 
 const IN: f64 = 25.4;
@@ -210,12 +192,6 @@ fn pro_static(m: &Machine, sheet: (f64, f64, f64)) -> (Mesh, Mesh, Mesh) {
         s.cuboid(v3(px0, py0, -4.5 * IN), v3(px1, py1, -0.9 * IN), Color32::from_rgb(52, 56, 62));
         s.quad(v3(px0 + 8.0, py0 + 8.0, -1.0 * IN), v3(px1 - 8.0, py0 + 8.0, -1.0 * IN), v3(px1 - 8.0, py1 - 8.0, -1.0 * IN), v3(px0 + 8.0, py1 - 8.0, -1.0 * IN), Color32::from_rgb(38, 70, 92));
     }
-    // Torch cable support arm at the back-left corner.
-    let base = v3(cx - lx - 0.5 * IN, cy + ey - 2.0 * IN, 0.0);
-    let bend = v3(base.x, base.y, 7.0 * IN);
-    let tip = v3(cx - 8.0 * IN, cy + ey - 4.0 * IN, 27.0 * IN);
-    s.tube(base, bend, 0.55 * IN, 6, alu);
-    s.tube(bend, tip, 0.55 * IN, 6, alu);
     // Slats: thin plates running front to back, a centre support and slat holders.
     if t.slat_pitch > 1.0 {
         let n = (bw / t.slat_pitch).floor() as usize;
@@ -906,20 +882,6 @@ impl App {
         if self.twin.show_machine {
             let moving = moving_scene(&m, tip, pose.torch);
             draw_meshes(&p, &pr, &[&moving]);
-            if m.twin.frame == FrameStyle::OpenFrame {
-                // Torch lead hanging from the support arm to the top of the torch.
-                let (_, top) = pro_moving(&m, tip, false);
-                let arm = v3(m.bed_w * 0.5 - 8.0 * IN, m.bed_h * 0.5 + m.bed_h * 0.5 + 8.0 * IN - 4.0 * IN, 27.0 * IN);
-                let pts: Vec<Pos2> = (0..=16)
-                    .filter_map(|k| {
-                        let f = k as f64 / 16.0;
-                        let mut q = arm.lerp(top, f);
-                        q.z -= (f * (1.0 - f)) * 4.0 * 6.0 * IN; // sag
-                        pr.p(q).map(|x| x.0)
-                    })
-                    .collect();
-                p.add(Shape::line(pts, Stroke::new(4.0, Color32::from_rgb(16, 16, 18))));
-            }
         }
         // 4. Arc and sparks.
         if pose.torch && pose.pos.z < 15.0 {

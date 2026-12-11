@@ -89,6 +89,10 @@ pub struct HoleOpts {
     /// Torch-on time for a spot mark, seconds.
     #[serde(default = "default_mark_delay")]
     pub mark_delay: f64,
+    /// Torch height for a spot mark, mm (0 = the tool's pierce height). Closer makes a
+    /// smaller, sharper dimple.
+    #[serde(default)]
+    pub mark_height: f64,
 }
 
 fn default_mark_delay() -> f64 {
@@ -217,7 +221,7 @@ pub enum TinyHole {
 
 impl Default for HoleOpts {
     fn default() -> Self {
-        HoleOpts { enabled: true, max_size: 1.5 * 25.4, feed_pct: 60.0, thc_off: true, center_pierce: true, tiny_size: 0.0, tiny_action: TinyHole::Cut, mark_delay: 0.1 }
+        HoleOpts { enabled: true, max_size: 1.5 * 25.4, feed_pct: 60.0, thc_off: true, center_pierce: true, tiny_size: 0.0, tiny_action: TinyHole::Cut, mark_delay: 0.1, mark_height: 0.0 }
     }
 }
 

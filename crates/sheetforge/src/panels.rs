@@ -13,9 +13,19 @@ use sheetforge_core::{Id, Units};
 
 pub fn left_panel(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
-        for (t, name) in [(LeftTab::Objects, "Objects"), (LeftTab::Operations, "Operations"), (LeftTab::Parts, "Parts")] {
+        ui.spacing_mut().item_spacing.x = 3.0;
+        for (t, name, tip) in [
+            (LeftTab::Objects, "Objects", "Layers and every shape in the drawing. Click a group to select it; ▸ opens it to pick single shapes."),
+            (LeftTab::Operations, "Operations", "How each layer is cut: cut chart (kerf, feed, heights), leads, tabs, corner lock and hole size groups."),
+            (LeftTab::Parts, "Parts", "Your saved parts library: save a selection, then insert it into any job."),
+        ] {
             let sel = app.left_tab == t;
-            if ui.add(egui::Button::new(RichText::new(name).color(if sel { theme::ACCENT } else { theme::TEXT_DIM })).selected(sel).frame(sel)).clicked() {
+            let btn = egui::Button::new(RichText::new(name).strong().color(if sel { egui::Color32::WHITE } else { theme::TEXT }))
+                .min_size(egui::vec2(78.0, 24.0))
+                .corner_radius(5.0)
+                .fill(if sel { theme::ACCENT_DIM } else { theme::PANEL_HI })
+                .stroke(egui::Stroke::new(1.0, if sel { theme::ACCENT } else { theme::BORDER }));
+            if ui.add(btn).on_hover_text(tip).clicked() {
                 app.left_tab = t;
             }
         }
@@ -38,7 +48,7 @@ fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
         let count = app.doc.entities.iter().filter(|e| e.layer == l.id).count();
         ui.horizontal(|ui| {
             let mut col = egui::Color32::from_rgb(l.color[0], l.color[1], l.color[2]);
-            if ui.color_edit_button_srgba(&mut col).changed() {
+            if ui.color_edit_button_srgba(&mut col).on_hover_text("Layer colour on the drawing").changed() {
                 app.doc.layers[i].color = [col.r(), col.g(), col.b()];
             }
             let mut vis = l.visible;
@@ -50,7 +60,7 @@ fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
             if r.changed() {
                 app.doc.layers[i].name = name;
             }
-            ui.label(RichText::new(format!("{count}")).small().color(theme::TEXT_DIM));
+            ui.label(RichText::new(format!("{count}")).small().color(theme::TEXT_DIM)).on_hover_text("Shapes on this layer");
             if Some(l.id) == active {
                 ui.label(RichText::new("●").color(theme::ACCENT)).on_hover_text("Active layer (new shapes go here)");
             } else if ui.small_button("◦").on_hover_text("Make active").clicked() {
@@ -58,7 +68,7 @@ fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
                 app.doc.layers.insert(0, layer);
             }
             let mut locked = l.locked;
-            if ui.toggle_value(&mut locked, "🔒").on_hover_text("Lock").changed() {
+            if ui.toggle_value(&mut locked, "🔒").on_hover_text("Lock: shapes on this layer can't be selected or moved (still cut)").changed() {
                 app.doc.layers[i].locked = locked;
             }
             let mut cut = l.cut;
@@ -66,11 +76,11 @@ fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
             if ui.toggle_value(&mut cut, label).on_hover_text(if was { "Cut this layer (click to make it reference only: shown, not cut)" } else { "Reference only — not cut (bend lines, notes…). Click to cut it." }).changed() {
                 app.doc.layers[i].cut = cut;
             }
-            if nlayers > 1 && count == 0 && ui.small_button("×").clicked() {
+            if nlayers > 1 && count == 0 && ui.small_button("×").on_hover_text("Delete this empty layer").clicked() {
                 delete_layer = Some(l.id);
             }
         });
-        if !app.sel.is_empty() && ui.small_button(format!("   Move selection → {}", l.name)).clicked() {
+        if !app.sel.is_empty() && ui.small_button(format!("   Move selection → {}", l.name)).on_hover_text("Put the selected shapes on this layer").clicked() {
             app.checkpoint();
             for id in app.sel.clone() {
                 if let Some(e) = app.doc.entity_mut(id) {
@@ -82,7 +92,7 @@ fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
     if let Some(id) = delete_layer {
         app.doc.layers.retain(|l| l.id != id);
     }
-    if ui.button("+ Layer").clicked() {
+    if ui.button("+ Layer").on_hover_text("New layer: use layers to cut things with different settings, or to keep reference lines that aren't cut").clicked() {
         let n = app.doc.layers.len() + 1;
         app.doc.add_layer(&format!("Layer {n}"));
     }
@@ -115,11 +125,47 @@ fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
             let members: Vec<Id> = entities.iter().filter(|x| x.1 == Some(*g)).map(|x| x.0).collect();
             let name = app.doc.groups.iter().find(|x| x.id == *g).map(|x| x.name.clone()).unwrap_or_else(|| "Group".into());
             let all_sel = members.iter().all(|m| app.sel.contains(m));
-            let r = ui.selectable_label(all_sel, format!("▣ {name}  ({} shapes)", members.len()));
-            if r.clicked() {
-                app.sel = members;
-            }
+            let some_sel = !all_sel && members.iter().any(|m| app.sel.contains(m));
+            // Expand a group to pick its shapes one by one (opens by itself when one is picked).
+            let open_id = egui::Id::NULL.with(("group_open", *g));
+            let mut open = ui.ctx().data_mut(|d| d.get_temp::<bool>(open_id)).unwrap_or(false) || some_sel;
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                if ui.add(egui::Button::new(if open { "▾" } else { "▸" }).frame(false)).on_hover_text("Show the shapes in this group").clicked() {
+                    open = !open;
+                }
+                let r = ui.selectable_label(all_sel, format!("▣ {name}  ({} shapes)", members.len())).on_hover_text(
+                    "Click to select the whole group. ▸ lists its shapes so you can pick one without ungrouping. On the drawing: double-click a shape (or Alt+click) to pick it inside the group.",
+                );
+                if r.clicked() {
+                    app.sel = members.clone();
+                    app.ix.group_focus = None;
+                }
+            });
+            ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
             rows += 1;
+            if open {
+                for (k, m) in members.iter().enumerate() {
+                    let Some((_, _, kind, size)) = entities.iter().find(|x| x.0 == *m) else { continue };
+                    let sel = app.sel.contains(m);
+                    ui.horizontal(|ui| {
+                        ui.add_space(22.0);
+                        if ui.selectable_label(sel, format!("{} {kind}  {size}", if k + 1 == members.len() { "└" } else { "├" })).clicked() {
+                            app.ix.group_focus = Some(*g);
+                            if ui.input(|i| i.modifiers.shift || i.modifiers.command) {
+                                if sel {
+                                    app.sel.retain(|x| x != m);
+                                } else {
+                                    app.sel.push(*m);
+                                }
+                            } else {
+                                app.sel = vec![*m];
+                            }
+                        }
+                    });
+                    rows += 1;
+                }
+            }
             continue;
         }
         let sel = app.sel.contains(id);
@@ -420,7 +466,7 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
     ui.heading("Sheet & machine");
     ui.add_space(4.0);
     egui::Grid::new("docprops").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        ui.label("Machine");
+        ui.label("Machine").on_hover_text("Your table's profile: bed size, Z/THC/IHS, rapids and the 3D twin. Edit it in Cut (CAM) ▸ Machine.");
         let cur = app.doc.machine.clone();
         egui::ComboBox::from_id_salt("machine").width(170.0).selected_text(&cur).show_ui(ui, |ui| {
             for m in &app.lib.machines {
@@ -428,27 +474,27 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
             }
         });
         ui.end_row();
-        ui.label("Post");
+        ui.label("Post").on_hover_text("The G-code dialect for your controller (FireControl, LinuxCNC, GRBL…). Edit in Cut (CAM) ▸ Posts.");
         let m = app.machine();
         ui.label(RichText::new(&m.post).color(theme::TEXT_DIM));
         ui.end_row();
-        ui.label("Sheet W");
+        ui.label("Sheet W").on_hover_text("Width of the sheet you're cutting from. The 2×2', 4×4'… buttons below set common sizes.");
         len_edit(ui, "", &mut app.doc.sheet.w, u);
         ui.end_row();
-        ui.label("Sheet H");
+        ui.label("Sheet H").on_hover_text("Height (depth) of the sheet.");
         len_edit(ui, "", &mut app.doc.sheet.h, u);
         ui.end_row();
-        ui.label("Material");
+        ui.label("Material").on_hover_text("What the sheet is made of. Used for the weight estimate and to suggest cut chart entries.");
         egui::ComboBox::from_id_salt("material").selected_text(&app.doc.sheet.material).show_ui(ui, |ui| {
             for m in ["Mild steel", "Stainless", "Aluminum", "Brass", "Copper", "Galvanized"] {
                 ui.selectable_value(&mut app.doc.sheet.material, m.to_string(), m);
             }
         });
         ui.end_row();
-        ui.label("Thickness");
+        ui.label("Thickness").on_hover_text("Sheet thickness. The 16ga, 14ga… buttons set common gauges. Hole groups measured in × thickness follow it.");
         len_edit(ui, "", &mut app.doc.sheet.thickness, u);
         ui.end_row();
-        ui.label("Sheets");
+        ui.label("Sheets").on_hover_text("How many sheets this job uses. Nesting overflows onto sheet 2, 3…, and each sheet gets its own G-code file.");
         ui.horizontal(|ui| {
             let mut n = app.doc.sheet_count.max(1);
             if ui.add(egui::DragValue::new(&mut n).range(1..=50)).on_hover_text("Sheets in this job, side by side. Each one gets its own G-code file. Nesting fills them in order.").changed() {
@@ -508,7 +554,7 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
                 len_edit(ui, "", &mut ul.pos.y, u);
             });
             ui.end_row();
-            ui.label("Opacity");
+            ui.label("Opacity").on_hover_text("How see-through the reference picture is.");
             ui.add(egui::Slider::new(&mut ul.opacity, 0.05..=1.0));
             ui.end_row();
         });
@@ -586,13 +632,13 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui) {
         }
         ui.end_row();
         ui.label("W");
-        if len_edit(ui, "", &mut w, u).changed() && bb.w() > 1e-9 && w > 1e-6 {
+        if len_edit(ui, "", &mut w, u).changed() && bb.w() > 1e-9 && w >= 1.27 {
             let sx = w / bb.w();
             let sy = if lock_v { sx } else { 1.0 };
             xf = Some(Xform::about(bb.min, Xform::scale(sx, sy)));
         }
         ui.label("H");
-        if len_edit(ui, "", &mut h, u).changed() && bb.h() > 1e-9 && h > 1e-6 {
+        if len_edit(ui, "", &mut h, u).changed() && bb.h() > 1e-9 && h >= 1.27 {
             let sy = h / bb.h();
             let sx = if lock_v { sy } else { 1.0 };
             xf = Some(Xform::about(bb.min, Xform::scale(sx, sy)));
@@ -603,7 +649,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui) {
         ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL.with("lock_aspect"), lock_v));
     }
     ui.horizontal(|ui| {
-        ui.label("Rotate");
+        ui.label("Rotate").on_hover_text("Turn the selection by this many degrees about its centre (⟲ counter-clockwise, ⟳ clockwise). Or drag the round knob above the selection.");
         let mut ang: f64 = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::NULL.with("rot_amt"), || 15.0));
         if ui.add(egui::DragValue::new(&mut ang).speed(1.0).suffix("°")).changed() {
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL.with("rot_amt"), ang));
@@ -616,7 +662,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     ui.horizontal(|ui| {
-        ui.label("Scale");
+        ui.label("Scale").on_hover_text("Grow or shrink the selection by a percentage about its centre. Or type a new W or H above.");
         let mut pct: f64 = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(egui::Id::NULL.with("scale_amt"), || 100.0));
         if ui.add(egui::DragValue::new(&mut pct).speed(1.0).range(0.1..=10000.0).suffix(" %")).changed() {
             ui.ctx().data_mut(|d| d.insert_temp(egui::Id::NULL.with("scale_amt"), pct));
@@ -946,10 +992,10 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
     ui.heading("Operation");
     ui.add_space(4.0);
     egui::Grid::new("op").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-        ui.label("Name");
+        ui.label("Name").on_hover_text("A name for this operation, shown in the job sheet and as a comment in the G-code.");
         ui.text_edit_singleline(&mut op.name);
         ui.end_row();
-        ui.label("Layers");
+        ui.label("Layers").on_hover_text("Which drawing layers this operation cuts. One operation per layer lets you cut etch lines before outlines, or use different settings.");
         ui.vertical(|ui| {
             let mut all = op.layers.is_empty();
             if ui.checkbox(&mut all, "All layers").changed() && all {
@@ -973,7 +1019,7 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
             }
         });
         ui.end_row();
-        ui.label("Cut side");
+        ui.label("Cut side").on_hover_text("Which side of the line the torch runs on. Auto cuts outside part outlines and inside holes, so parts come out the drawn size.");
         egui::ComboBox::from_id_salt("side").selected_text(match op.side {
             CutSide::Auto => "Auto (outside parts, inside holes)",
             CutSide::Outside => "Outside",
@@ -998,34 +1044,34 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
     });
     egui::Grid::new("tool").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
         let t = &mut op.tool;
-        ui.label("Amps");
+        ui.label("Amps").on_hover_text("Cutter amperage from the cut chart. A note for you and the G-code; set the real amps on the plasma cutter.");
         ui.add(egui::DragValue::new(&mut t.amps).range(0.0..=400.0).suffix(" A"));
         ui.end_row();
-        ui.label("Kerf width");
+        ui.label("Kerf width").on_hover_text("Width of the slot the arc cuts. The torch runs half a kerf off the line so parts come out true size. Measure it with Cut (CAM) ▸ Kerf wizard.");
         len_edit(ui, "", &mut t.kerf, u);
         ui.end_row();
-        ui.label("Feed rate");
+        ui.label("Feed rate").on_hover_text("Cutting speed. Too fast: bevel and dross on the bottom that's hard to chip; too slow: wide kerf and slag balls.");
         feed_edit(ui, &mut t.feed, u);
         ui.end_row();
-        ui.label("THC");
+        ui.label("THC").on_hover_text("Torch height control: the controller holds cut height from arc voltage (H1 on, H0 off in FireControl).");
         ui.checkbox(&mut t.thc, "Torch height control (H1/H0)");
         ui.end_row();
-        ui.label("IHS");
+        ui.label("IHS").on_hover_text("Initial height sense: touch the plate before each pierce so the pierce height is right even on warped sheet.");
         ui.checkbox(&mut t.ihs, "Touch off before each pierce");
         ui.end_row();
-        ui.label("Pierce height");
+        ui.label("Pierce height").on_hover_text("Torch height while piercing. Higher than cut height so molten metal blowing back doesn't hit the nozzle.");
         len_edit(ui, "", &mut t.pierce_height, u);
         ui.end_row();
-        ui.label("Pierce delay");
+        ui.label("Pierce delay").on_hover_text("How long the torch waits at pierce height after firing, so the arc gets through before moving.");
         ui.add(egui::DragValue::new(&mut t.pierce_delay).range(0.0..=10.0).speed(0.01).suffix(" s"));
         ui.end_row();
-        ui.label("Cut height");
+        ui.label("Cut height").on_hover_text("Torch height while cutting. The cut chart value for your consumables and amps.");
         len_edit(ui, "", &mut t.cut_height, u);
         ui.end_row();
-        ui.label("Plunge rate");
+        ui.label("Plunge rate").on_hover_text("How fast Z moves down to cut height after the pierce.");
         feed_edit(ui, &mut t.plunge_rate, u);
         ui.end_row();
-        ui.label("End delay");
+        ui.label("End delay").on_hover_text("Pause after the torch goes off at the end of a cut, before moving.");
         ui.add(egui::DragValue::new(&mut t.end_delay).range(0.0..=10.0).speed(0.01).suffix(" s"));
         ui.end_row();
     });
@@ -1043,7 +1089,11 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
     section_label(ui, "Leads");
     egui::Grid::new("leads").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
         for (name, lead) in [("Lead-in", &mut op.lead_in), ("Lead-out", &mut op.lead_out)] {
-            ui.label(name);
+            ui.label(name).on_hover_text(if name == "Lead-in" {
+                "The approach from the pierce to the outline. The pierce makes a messy blob, so it's made in the scrap and the torch arcs or runs onto the line from there. Leads always stay in the scrap and never cross another part."
+            } else {
+                "How the torch leaves the outline at the end of the cut. Often None or short; a long lead-out can nick the part as it drops."
+            });
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut lead.kind, LeadKind::None, "None");
                 ui.selectable_value(&mut lead.kind, LeadKind::Line, "Line");
@@ -1059,10 +1109,10 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
                 ui.end_row();
             }
         }
-        ui.label("Overcut");
+        ui.label("Overcut").on_hover_text("Keep cutting a little past the start point so the end of the cut fully meets the beginning (no nub).");
         len_edit(ui, "", &mut op.overcut, u);
         ui.end_row();
-        ui.label("Start point");
+        ui.label("Start point").on_hover_text("Where each cut begins. Corners hide the lead-in mark best; Longest edge keeps it on a straight side.");
         egui::ComboBox::from_id_salt("start").selected_text(format!("{:?}", op.start)).show_ui(ui, |ui| {
             ui.selectable_value(&mut op.start, StartMode::Auto, "Auto (corner, else nearest)");
             ui.selectable_value(&mut op.start, StartMode::Corner, "Corner");
@@ -1070,10 +1120,10 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
             ui.selectable_value(&mut op.start, StartMode::LongestEdge, "Longest edge");
         });
         ui.end_row();
-        ui.label("Direction");
+        ui.label("Direction").on_hover_text("Which way the torch goes round. Most torches swirl clockwise, so the good edge is on the right of travel; reverse it for a CCW-swirl torch.");
         ui.checkbox(&mut op.reverse, "Reverse (CCW-swirl torch)");
         ui.end_row();
-        ui.label("Cut order");
+        ui.label("Cut order").on_hover_text("Holes are always cut before the part around them. This picks the order of parts: least travel, nearest next, or in rows.");
         egui::ComboBox::from_id_salt("order").selected_text(format!("{:?}", op.order)).show_ui(ui, |ui| {
             use sheetforge_core::cam::CutOrder;
             ui.selectable_value(&mut op.order, CutOrder::Optimized, "Optimized (least travel)");
@@ -1082,7 +1132,7 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
             ui.selectable_value(&mut op.order, CutOrder::BottomToTop, "Bottom to top");
         });
         ui.end_row();
-        ui.label("Tabs");
+        ui.label("Tabs").on_hover_text("Micro-joints: tiny uncut bridges so small parts don't tip into the slats. Snap them off after.");
         ui.horizontal(|ui| {
             ui.add(egui::DragValue::new(&mut op.tabs).range(0..=24)).on_hover_text("Micro-joints per part: small uncut bridges that stop parts tipping into the slats");
             if op.tabs > 0 {
@@ -1242,9 +1292,31 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
                 op.hole_rules = sheetforge_core::cam::default_hole_rules();
             }
         });
-        ui.horizontal(|ui| {
-            ui.label("Drill mark time");
-            ui.add(egui::DragValue::new(&mut op.hole.mark_delay).speed(0.01).range(0.0..=2.0).suffix(" s"));
+        ui.add_space(6.0);
+        section_label(ui, "Drill marks");
+        ui.label(
+            RichText::new("A drill mark doesn't cut the hole. The torch probes, fires for a moment at the hole's centre and goes off, leaving a dimple to start a drill bit in. Used for holes too small to cut (the \"Smaller than the kerf\" group), or pick Drill mark for any group.")
+                .small()
+                .color(theme::TEXT_DIM),
+        );
+        egui::Grid::new("marks").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("Torch on for").on_hover_text("How long the arc stays on. Longer = a bigger, deeper dimple; too long and it pierces through.");
+            ui.add(egui::DragValue::new(&mut op.hole.mark_delay).speed(0.01).range(0.0..=2.0).suffix(" s"))
+                .on_hover_text("0.05–0.15 s dimples thin sheet; try 0.2–0.4 s on 3/16\" and up. Test on scrap.");
+            ui.end_row();
+            ui.label("Mark height").on_hover_text("Torch height while marking. Closer = a smaller, sharper dimple.");
+            ui.horizontal(|ui| {
+                let mut own = op.hole.mark_height > 0.0;
+                if ui.checkbox(&mut own, "").on_hover_text("Off: use the cut chart's pierce height").changed() {
+                    op.hole.mark_height = if own { op.tool.cut_height.max(0.5) } else { 0.0 };
+                }
+                if own {
+                    len_edit(ui, "", &mut op.hole.mark_height, u);
+                } else {
+                    ui.label(RichText::new(format!("pierce height ({} {})", u.fmt(op.tool.pierce_height), u.suffix())).small().color(theme::TEXT_DIM));
+                }
+            });
+            ui.end_row();
         });
     }
     let t = op.tool.thc;
