@@ -133,7 +133,7 @@ The panel on the right shows the state (Rapid, IHS probe, Piercing, Cutting), X,
 
 **Twin setup** (or Cut ▸ Machine ▸ *Digital twin*) sets what the twin looks like for each machine profile:
 
-- **Table**: open frame on legs (CrossFire PRO style), benchtop (CrossFire style), full-size (XR / production style) or home-built gantry; frame and gantry colours; slat spacing; water tray.
+- **Table**: open frame on legs (CrossFire PRO style, modelled to the published size: 69.5″ × 54.2″ overall, 30.4″ to the rails, 2″ legs 62.5″ × 29″ apart, with the end-plate motors, Z column, cable support arm and control box; it stretches with your bed size), benchtop (CrossFire style), full-size (XR / production style) or home-built gantry; frame and gantry colours; slat spacing; water tray.
 - **Torch holder**: floating head with IHS switch, rigid clamp, or magnetic breakaway.
 - **Torch**: Hypertherm Duramax-type, Duramax Lock-type, PrimeWeld CUT60-type, a hand torch in a holder, or Custom with your own length, diameter and tip length.
 

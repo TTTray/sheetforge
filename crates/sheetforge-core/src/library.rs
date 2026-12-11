@@ -147,14 +147,14 @@ impl Default for TwinConfig {
         let (l, d, n) = TorchModel::HyperthermMachine.dims().unwrap();
         TwinConfig {
             frame: FrameStyle::OpenFrame,
-            frame_color: [38, 42, 50],
-            gantry_color: [196, 30, 36],
+            frame_color: [34, 36, 40],
+            gantry_color: [30, 32, 36],
             holder: TorchHolder::FloatingHead,
             torch: TorchModel::HyperthermMachine,
             torch_len: l,
             torch_dia: d,
             nozzle_len: n,
-            slat_pitch: 4.0 * 25.4,
+            slat_pitch: 2.0 * 25.4,
             water_tray: true,
         }
     }

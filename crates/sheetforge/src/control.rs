@@ -206,6 +206,41 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             }
             Ok(json!({"editing": app.sketch_edit, "status": app.status_msg.0}))
         }
+        "ribbon" => {
+            use crate::app::Ribbon;
+            let r = match p.get("tab").and_then(|v| v.as_str()).unwrap_or("").to_lowercase().as_str() {
+                "draw" => Ribbon::Draw,
+                "modify" => Ribbon::Modify,
+                "cam" | "cut" => Ribbon::Cam,
+                "make" => Ribbon::Make,
+                "simulate" | "sim" => Ribbon::Simulate,
+                _ => return Some(Err("tab: draw, modify, cam, make or simulate".into())),
+            };
+            app.set_ribbon(r);
+            Ok(json!({"ok": true}))
+        }
+        "twin_play" => {
+            // Optional: t (seconds) to jump to, play true/false, speed.
+            if let Some(t) = p.get("t").and_then(|v| v.as_f64()) {
+                app.twin.t = t.max(0.0);
+            }
+            if let Some(d) = p.get("step").and_then(|v| v.as_i64()) {
+                app.twin_step_cut(d.signum() as i32);
+            }
+            if let Some(sp) = p.get("speed").and_then(|v| v.as_f64()) {
+                app.twin.speed = sp.clamp(0.1, 1000.0);
+            }
+            if let Some(b) = p.get("play").and_then(|v| v.as_bool()) {
+                if b != app.twin.playing {
+                    app.twin_toggle_play();
+                }
+            }
+            Ok(json!({"t": app.twin.t, "playing": app.twin.playing}))
+        }
+        "twin_state" => {
+            let c = app.twin.cam;
+            Ok(json!({"yaw": c.yaw, "pitch": c.pitch, "dist": c.dist, "target": [c.target.x, c.target.y, c.target.z], "playing": app.twin.playing, "t": app.twin.t, "follow": app.twin.follow, "queued": app.input_queue.len()}))
+        }
         "set_twin" => {
             // Digital twin of the current machine: frame, holder, torch (labels or enum names).
             use sheetforge_core::library::{FrameStyle, TorchHolder, TorchModel};

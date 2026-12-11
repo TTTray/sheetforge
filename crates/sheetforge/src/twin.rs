@@ -139,6 +139,180 @@ impl Mesh {
         self.faces.push(Face { pts: hi.clone(), col });
         self.faces.push(Face { pts: lo.into_iter().rev().collect(), col });
     }
+    /// Round tube between two points (any direction).
+    fn tube(&mut self, a: V3, b: V3, r: f64, n: usize, col: Color32) {
+        let ax = norm(sub(b, a));
+        let helper = if ax.z.abs() < 0.9 { v3(0.0, 0.0, 1.0) } else { v3(1.0, 0.0, 0.0) };
+        let u = norm(cross(ax, helper));
+        let w = cross(ax, u);
+        let ring = |c: V3| -> Vec<V3> { (0..n).map(|k| {
+            let t = k as f64 / n as f64 * std::f64::consts::TAU;
+            add(c, add(mul(u, r * t.cos()), mul(w, r * t.sin())))
+        }).collect() };
+        let (lo, hi) = (ring(a), ring(b));
+        for k in 0..n {
+            let k2 = (k + 1) % n;
+            self.quad(lo[k], lo[k2], hi[k2], hi[k], col);
+        }
+        self.faces.push(Face { pts: hi, col });
+        self.faces.push(Face { pts: lo.into_iter().rev().collect(), col });
+    }
+}
+
+const IN: f64 = 25.4;
+
+/// CrossFire PRO-style open frame, to the published size: 69.5″ × 54.2″ overall, 30.4″ to the
+/// top of the gantry rails, 2″ square legs 62.5″ × 29″ outside to outside (for a 48″ × 30″ bed;
+/// other bed sizes stretch it). Returns (frame, slats, sheet) layers.
+fn pro_static(m: &Machine, sheet: (f64, f64, f64)) -> (Mesh, Mesh, Mesh) {
+    let t = &m.twin;
+    let (bw, bh) = (m.bed_w, m.bed_h);
+    let (cx, cy) = (bw * 0.5, bh * 0.5);
+    let frame = c3(t.frame_color);
+    let alu = Color32::from_rgb(178, 184, 192);
+    let dark = Color32::from_rgb(24, 25, 28);
+    let mut s = Mesh::new();
+    let mut sl = Mesh::new();
+    let mut sh = Mesh::new();
+    // Leg spacing grows with the bed: 62.5″ for 48″ wide, 29″ for 30″ deep.
+    let lx = bw * 0.5 + 7.25 * IN; // outer half-width
+    let ly = bh * 0.5 - 0.5 * IN; // outer half-depth
+    let rail_top = 0.6 * IN; // top of the linear rails (slat tops are z = 0)
+    let floor = rail_top - 30.4 * IN;
+    for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let x = cx + sx * (lx - 1.0 * IN);
+        let y = cy + sy * (ly - 1.0 * IN);
+        // 2″ square leg on a levelling foot.
+        s.cuboid(v3(x - 1.0 * IN, y - 1.0 * IN, floor + 1.4 * IN), v3(x + 1.0 * IN, y + 1.0 * IN, -4.0 * IN), frame);
+        s.frustum(x, y, floor + 0.9 * IN, floor + 1.4 * IN, 0.35 * IN, 0.35 * IN, 10, alu);
+        s.frustum(x, y, floor, floor + 0.9 * IN, 1.3 * IN, 0.9 * IN, 16, dark);
+        // Corner gussets under the long rails.
+        s.cuboid(v3(x - 0.15 * IN, y - 1.0 * IN, -9.0 * IN), v3(x + 0.15 * IN, y + 1.0 * IN, -4.0 * IN), frame);
+    }
+    // Long rails (front / back) on top of the legs.
+    for sy in [-1.0, 1.0] {
+        let y = cy + sy * (ly - 1.0 * IN);
+        s.cuboid(v3(cx - lx - 1.5 * IN, y - 1.0 * IN, -7.0 * IN), v3(cx + lx + 1.5 * IN, y + 1.0 * IN, -4.0 * IN), frame);
+    }
+    // End beams the gantry rides on, longer than the legs are apart (they overhang).
+    let ey = bh * 0.5 + 8.0 * IN; // half-length of the end beams
+    for sx in [-1.0, 1.0] {
+        let x = cx + sx * (lx + 0.5 * IN);
+        s.cuboid(v3(x - 1.0 * IN, cy - ey, -3.0 * IN), v3(x + 1.0 * IN, cy + ey, 0.0), frame);
+        // End caps.
+        s.cuboid(v3(x - 1.1 * IN, cy - ey - 0.3 * IN, -3.1 * IN), v3(x + 1.1 * IN, cy - ey, 0.1 * IN), dark);
+        s.cuboid(v3(x - 1.1 * IN, cy + ey, -3.1 * IN), v3(x + 1.1 * IN, cy + ey + 0.3 * IN, 0.1 * IN), dark);
+        // Linear rail on top.
+        s.cuboid(v3(x - 0.6 * IN, cy - ey + 0.5 * IN, 0.0), v3(x + 0.6 * IN, cy + ey - 0.5 * IN, rail_top), alu);
+        // Posts from the end beams down to the long rails.
+        for sy in [-1.0, 1.0] {
+            let y = cy + sy * (ly - 1.0 * IN);
+            s.cuboid(v3(x - 1.0 * IN, y - 1.0 * IN, -4.0 * IN), v3(x + 1.0 * IN, y + 1.0 * IN, -3.0 * IN), frame);
+        }
+    }
+    // Water pan between the end beams.
+    if t.water_tray {
+        let (px0, px1, py0, py1) = (cx - lx + 2.0 * IN, cx + lx - 2.0 * IN, -1.5 * IN, bh + 1.5 * IN);
+        s.cuboid(v3(px0, py0, -4.5 * IN), v3(px1, py1, -0.9 * IN), Color32::from_rgb(52, 56, 62));
+        s.quad(v3(px0 + 8.0, py0 + 8.0, -1.0 * IN), v3(px1 - 8.0, py0 + 8.0, -1.0 * IN), v3(px1 - 8.0, py1 - 8.0, -1.0 * IN), v3(px0 + 8.0, py1 - 8.0, -1.0 * IN), Color32::from_rgb(38, 70, 92));
+    }
+    // Electronics box on the front-left leg.
+    let (bx, by) = (cx - lx + 1.0 * IN, cy - ly);
+    s.cuboid(v3(bx - 5.0 * IN, by - 4.6 * IN, -19.0 * IN), v3(bx + 4.0 * IN, by - 0.4 * IN, -5.5 * IN), Color32::from_rgb(58, 60, 66));
+    for k in 0..4 {
+        let z = -9.0 * IN - k as f64 * 2.4 * IN;
+        s.cuboid(v3(bx + 2.2 * IN, by - 4.75 * IN, z), v3(bx + 3.6 * IN, by - 4.6 * IN, z + 1.4 * IN), dark);
+    }
+    s.cuboid(v3(bx - 4.0 * IN, by - 4.7 * IN, -8.6 * IN), v3(bx - 1.5 * IN, by - 4.6 * IN, -6.5 * IN), Color32::from_rgb(200, 204, 210));
+    // Torch cable support arm at the back-left corner.
+    let base = v3(cx - lx - 0.5 * IN, cy + ey - 2.0 * IN, 0.0);
+    let bend = v3(base.x, base.y, 7.0 * IN);
+    let tip = v3(cx - 8.0 * IN, cy + ey - 4.0 * IN, 27.0 * IN);
+    s.tube(base, bend, 0.55 * IN, 10, alu);
+    s.tube(bend, tip, 0.55 * IN, 10, alu);
+    // Slats: thin plates running front to back, a centre support and slat holders.
+    if t.slat_pitch > 1.0 {
+        let n = (bw / t.slat_pitch).floor() as usize;
+        let slat = Color32::from_rgb(104, 108, 114);
+        for k in 0..=n {
+            let x = k as f64 * t.slat_pitch + (bw - n as f64 * t.slat_pitch) * 0.5;
+            sl.cuboid(v3(x - 0.06 * IN, -0.6 * IN, -1.25 * IN), v3(x + 0.06 * IN, bh + 0.6 * IN, 0.0), slat);
+        }
+        for y in [-0.9 * IN, bh + 0.4 * IN] {
+            s.cuboid(v3(cx - lx + 2.0 * IN, y, -1.4 * IN), v3(cx + lx - 2.0 * IN, y + 0.5 * IN, -0.3 * IN), alu);
+        }
+        s.cuboid(v3(cx - 0.5 * IN, -1.0 * IN, -1.8 * IN), v3(cx + 0.5 * IN, bh + 1.0 * IN, -1.25 * IN), frame);
+    }
+    let (sw, shh, th) = sheet;
+    sh.cuboid(v3(0.0, 0.0, 0.0), v3(sw, shh, th.max(0.5)), Color32::from_rgb(150, 158, 168));
+    (s, sl, sh)
+}
+
+/// PRO-style gantry: end plates with motors on the linear rails, a box beam, the carriage and
+/// Z column on its front face with the motor on top, the torch slide and clamp.
+fn pro_moving(m: &Machine, tip: V3, torch_on: bool) -> (Mesh, V3) {
+    let t = &m.twin;
+    let (bw, _bh) = (m.bed_w, m.bed_h);
+    let cx = bw * 0.5;
+    let lx = bw * 0.5 + 7.25 * IN;
+    let gantry = c3(t.gantry_color);
+    let alu = Color32::from_rgb(178, 184, 192);
+    let motor = Color32::from_rgb(22, 22, 24);
+    let mut s = Mesh::new();
+    let r = t.torch_dia * 0.5;
+    // The torch sits in front of the Z column, which sits in front of the beam.
+    let col_front = tip.y + r + 0.35 * IN;
+    let col_back = col_front + 2.2 * IN;
+    let beam_front = col_back + 0.6 * IN;
+    let beam_back = beam_front + 2.5 * IN;
+    let yb = (beam_front + beam_back) * 0.5;
+    let (bz0, bz1) = (4.5 * IN, 8.5 * IN);
+    // End plates and gantry motors.
+    for sx in [-1.0, 1.0] {
+        let x = cx + sx * (lx + 0.5 * IN);
+        let xo = x + sx * 1.0 * IN;
+        s.cuboid(v3(xo.min(xo + sx * 0.5 * IN), yb - 4.0 * IN, 0.2 * IN), v3(xo.max(xo + sx * 0.5 * IN), yb + 4.0 * IN, bz1 + 1.0 * IN), gantry);
+        // Bearing block on the rail.
+        s.cuboid(v3(x - 0.8 * IN, yb - 2.0 * IN, 0.6 * IN), v3(x + 0.8 * IN, yb + 2.0 * IN, 1.4 * IN), alu);
+        // NEMA 23 motor sticking out, with its silver end cap.
+        let m0 = xo + sx * 0.5 * IN;
+        let m1 = m0 + sx * 3.0 * IN;
+        s.cuboid(v3(m0.min(m1), yb - 1.15 * IN, 2.0 * IN), v3(m0.max(m1), yb + 1.15 * IN, 4.3 * IN), motor);
+        let m2 = m1 + sx * 0.4 * IN;
+        s.cuboid(v3(m1.min(m2), yb - 1.15 * IN, 2.0 * IN), v3(m1.max(m2), yb + 1.15 * IN, 4.3 * IN), alu);
+    }
+    // Beam.
+    s.cuboid(v3(cx - lx - 1.5 * IN, beam_front, bz0), v3(cx + lx + 1.5 * IN, beam_back, bz1), gantry);
+    // Carriage plate.
+    s.cuboid(v3(tip.x - 2.6 * IN, col_back, bz0 - 1.0 * IN), v3(tip.x + 2.6 * IN, beam_front, bz1 + 1.2 * IN), alu);
+    // Z column with its motor on top.
+    let (cz0, cz1) = (bz0 - 2.0 * IN, bz1 + 9.0 * IN);
+    s.cuboid(v3(tip.x - 1.3 * IN, col_front + 0.4 * IN, cz0), v3(tip.x + 1.3 * IN, col_back, cz1), alu);
+    s.cuboid(v3(tip.x - 1.15 * IN, col_front + 0.4 * IN, cz1), v3(tip.x + 1.15 * IN, col_back - 0.05 * IN, cz1 + 2.6 * IN), motor);
+    s.frustum(tip.x, (col_front + col_back) * 0.5 + 0.2 * IN, cz1 + 2.6 * IN, cz1 + 3.0 * IN, 0.9 * IN, 0.9 * IN, 14, alu);
+    // Torch slide (moves with Z) and clamp.
+    let body_bot = tip.z + t.nozzle_len;
+    let body_top = body_bot + t.torch_len;
+    let hz = body_bot + 1.5 * IN;
+    s.cuboid(v3(tip.x - 1.0 * IN, col_front, hz), v3(tip.x + 1.0 * IN, col_front + 0.4 * IN, hz + 6.0 * IN), alu);
+    let clamp = match t.holder {
+        TorchHolder::Breakaway => Color32::from_rgb(200, 40, 40),
+        _ => alu,
+    };
+    for zc in [hz + 0.3 * IN, hz + 4.2 * IN] {
+        s.cuboid(v3(tip.x - r - 0.25 * IN, tip.y - r - 0.25 * IN, zc), v3(tip.x + r + 0.25 * IN, col_front, zc + 1.0 * IN), clamp);
+        // Clamp knob.
+        s.tube(v3(tip.x + r + 0.25 * IN, tip.y, zc + 0.5 * IN), v3(tip.x + r + 1.2 * IN, tip.y, zc + 0.5 * IN), 0.22 * IN, 8, motor);
+        s.frustum(tip.x + r + 1.45 * IN, tip.y, zc + 0.1 * IN, zc + 0.9 * IN, 0.45 * IN, 0.45 * IN, 10, motor);
+    }
+    if t.holder == TorchHolder::FloatingHead {
+        // Float switch housing.
+        s.cuboid(v3(tip.x - 0.6 * IN, col_front - 0.05 * IN, hz + 6.0 * IN), v3(tip.x + 0.6 * IN, col_front + 0.35 * IN, hz + 7.0 * IN), Color32::from_rgb(210, 160, 40));
+    }
+    // Torch body and consumables.
+    s.frustum(tip.x, tip.y, body_bot, body_top, r, r, 18, Color32::from_rgb(30, 30, 32));
+    s.frustum(tip.x, tip.y, tip.z, body_bot, r * 0.32, r * 0.8, 18, if torch_on { Color32::from_rgb(230, 170, 90) } else { Color32::from_rgb(196, 138, 72) });
+    (s, v3(tip.x, tip.y, body_top))
 }
 
 /// Draw meshes with flat shading, back-face culling and a far-to-near sort.
@@ -180,8 +354,17 @@ fn draw_meshes(p: &egui::Painter, pr: &Proj, meshes: &[&Mesh]) {
     }
     list.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
     for (_, pts, col) in list {
-        let edge = Color32::from_rgba_unmultiplied((col.r() as f32 * 0.7) as u8, (col.g() as f32 * 0.7) as u8, (col.b() as f32 * 0.7) as u8, col.a());
-        p.add(Shape::convex_polygon(pts, col, Stroke::new(0.6, edge)));
+        // Outline only faces with some body: on a sliver (a face seen edge-on) the outline's
+        // sharp corner joins shoot out as long spikes.
+        let n = pts.len();
+        let area: f32 = (0..n).map(|i| pts[i].x * pts[(i + 1) % n].y - pts[(i + 1) % n].x * pts[i].y).sum::<f32>().abs() * 0.5;
+        let perim: f32 = (0..n).map(|i| pts[i].distance(pts[(i + 1) % n])).sum();
+        let stroke = if area > 12.0 && area / (perim * perim).max(1e-3) > 0.02 {
+            Stroke::new(0.6, Color32::from_rgba_unmultiplied((col.r() as f32 * 0.7) as u8, (col.g() as f32 * 0.7) as u8, (col.b() as f32 * 0.7) as u8, col.a()))
+        } else {
+            Stroke::NONE
+        };
+        p.add(Shape::convex_polygon(pts, col, stroke));
     }
 }
 
@@ -191,6 +374,9 @@ fn c3(c: [u8; 3]) -> Color32 {
 
 /// The table that never moves, in layers drawn bottom-up: (frame + tray + rails, slats, sheet).
 fn static_scene(m: &Machine, sheet: (f64, f64, f64), slats: bool) -> (Mesh, Mesh, Mesh) {
+    if m.twin.frame == FrameStyle::OpenFrame {
+        return pro_static(m, sheet);
+    }
     let t: &TwinConfig = &m.twin;
     let (bw, bh) = (m.bed_w, m.bed_h);
     let mut s = Mesh::new();
@@ -246,6 +432,9 @@ fn static_scene(m: &Machine, sheet: (f64, f64, f64), slats: bool) -> (Mesh, Mesh
 
 /// The moving machine at torch position `tip` (x, y, z = tip height above the table).
 fn moving_scene(m: &Machine, tip: V3, torch_on: bool) -> Mesh {
+    if m.twin.frame == FrameStyle::OpenFrame {
+        return pro_moving(m, tip, torch_on).0;
+    }
     let t = &m.twin;
     let mut s = Mesh::new();
     let gantry = c3(t.gantry_color);
@@ -721,6 +910,20 @@ impl App {
         if self.twin.show_machine {
             let moving = moving_scene(&m, tip, pose.torch);
             draw_meshes(&p, &pr, &[&moving]);
+            if m.twin.frame == FrameStyle::OpenFrame {
+                // Torch lead hanging from the support arm to the top of the torch.
+                let (_, top) = pro_moving(&m, tip, false);
+                let arm = v3(m.bed_w * 0.5 - 8.0 * IN, m.bed_h * 0.5 + m.bed_h * 0.5 + 8.0 * IN - 4.0 * IN, 27.0 * IN);
+                let pts: Vec<Pos2> = (0..=16)
+                    .filter_map(|k| {
+                        let f = k as f64 / 16.0;
+                        let mut q = arm.lerp(top, f);
+                        q.z -= (f * (1.0 - f)) * 4.0 * 6.0 * IN; // sag
+                        pr.p(q).map(|x| x.0)
+                    })
+                    .collect();
+                p.add(Shape::line(pts, Stroke::new(4.0, Color32::from_rgb(16, 16, 18))));
+            }
         }
         // 4. Arc and sparks.
         if pose.torch && pose.pos.z < 15.0 {

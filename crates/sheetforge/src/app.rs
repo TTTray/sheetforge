@@ -1347,26 +1347,30 @@ impl App {
         }
     }
 
+    /// Switch ribbon tab. Entering Simulate leaves sketches and drawing tools and frames the table.
+    pub fn set_ribbon(&mut self, r: Ribbon) {
+        if r == Ribbon::Simulate && self.ribbon != Ribbon::Simulate {
+            if self.sketch_edit.is_some() {
+                self.exit_sketch();
+            }
+            self.set_tool(Tool::Select);
+            self.sim.active = false;
+            self.twin.track = None;
+            self.twin.source.clear();
+            self.twin.t = 0.0;
+            let v = self.twin.view;
+            self.twin_set_view(v);
+        }
+        self.ribbon = r;
+    }
+
     fn ribbon_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             for (r, name) in [(Ribbon::Draw, "Draw"), (Ribbon::Modify, "Modify"), (Ribbon::Cam, "Cut (CAM)"), (Ribbon::Make, "Make"), (Ribbon::Simulate, "Simulate")] {
                 let sel = self.ribbon == r;
                 let txt = RichText::new(name).size(12.5).color(if sel { theme::ACCENT } else { theme::TEXT_DIM });
                 if ui.add(egui::Button::new(txt).frame(sel).selected(sel)).clicked() {
-                    if r == Ribbon::Simulate && self.ribbon != Ribbon::Simulate {
-                        // Entering: leave sketches and drawing tools, frame the table.
-                        if self.sketch_edit.is_some() {
-                            self.exit_sketch();
-                        }
-                        self.set_tool(Tool::Select);
-                        self.sim.active = false;
-                        self.twin.track = None;
-                        self.twin.source.clear();
-                        self.twin.t = 0.0;
-                        let v = self.twin.view;
-                        self.twin_set_view(v);
-                    }
-                    self.ribbon = r;
+                    self.set_ribbon(r);
                 }
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
