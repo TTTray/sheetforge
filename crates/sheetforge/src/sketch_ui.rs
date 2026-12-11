@@ -111,7 +111,7 @@ impl App {
     }
 
     /// Run `f` on the sketch being edited, then re-solve and rebuild its contours.
-    fn with_sketch(&mut self, drag: Option<(usize, V2)>, f: impl FnOnce(&mut Sketch)) {
+    pub(crate) fn with_sketch(&mut self, drag: Option<(usize, V2)>, f: impl FnOnce(&mut Sketch)) {
         let Some(id) = self.node_target() else { return };
         let Some(e) = self.doc.entity_mut(id) else { return };
         let Some(Prim::Sketch(s)) = &mut e.prim else { return };
@@ -122,6 +122,8 @@ impl App {
     }
 
     pub fn enter_sketch(&mut self, id: Id) {
+        self.ix.align_refs.clear();
+        self.end_chain();
         if self.sketch_of(id).is_none() {
             return;
         }
@@ -138,6 +140,8 @@ impl App {
     }
 
     pub fn exit_sketch(&mut self) {
+        self.ix.align_refs.clear();
+        self.end_chain();
         if let Some(id) = self.sketch_edit.take() {
             self.sel = vec![id];
         }
@@ -184,9 +188,18 @@ impl App {
         let tol = (3.0 / self.view.scale).max(1e-6);
         let cs = contours.to_vec();
         let dims = self.ix.pending_dims.take();
+        let tangent_to = self.ix.pending_tangent.take();
+        let mut placed: Vec<usize> = vec![];
+        let placed_ref = &mut placed;
         // Lines drawn within 3° of level/plumb get H/V constraints; typed values become dimensions.
         self.with_sketch(None, move |s| {
             let new = s.append_drawn(&cs, tol, 3.0);
+            *placed_ref = new.clone();
+            if let (Some(prev), Some(&first)) = (tangent_to, new.first())
+                && prev < s.curves.len()
+            {
+                s.constraints.push(Constraint::Tangent(prev, first));
+            }
             let Some((tool, v)) = dims else { return };
             match tool {
                 Tool::Line => {
@@ -214,6 +227,9 @@ impl App {
                 _ => {}
             }
         });
+        if self.tool == Tool::Line {
+            self.ix.chain_last = placed.last().copied();
+        }
         true
     }
 
@@ -855,6 +871,10 @@ impl App {
     pub fn sketch_bar(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             ui.label(RichText::new("SKETCH").strong().color(theme::ACCENT));
+            // Finish first, so it never wraps onto a row of its own.
+            if ui.button(RichText::new("✔ Finish").strong()).on_hover_text("Finish sketch (Esc)").clicked() {
+                self.exit_sketch();
+            }
             if let Some(r) = self.node.report {
                 let (txt, col) = if !r.converged {
                     ("Conflicting constraints".to_string(), theme::ERR)
@@ -904,14 +924,10 @@ impl App {
             }
             crate::app::len_edit(ui, "", &mut self.node.offset_d, u);
             ui.separator();
-            for (t, n) in [(Tool::Select, "Select"), (Tool::Line, "Line"), (Tool::Polyline, "Polyline"), (Tool::Rect, "Rect"), (Tool::Circle, "Circle"), (Tool::Arc, "Arc")] {
+            for (t, n) in [(Tool::Select, "Select"), (Tool::Line, "Line"), (Tool::Polyline, "Polyline"), (Tool::Rect, "Rect"), (Tool::Circle, "Circle"), (Tool::Arc, "Arc"), (Tool::Trim, "Trim")] {
                 if ui.selectable_label(self.tool == t, n).clicked() {
                     self.set_tool(t);
                 }
-            }
-            ui.separator();
-            if ui.button(RichText::new("Finish sketch").strong()).clicked() {
-                self.exit_sketch();
             }
         });
     }

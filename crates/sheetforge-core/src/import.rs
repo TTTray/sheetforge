@@ -263,7 +263,7 @@ fn dxf_entity(
     let layer_raw = e.common.layer.as_str();
     let layer = if layer_raw == "0" { parent_layer.unwrap_or("0") } else { layer_raw };
     let p = |pt: &dxf::Point| v2(pt.x, pt.y);
-    let mut add = |c: Contour, loose: &mut HashMap<String, Vec<Contour>>, out: &mut Imported| {
+    let add = |c: Contour, loose: &mut HashMap<String, Vec<Contour>>, out: &mut Imported| {
         let c = c.transformed(xf);
         if c.closed {
             out.push(layer, c);
@@ -424,7 +424,7 @@ pub fn import_svg(data: &[u8], fontdb: Option<std::sync::Arc<fontdb::Database>>,
             v2(wx * px, (h - wy) * px)
         };
         let mut cur: Vec<V2> = vec![];
-        let mut flush = |cur: &mut Vec<V2>, closed: bool, out: &mut Imported, loose: &mut Vec<Contour>| {
+        let flush = |cur: &mut Vec<V2>, closed: bool, out: &mut Imported, loose: &mut Vec<Contour>| {
             if cur.len() >= 2 {
                 let mut pts = std::mem::take(cur);
                 let closed = closed || (pts.len() > 2 && pts[0].near(*pts.last().unwrap(), 1e-6));

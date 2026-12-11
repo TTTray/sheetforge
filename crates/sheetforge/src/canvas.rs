@@ -6,6 +6,7 @@ use crate::theme;
 use egui::{Color32, Pos2, Rect, Sense, Shape, Stroke, pos2, vec2};
 use sheetforge_core::cam::CutKind;
 use sheetforge_core::doc::Prim;
+use sheetforge_core::sketch::Curve;
 use sheetforge_core::geom::{BBox, Contour, Seg, V2, Xform, v2};
 use sheetforge_core::Id;
 use std::f64::consts::PI;
@@ -51,7 +52,7 @@ impl View {
         let before = self.s2w(screen);
         self.scale = (self.scale * factor).clamp(0.005, 5000.0);
         let after = self.s2w(screen);
-        self.center += (before - after);
+        self.center += before - after;
     }
 }
 
@@ -131,6 +132,8 @@ pub enum SnapKind {
     End,
     Mid,
     Center,
+    /// Lined up level or plumb with a recent end/mid/centre point (dotted guide).
+    Align,
 }
 
 #[derive(Default)]
@@ -149,6 +152,41 @@ pub struct Interaction {
     pub inline_focus: usize,
     /// Typed values of the shape just placed, turned into dimensions when it goes into a sketch.
     pub pending_dims: Option<(Tool, [Option<f64>; 2])>,
+    /// The last two end/mid/centre points the cursor snapped to: alignment guides come from them.
+    pub align_refs: Vec<V2>,
+    /// Line chain in a sketch: the last curve placed, and whether the next piece is a tangent arc.
+    pub chain_last: Option<usize>,
+    pub tangent_arc: bool,
+    /// Rest gesture: (armed after moving away, time the cursor came back to the chain end).
+    pub dwell: (bool, Option<f64>),
+    /// The new piece should be tangent to this curve.
+    pub pending_tangent: Option<usize>,
+}
+
+/// An arc leaving `a` along direction `t` and ending at `b` (None if `b` is straight ahead).
+pub fn tangent_arc(a: V2, t: V2, b: V2) -> Option<Prim> {
+    let n = t.perp();
+    let ab = a - b;
+    let den = 2.0 * n.dot(ab);
+    if den.abs() < 1e-9 || a.dist(b) < 1e-9 {
+        return None;
+    }
+    let k = -ab.dot(ab) / den;
+    let c = a + n * k;
+    let r = k.abs();
+    let start = (a - c).angle();
+    let mut sweep = (b - c).angle() - start;
+    if k > 0.0 {
+        // Centre on the left: turning left, counter-clockwise.
+        while sweep <= 0.0 {
+            sweep += 2.0 * PI;
+        }
+    } else {
+        while sweep >= 0.0 {
+            sweep -= 2.0 * PI;
+        }
+    }
+    Some(Prim::Arc { c, r, start, sweep })
 }
 
 /// Triangulated "finished metal" preview: world-space triangles per part region.
@@ -349,6 +387,7 @@ impl App {
         if let Some(p) = pointer.filter(|_| hovering && !panning)
             && (drawing || self.ix.drag_move.is_some()) {
                 self.ix.snap = self.find_snap(p);
+                self.align(p);
             }
         let snapped = self.ix.snap.map(|s| s.0).unwrap_or(self.ix.cursor);
 
@@ -449,6 +488,17 @@ impl App {
                     painter.line_segment([s - vec2(0.0, 3.0), s + vec2(0.0, 3.0)], st);
                 }
                 SnapKind::Grid => {
+                    painter.circle_filled(s, 2.5, theme::WARN);
+                }
+                SnapKind::Align => {
+                    // Dotted guides back to the point(s) it lines up with.
+                    for r in &self.ix.align_refs {
+                        let rs = view.w2s(*r);
+                        if (r.x - kind_pos.x).abs() < 1e-9 || (r.y - kind_pos.y).abs() < 1e-9 {
+                            painter.add(Shape::dashed_line(&[rs, s], Stroke::new(1.0, theme::WARN.gamma_multiply(0.8)), 2.0, 4.0));
+                            painter.circle_stroke(rs, 3.5, Stroke::new(1.0, theme::WARN));
+                        }
+                    }
                     painter.circle_filled(s, 2.5, theme::WARN);
                 }
             }
@@ -962,11 +1012,18 @@ impl App {
 
     fn draw_preview(&self, p: &egui::Painter, cur: V2) {
         let v = &self.view;
-        if self.tool == Tool::Trim
-            && let Some(c) = self.trim_preview_at(v.w2s(cur))
-        {
-            let pts = contour_screen(v, &c, None);
-            p.add(Shape::line(pts, Stroke::new(4.0, Color32::from_rgb(236, 112, 190))));
+        if self.tool == Tool::Trim {
+            if let Some(id) = self.sketch_edit {
+                // In a sketch: the piece of sketch curve that would go.
+                let raw = p.ctx().input(|i| i.pointer.hover_pos()).map(|h| v.s2w(h)).unwrap_or(cur);
+                if let Some(pts) = self.sketch_of(id).and_then(|s| s.trim_preview(raw, 8.0 / v.scale)) {
+                    let pts: Vec<Pos2> = pts.iter().map(|q| v.w2s(*q)).collect();
+                    p.add(Shape::line(pts, Stroke::new(4.0, Color32::from_rgb(236, 112, 190))));
+                }
+            } else if let Some(c) = self.trim_preview_at(v.w2s(cur)) {
+                let pts = contour_screen(v, &c, None);
+                p.add(Shape::line(pts, Stroke::new(4.0, Color32::from_rgb(236, 112, 190))));
+            }
         }
         let st = Stroke::new(1.5, theme::ACCENT);
         if let Some((a, b)) = self.ix.measure {
@@ -998,7 +1055,7 @@ impl App {
                 Prim::Polygon { r, .. } | Prim::Star { r_out: r, .. } => format!("R {}", u.fmt(*r)),
                 Prim::Slot { a, b, .. } => format!("L {}", u.fmt(a.dist(*b))),
                 Prim::Ellipse { rx, ry, .. } => format!("{} × {}", u.fmt(rx * 2.0), u.fmt(ry * 2.0)),
-                Prim::Arc { r, sweep, .. } => format!("R {}  {:.1}°", u.fmt(*r), sweep.to_degrees()),
+                Prim::Arc { r, sweep, .. } => format!("{}R {}  {:.1}°", if self.ix.tangent_arc { "Tangent arc · " } else { "" }, u.fmt(*r), sweep.to_degrees().abs()),
                 Prim::Text(_) | Prim::Sketch(_) => String::new(),
             };
             if self.inline_fields().is_empty() {
@@ -1027,6 +1084,10 @@ impl App {
         let o = &self.tool_opts;
         let cur = self.constrain(a, cur);
         Some(match self.tool {
+            Tool::Line if self.ix.tangent_arc => {
+                let t = self.chain_dir()?;
+                tangent_arc(a, t, cur).unwrap_or(Prim::Line { a, b: cur })
+            }
             Tool::Line => {
                 let iv = self.inline_values();
                 let d = cur - a;
@@ -1113,6 +1174,44 @@ impl App {
         let step = 15f64.to_radians();
         let ang = (d.angle() / step).round() * step;
         a + V2::from_angle(ang) * d.len()
+    }
+
+    /// Remember real snap points, and line the cursor up level/plumb with the last two of them
+    /// when it isn't on a snap point itself.
+    fn align(&mut self, screen: Pos2) {
+        match self.ix.snap {
+            Some((q, SnapKind::End | SnapKind::Mid | SnapKind::Center)) => {
+                if !self.ix.align_refs.iter().any(|r| r.near(q, 1e-9)) {
+                    self.ix.align_refs.push(q);
+                    if self.ix.align_refs.len() > 2 {
+                        self.ix.align_refs.remove(0);
+                    }
+                }
+            }
+            snap => {
+                if !self.snap_points || self.ix.align_refs.is_empty() {
+                    return;
+                }
+                let v = &self.view;
+                let raw = v.s2w(screen);
+                let base = snap.map(|s| s.0).unwrap_or(raw);
+                let px = 7.0 / v.scale;
+                let mut q = base;
+                let mut hit = false;
+                // Nearest reference in x and in y (they can come from different points).
+                if let Some(r) = self.ix.align_refs.iter().filter(|r| (r.x - raw.x).abs() < px).min_by(|a, b| (a.x - raw.x).abs().partial_cmp(&(b.x - raw.x).abs()).unwrap()) {
+                    q.x = r.x;
+                    hit = true;
+                }
+                if let Some(r) = self.ix.align_refs.iter().filter(|r| (r.y - raw.y).abs() < px).min_by(|a, b| (a.y - raw.y).abs().partial_cmp(&(b.y - raw.y).abs()).unwrap()) {
+                    q.y = r.y;
+                    hit = true;
+                }
+                if hit {
+                    self.ix.snap = Some((q, SnapKind::Align));
+                }
+            }
+        }
     }
 
     fn find_snap(&self, screen: Pos2) -> Option<(V2, SnapKind)> {
@@ -1437,6 +1536,29 @@ impl App {
     }
 
     fn draw_input(&mut self, ui: &egui::Ui, resp: &egui::Response, cur: V2) {
+        // Rest on the line chain's end for a moment to switch line ⇄ tangent arc (SolidCraft).
+        if self.tool == Tool::Line
+            && self.sketch_edit.is_some()
+            && self.ix.pts.len() == 1
+            && self.ix.chain_last.is_some()
+            && let Some(hp) = ui.input(|i| i.pointer.hover_pos())
+        {
+            let end = self.view.w2s(self.ix.pts[0]);
+            let d = hp.distance(end);
+            let now = ui.input(|i| i.time);
+            if d > 20.0 {
+                self.ix.dwell = (true, None);
+            } else if d < 8.0 && self.ix.dwell.0 {
+                match self.ix.dwell.1 {
+                    None => self.ix.dwell.1 = Some(now),
+                    Some(t0) if now - t0 > 0.35 => {
+                        self.toggle_tangent_arc();
+                        self.ix.dwell = (false, None);
+                    }
+                    Some(_) => ui.ctx().request_repaint_after(std::time::Duration::from_millis(60)),
+                }
+            }
+        }
         let finish_keys = ui.input(|i| i.key_pressed(egui::Key::Enter));
         let right = resp.clicked_by(egui::PointerButton::Secondary);
         let dbl = resp.double_clicked();
@@ -1447,7 +1569,22 @@ impl App {
                 if clicked
                     && let Some(p) = ui.input(|i| i.pointer.hover_pos())
                 {
-                    self.trim_at(p);
+                    if self.sketch_edit.is_some() {
+                        let w = self.view.s2w(p);
+                        let tol = 8.0 / self.view.scale;
+                        self.checkpoint();
+                        let mut res = Err(String::new());
+                        self.with_sketch(None, |s| res = s.trim_at(w, tol));
+                        match res {
+                            Ok(m) => self.status(m),
+                            Err(e) => {
+                                self.do_undo();
+                                self.status(e);
+                            }
+                        }
+                    } else {
+                        self.trim_at(p);
+                    }
                 }
             }
             Tool::StartPoint => {
@@ -1555,6 +1692,7 @@ impl App {
         }
         if right && self.tool != Tool::Polyline {
             self.ix.pts.clear();
+            self.end_chain();
         }
     }
 
@@ -1641,6 +1779,7 @@ impl App {
             return &[];
         }
         match self.tool {
+            Tool::Line if self.ix.tangent_arc => &[],
             Tool::Line => &["Length", "Angle °"],
             Tool::Rect => &["Width", "Height"],
             Tool::Circle => &["Ø"],
@@ -1672,7 +1811,15 @@ impl App {
         let tool = self.tool;
         let vals = self.inline_values();
         self.ix.pending_dims = Some((tool, vals));
-        let end = if let Prim::Line { b, .. } = prim { Some(b) } else { None };
+        let end = match prim {
+            Prim::Line { b, .. } => Some(b),
+            Prim::Arc { c, r, start, sweep } if tool == Tool::Line => Some(c + V2::from_angle(start + sweep) * r),
+            _ => None,
+        };
+        if tool == Tool::Line && self.sketch_edit.is_some() && self.ix.pts.len() == 1 {
+            // Joined to the previous piece: an arc is tangent to it.
+            self.ix.pending_tangent = if matches!(prim, Prim::Arc { .. }) { self.ix.chain_last } else { None };
+        }
         let cs = prim.build(None);
         self.add_shape(cs, Some(prim));
         self.ix.inline = Default::default();
@@ -1683,7 +1830,56 @@ impl App {
             && self.sketch_edit.is_some()
             && let Some(b) = end
         {
-            self.ix.pts = vec![b];
+            // Continue from where the solver actually put the end (H/V and tangency can nudge it),
+            // so the next piece shares that point.
+            let solved = self.sketch_edit.and_then(|id| self.sketch_of(id)).and_then(|s| {
+                let ci = self.ix.chain_last?;
+                s.curves.get(ci)?.points().into_iter().filter(|&p| !matches!(s.curves[ci], Curve::Arc { c, .. } if c == p)).map(|p| s.points[p].p).min_by(|x, y| x.dist(b).partial_cmp(&y.dist(b)).unwrap())
+            });
+            self.ix.pts = vec![solved.unwrap_or(b)];
+            // The rest gesture needs the pointer to leave the new end first.
+            self.ix.dwell = (false, None);
+        } else {
+            self.end_chain();
+        }
+    }
+
+    /// Stop a line chain (right-click, Esc, tool change).
+    pub fn end_chain(&mut self) {
+        self.ix.chain_last = None;
+        self.ix.tangent_arc = false;
+        self.ix.dwell = (false, None);
+        self.ix.pending_tangent = None;
+    }
+
+    /// Direction of travel at the end of the line chain (for a tangent arc).
+    pub fn chain_dir(&self) -> Option<V2> {
+        let id = self.sketch_edit?;
+        let s = self.sketch_of(id)?;
+        let ci = self.ix.chain_last?;
+        let end = *self.ix.pts.first()?;
+        let pt = |i: usize| s.points[i].p;
+        match *s.curves.get(ci)? {
+            Curve::Line { a, b } => {
+                let (pa, pb) = (pt(a), pt(b));
+                let d = if pb.dist(end) < pa.dist(end) { pb - pa } else { pa - pb };
+                (d.len() > 1e-9).then(|| d.norm())
+            }
+            Curve::Arc { c, a, b } => {
+                let (pc, pa, pb) = (pt(c), pt(a), pt(b));
+                // Counter-clockwise arc: leaving b goes CCW; leaving a means it was drawn the other way.
+                Some(if pb.dist(end) <= pa.dist(end) { (pb - pc).norm().perp() } else { -(pa - pc).norm().perp() })
+            }
+            Curve::Circle { .. } => None,
+        }
+    }
+
+    /// Toggle line / tangent arc in a sketch line chain.
+    pub fn toggle_tangent_arc(&mut self) {
+        if self.tool == Tool::Line && self.sketch_edit.is_some() && self.ix.pts.len() == 1 && self.chain_dir().is_some() {
+            self.ix.tangent_arc = !self.ix.tangent_arc;
+            self.ix.inline = Default::default();
+            self.status(if self.ix.tangent_arc { "Tangent arc: click where it ends (A or rest on the end point for lines)".into() } else { "Line".into() });
         }
     }
 
@@ -1701,7 +1897,8 @@ impl App {
             let f = self.ix.inline_focus.min(n - 1);
             match ev {
                 Event::Text(t) => {
-                    let starts = t.chars().all(|c| c.is_ascii_digit() || c == '.' || c == '-');
+                    // A value starts with a digit, '.' or '-'; after that anything goes (1-1/2, 25mm).
+                    let starts = t.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '.' || c == '-');
                     if !self.ix.inline[f].is_empty() || starts {
                         self.ix.inline[f].push_str(&t);
                         used = true;
@@ -1797,5 +1994,30 @@ impl App {
         let layer = self.active_layer();
         let id = self.doc.add_entity(layer, contours, prim);
         self.sel = vec![id];
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tangent_arc_turns_the_right_way() {
+        // Heading +x from the origin: ending up-right is a left (CCW) quarter turn about (0, 10).
+        let Some(Prim::Arc { c, r, sweep, .. }) = tangent_arc(V2::ZERO, v2(1.0, 0.0), v2(10.0, 10.0)) else { panic!() };
+        assert!(c.near(v2(0.0, 10.0), 1e-9) && (r - 10.0).abs() < 1e-9 && (sweep - PI / 2.0).abs() < 1e-9);
+        // Ending down-right is a right (CW) quarter turn about (0, -10).
+        let Some(Prim::Arc { c, sweep, .. }) = tangent_arc(V2::ZERO, v2(1.0, 0.0), v2(10.0, -10.0)) else { panic!() };
+        assert!(c.near(v2(0.0, -10.0), 1e-9) && (sweep + PI / 2.0).abs() < 1e-9);
+        // Straight ahead: no arc.
+        assert!(tangent_arc(V2::ZERO, v2(1.0, 0.0), v2(10.0, 0.0)).is_none());
+        // The arc starts exactly where the chain ended, heading the same way.
+        let Some(Prim::Arc { c, r, start, sweep }) = tangent_arc(v2(5.0, 5.0), v2(0.0, 1.0), v2(-3.0, 9.0)) else { panic!() };
+        let p0 = c + V2::from_angle(start) * r;
+        assert!(p0.near(v2(5.0, 5.0), 1e-9));
+        let dir = V2::from_angle(start).perp() * sweep.signum();
+        assert!(dir.near(v2(0.0, 1.0), 1e-9), "{dir:?}");
+        let p1 = c + V2::from_angle(start + sweep) * r;
+        assert!(p1.near(v2(-3.0, 9.0), 1e-9));
     }
 }

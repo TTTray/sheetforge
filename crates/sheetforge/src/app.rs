@@ -503,6 +503,7 @@ impl App {
         doc.sheet = self.doc.sheet.clone();
         doc.operations.push(self.doc.operations.first().cloned().unwrap_or_default());
         doc.upgrade();
+        self.ix.align_refs.clear();
         self.checkpoint();
         self.doc = doc;
         self.saved_doc = self.doc.clone();
@@ -1212,11 +1213,15 @@ impl App {
             self.delete_selection();
         }
         if pressed(Key::Escape) && !self.node_mode() {
+            // One Esc does one thing: here it's eaten so the sketch doesn't also close this frame.
+            ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+            self.ix.align_refs.clear();
             if !self.ix.pts.is_empty() || self.ix.measure.is_some() {
                 self.ix.pts.clear();
                 self.ix.measure = None;
+                self.end_chain();
             } else if self.tool != Tool::Select {
-                self.tool = Tool::Select;
+                self.set_tool(Tool::Select);
             } else {
                 self.sel.clear();
             }
@@ -1229,6 +1234,15 @@ impl App {
             }
             if pressed(Key::O) {
                 self.sketch_op("offset");
+                return;
+            }
+            if pressed(Key::A) && self.tool == Tool::Line && self.ix.pts.len() == 1 && self.ix.chain_last.is_some() {
+                self.toggle_tangent_arc();
+                return;
+            }
+            if pressed(Key::T) && self.node.sel.is_empty() {
+                // T = trim in a sketch (SolidCraft); with a selection it's Tangent below.
+                self.set_tool(Tool::Trim);
                 return;
             }
             if !self.node.sel.is_empty() {
@@ -1306,6 +1320,9 @@ impl App {
         self.tool = t;
         self.ix.pts.clear();
         self.ix.measure = None;
+        self.ix.inline = Default::default();
+        self.ix.inline_focus = 0;
+        self.end_chain();
         self.tool_opts.exact_a = 0.0;
         self.tool_opts.exact_b = 0.0;
         if t != Tool::Select && t != Tool::Pan {

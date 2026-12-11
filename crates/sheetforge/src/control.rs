@@ -206,6 +206,24 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             }
             Ok(json!({"editing": app.sketch_edit, "status": app.status_msg.0}))
         }
+        "w2s" => {
+            // Screen position (logical px) of drawing points in doc units: {"points": [[x, y], …]}.
+            let u = app.doc.units;
+            let pts: Vec<Value> = p
+                .get("points")
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|q| Some((q.get(0)?.as_f64()?, q.get(1)?.as_f64()?)))
+                        .map(|(x, y)| {
+                            let s = app.view.w2s(sheetforge_core::geom::v2(u.to_mm(x), u.to_mm(y)));
+                            json!([s.x, s.y])
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            Ok(json!({"screen": pts}))
+        }
         "zoom_fit" => {
             app.zoom_extents();
             Ok(json!({"ok": true}))
@@ -248,6 +266,9 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             let fonts = app.fonts.clone();
             let api = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), config_dir: Some(crate::app::config_dir()), machines: &app.lib.machines, posts: &app.lib.posts, tools: &app.lib.tools };
             let r = sheetforge_core::api::execute(&mut app.doc, &api, method, p);
+            if matches!(method, "new_document" | "open_project") {
+                app.ix.align_refs.clear();
+            }
             if matches!(method, "leftover" | "use_remnant") {
                 // The library file changed under us.
                 app.lib.remnants = sheetforge_core::library::load_remnants(&crate::app::config_dir());

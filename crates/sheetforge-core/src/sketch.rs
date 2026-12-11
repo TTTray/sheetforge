@@ -638,6 +638,266 @@ impl Sketch {
         }
     }
 
+    /// A curve as plain segments (a circle is two half arcs), for intersecting.
+    pub fn curve_segs(&self, ci: usize) -> Vec<crate::geom::Seg> {
+        use crate::geom::Seg;
+        let pt = |i: usize| self.points[i].p;
+        match self.curves[ci] {
+            Curve::Line { a, b } => vec![Seg::Line { a: pt(a), b: pt(b) }],
+            Curve::Arc { c, a, b } => {
+                let (pc, pa, pb) = (pt(c), pt(a), pt(b));
+                let start = (pa - pc).angle();
+                let mut sweep = (pb - pc).angle() - start;
+                while sweep <= 1e-9 {
+                    sweep += TAU;
+                }
+                vec![Seg::Arc { a: pa, b: pb, c: pc, r: pa.dist(pc), start, sweep }]
+            }
+            Curve::Circle { c, r } => {
+                let pc = pt(c);
+                vec![
+                    Seg::Arc { a: pc + v2(r, 0.0), b: pc - v2(r, 0.0), c: pc, r, start: 0.0, sweep: PI },
+                    Seg::Arc { a: pc - v2(r, 0.0), b: pc + v2(r, 0.0), c: pc, r, start: PI, sweep: PI },
+                ]
+            }
+        }
+    }
+
+    /// Where `q` sits along curve `ci`, 0..1 (lines: from a; arcs: CCW from a; circles: angle / 2π).
+    fn curve_param(&self, ci: usize, q: V2) -> f64 {
+        let pt = |i: usize| self.points[i].p;
+        match self.curves[ci] {
+            Curve::Line { a, b } => {
+                let d = pt(b) - pt(a);
+                d.dot(q - pt(a)) / d.dot(d).max(1e-18)
+            }
+            Curve::Arc { c, a, b } => {
+                let (pc, pa, pb) = (pt(c), pt(a), pt(b));
+                let start = (pa - pc).angle();
+                let mut sweep = (pb - pc).angle() - start;
+                while sweep <= 1e-9 {
+                    sweep += TAU;
+                }
+                let ang = ((q - pc).angle() - start).rem_euclid(TAU);
+                if ang <= sweep + 1e-12 {
+                    ang / sweep
+                } else if ang - sweep < TAU - ang {
+                    // Past the end: beyond 1.
+                    1.0 + (ang - sweep) / sweep
+                } else {
+                    // Before the start: below 0.
+                    -(TAU - ang) / sweep
+                }
+            }
+            Curve::Circle { c, .. } => ((q - pt(c)).angle().rem_euclid(TAU)) / TAU,
+        }
+    }
+
+    /// Distance from `w` to curve `ci`.
+    pub fn curve_distance(&self, ci: usize, w: V2) -> f64 {
+        self.curve_segs(ci).iter().map(|s| s.closest(w).1).fold(f64::INFINITY, f64::min)
+    }
+
+    /// Where a curve can be cut: crossings with other curves and other curves' end points lying on
+    /// it. (param, position, existing point to reuse, curve that crosses here).
+    fn cut_points(&self, ci: usize) -> Vec<(f64, V2, Option<usize>, Option<usize>)> {
+        let mine = self.curve_segs(ci);
+        let own: Vec<usize> = self.curves[ci].points();
+        let mut out: Vec<(f64, V2, Option<usize>, Option<usize>)> = vec![];
+        let tol = 1e-6 * self.points.iter().map(|p| p.p.x.abs().max(p.p.y.abs())).fold(1.0, f64::max);
+        for oj in 0..self.curves.len() {
+            if oj == ci {
+                continue;
+            }
+            // End points of the other curve lying on this one (T-junctions, corners).
+            for &pi in self.curves[oj].points().iter() {
+                if matches!(self.curves[oj], Curve::Arc { c, .. } | Curve::Circle { c, .. } if c == pi) {
+                    continue;
+                }
+                if own.contains(&pi) {
+                    continue;
+                }
+                let q = self.points[pi].p;
+                if self.curve_distance(ci, q) < tol.max(1e-6) {
+                    out.push((self.curve_param(ci, q), q, Some(pi), None));
+                }
+            }
+            for sa in &mine {
+                for sb in self.curve_segs(oj) {
+                    for (ta, _) in crate::geom::seg_intersections(sa, &sb) {
+                        let q = sa.at(ta);
+                        if out.iter().any(|o| o.1.near(q, tol.max(1e-6))) {
+                            continue;
+                        }
+                        out.push((self.curve_param(ci, q), q, None, Some(oj)));
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// The piece of curve `ci` that a trim at `w` would remove, as points for a preview.
+    pub fn trim_preview(&self, w: V2, tol: f64) -> Option<Vec<V2>> {
+        let (ci, lo, hi) = self.trim_span(w, tol)?;
+        let segs = self.curve_segs(ci);
+        let mut pts = vec![];
+        let n = 48;
+        match self.curves[ci] {
+            Curve::Circle { c, r } => {
+                let pc = self.points[c].p;
+                let (a0, mut a1) = (lo * TAU, hi * TAU);
+                if a1 <= a0 {
+                    a1 += TAU;
+                }
+                for k in 0..=n {
+                    pts.push(pc + V2::from_angle(a0 + (a1 - a0) * k as f64 / n as f64) * r);
+                }
+            }
+            _ => {
+                let s = segs[0];
+                for k in 0..=n {
+                    pts.push(s.at(lo + (hi - lo) * k as f64 / n as f64));
+                }
+            }
+        }
+        Some(pts)
+    }
+
+    /// Which curve a click at `w` trims, and the removed span (lo, hi) in its parameter.
+    fn trim_span(&self, w: V2, tol: f64) -> Option<(usize, f64, f64)> {
+        let ci = (0..self.curves.len()).map(|i| (i, self.curve_distance(i, w))).filter(|x| x.1 <= tol).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())?.0;
+        let tc = self.curve_param(ci, w);
+        let mut ts: Vec<f64> = self.cut_points(ci).into_iter().map(|c| c.0).collect();
+        ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let eps = 1e-7;
+        if let Curve::Circle { .. } = self.curves[ci] {
+            if ts.is_empty() {
+                return Some((ci, 0.0, 1.0));
+            }
+            let lo = ts.iter().copied().filter(|t| *t < tc).fold(f64::NAN, f64::max);
+            let lo = if lo.is_nan() { *ts.last().unwrap() } else { lo };
+            let hi = ts.iter().copied().find(|t| *t > tc).unwrap_or(ts[0]);
+            return Some((ci, lo, hi));
+        }
+        let lo = ts.iter().copied().filter(|t| *t > eps && *t < tc).fold(0.0, f64::max);
+        let hi = ts.iter().copied().filter(|t| *t < 1.0 - eps && *t > tc).fold(1.0, f64::min);
+        Some((ci, lo, hi))
+    }
+
+    /// Trim the piece of a curve under `w`: it's cut back to the nearest crossing (or end of
+    /// another curve) on either side. New ends stay attached to what crossed them.
+    pub fn trim_at(&mut self, w: V2, tol: f64) -> Result<String, String> {
+        let (ci, lo, hi) = self.trim_span(w, tol).ok_or("click on a sketch curve")?;
+        let cuts = self.cut_points(ci);
+        let eps = 1e-7;
+        // The point at parameter t: reuse an existing end point there, or make one and tie it to
+        // the curve that crosses it.
+        let mut new_pts: Vec<usize> = vec![];
+        let mut point_at = |s: &mut Sketch, t: f64| -> usize {
+            let c = cuts.iter().min_by(|a, b| (a.0 - t).abs().partial_cmp(&(b.0 - t).abs()).unwrap()).copied();
+            match c {
+                Some((_, _, Some(pi), _)) => pi,
+                Some((_, q, None, cutter)) => {
+                    let pi = s.add_point(q);
+                    if let Some(oc) = cutter {
+                        s.constraints.push(Constraint::PointOnCurve(pi, oc));
+                    }
+                    new_pts.push(pi);
+                    pi
+                }
+                None => unreachable!(),
+            }
+        };
+        let old_pts = self.curves[ci].points();
+        let full = matches!(self.curves[ci], Curve::Circle { .. }) && cuts.len() < 2 || !matches!(self.curves[ci], Curve::Circle { .. }) && lo <= eps && hi >= 1.0 - eps;
+        let msg;
+        if full {
+            if matches!(self.curves[ci], Curve::Circle { .. }) && cuts.len() == 1 {
+                return Err("a circle needs two crossings to trim a piece out".into());
+            }
+            self.remove_curve(ci);
+            msg = "Removed the curve (nothing crosses it there)".to_string();
+        } else {
+            // Constraints that would fight the shorter curve go; H/V stay.
+            self.constraints.retain(|k| !matches!(k, Constraint::Length(c, _) | Constraint::Equal(c, _) | Constraint::Midpoint(_, c) if *c == ci) && !matches!(k, Constraint::Equal(_, c) if *c == ci));
+            match self.curves[ci] {
+                Curve::Line { a, b } => {
+                    if lo <= eps {
+                        let ph = point_at(self, hi);
+                        self.curves[ci] = Curve::Line { a: ph, b };
+                    } else if hi >= 1.0 - eps {
+                        let pl = point_at(self, lo);
+                        self.curves[ci] = Curve::Line { a, b: pl };
+                    } else {
+                        let pl = point_at(self, lo);
+                        let ph = point_at(self, hi);
+                        self.curves[ci] = Curve::Line { a, b: pl };
+                        self.curves.push(Curve::Line { a: ph, b });
+                        let n = self.curves.len() - 1;
+                        let copies: Vec<Constraint> = self
+                            .constraints
+                            .iter()
+                            .filter_map(|k| match *k {
+                                Constraint::Horizontal(c) if c == ci => Some(Constraint::Horizontal(n)),
+                                Constraint::Vertical(c) if c == ci => Some(Constraint::Vertical(n)),
+                                _ => None,
+                            })
+                            .collect();
+                        self.constraints.extend(copies);
+                        // Keep the two halves on one line.
+                        self.constraints.push(Constraint::PointOnCurve(ph, ci));
+                        self.constraints.push(Constraint::PointOnCurve(b, ci));
+                        if self.construction.contains(&ci) {
+                            self.construction.push(n);
+                        }
+                    }
+                }
+                Curve::Arc { c, a, b } => {
+                    if lo <= eps {
+                        let ph = point_at(self, hi);
+                        self.curves[ci] = Curve::Arc { c, a: ph, b };
+                    } else if hi >= 1.0 - eps {
+                        let pl = point_at(self, lo);
+                        self.curves[ci] = Curve::Arc { c, a, b: pl };
+                    } else {
+                        let pl = point_at(self, lo);
+                        let ph = point_at(self, hi);
+                        self.curves[ci] = Curve::Arc { c, a, b: pl };
+                        self.curves.push(Curve::Arc { c, a: ph, b });
+                        let n = self.curves.len() - 1;
+                        if self.construction.contains(&ci) {
+                            self.construction.push(n);
+                        }
+                    }
+                }
+                Curve::Circle { c, .. } => {
+                    // What's left runs counter-clockwise from the far cut round to the near one.
+                    let ph = point_at(self, hi);
+                    let pl = point_at(self, lo);
+                    self.curves[ci] = Curve::Arc { c, a: ph, b: pl };
+                }
+            }
+            // Tangency only makes sense while the curves still meet.
+            let keep: Vec<bool> = self.constraints.iter().map(|k| match *k {
+                Constraint::Tangent(x, y) if x == ci || y == ci => self.shared(x, y).is_some(),
+                _ => true,
+            }).collect();
+            let mut it = keep.iter();
+            self.constraints.retain(|_| *it.next().unwrap());
+            msg = "Trimmed".to_string();
+        }
+        // Ends that nothing uses any more go away.
+        let mut dead: Vec<usize> = old_pts.into_iter().filter(|&p| p < self.points.len() && !self.curves.iter().any(|c| c.points().contains(&p))).collect();
+        dead.sort_unstable_by(|a, b| b.cmp(a));
+        dead.dedup();
+        for p in dead {
+            self.remove_point(p);
+        }
+        self.solve(None);
+        Ok(msg)
+    }
+
     /// Add freshly drawn contours: like `append_contours`, but lines drawn within a few degrees of
     /// level or plumb get a Horizontal/Vertical constraint (and are straightened by the solve).
     pub fn append_drawn(&mut self, cs: &[Contour], tol: f64, snap_deg: f64) -> Vec<usize> {
@@ -1320,5 +1580,59 @@ mod dof_tests {
         assert!(s.solve(None).converged);
         let bb = s.contours().iter().fold(crate::geom::BBox::EMPTY, |b, c| b.union(&c.bbox()));
         assert!((bb.max.x / i - 15.0).abs() < 1e-3 && (bb.min.x / i - 1.0).abs() < 1e-3, "{bb:?}");
+    }
+
+    #[test]
+    fn trim_notch_out_of_a_rectangle() {
+        // 100 × 50 rectangle with a circle (r 10) across the middle of its top side.
+        let mut s = Sketch::from_contours(&[Contour::rect(v2(0.0, 0.0), v2(100.0, 50.0))]);
+        let circ = s.add_circle(v2(50.0, 50.0), 10.0, 1e-6);
+        let _ = circ;
+        // Trim the piece of the top side inside the circle, then the upper half of the circle.
+        s.trim_at(v2(50.0, 50.0), 1.0).unwrap();
+        s.trim_at(v2(50.0, 60.0), 1.0).unwrap();
+        let r = s.solve(None);
+        assert!(r.converged, "{r:?}");
+        // One closed outline with a semicircular notch: area = rect - half circle.
+        let cs = s.contours();
+        let closed: Vec<&Contour> = cs.iter().filter(|c| c.closed).collect();
+        assert_eq!(closed.len(), 1, "{:?}", cs.iter().map(|c| (c.closed, c.area())).collect::<Vec<_>>());
+        let want = 100.0 * 50.0 - PI * 100.0 / 2.0;
+        assert!((closed[0].area().abs() - want).abs() < 0.5, "{} vs {want}", closed[0].area().abs());
+        // Nothing moved.
+        assert!(s.points.iter().any(|p| p.p.near(v2(40.0, 50.0), 1e-6)));
+        assert!(s.points.iter().any(|p| p.p.near(v2(60.0, 50.0), 1e-6)));
+    }
+
+    #[test]
+    fn trim_line_ends_and_lone_curves() {
+        // A plus sign: trim one arm back to the crossing.
+        let mut s = Sketch::default();
+        let h = s.add_line(v2(-50.0, 0.0), v2(50.0, 0.0), 1e-6);
+        s.add_line(v2(0.0, -50.0), v2(0.0, 50.0), 1e-6);
+        s.constraints.push(Constraint::Horizontal(h));
+        s.trim_at(v2(30.0, 0.0), 1.0).unwrap();
+        let Curve::Line { a, b } = s.curves[h] else { panic!() };
+        let (pa, pb) = (s.points[a].p, s.points[b].p);
+        assert!(pa.near(v2(-50.0, 0.0), 1e-6) && pb.near(v2(0.0, 0.0), 1e-6), "{pa:?} {pb:?}");
+        assert!(s.solve(None).converged);
+        // A line crossing nothing is removed entirely.
+        let lone = s.add_line(v2(200.0, 200.0), v2(300.0, 200.0), 1e-6);
+        let n = s.curves.len();
+        s.trim_at(v2(250.0, 200.0), 1.0).unwrap();
+        assert_eq!(s.curves.len(), n - 1);
+        let _ = lone;
+        // Trimming the middle of a line crossed twice splits it in two.
+        let mut s = Sketch::default();
+        let l = s.add_line(v2(0.0, 0.0), v2(100.0, 0.0), 1e-6);
+        s.add_line(v2(30.0, -10.0), v2(30.0, 10.0), 1e-6);
+        s.add_line(v2(70.0, -10.0), v2(70.0, 10.0), 1e-6);
+        s.trim_at(v2(50.0, 0.0), 1.0).unwrap();
+        assert_eq!(s.curves.iter().filter(|c| matches!(c, Curve::Line { .. })).count(), 4);
+        let Curve::Line { b, .. } = s.curves[l] else { panic!() };
+        assert!(s.points[b].p.near(v2(30.0, 0.0), 1e-6));
+        assert!(s.solve(None).converged);
+        let pv = s.trim_preview(v2(50.0, 0.0), 1.0);
+        assert!(pv.is_none(), "the gap is empty now");
     }
 }

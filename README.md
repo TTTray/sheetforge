@@ -61,7 +61,7 @@
 ### Draw and edit
 - Line, polyline, rectangle, circle, arc, polygon, star, slot, ellipse, and **text in any system font**, including text bent around an arc.
 - **Points mode** (Torchmate-style): drag points, bend segments into arcs, add or delete points, and fillet or chamfer single corners.
-- **Constraint sketches** (Fusion-style): H/V, parallel, perpendicular, tangent, equal, coincident, midpoint, symmetric and fix constraints, plus driving dimensions you can type as `1-1/2` or `25mm`. Sketches also do **fillet**, **mirror** and **offset**, and show a live degrees-of-freedom count. SolidCraft-style drawing: **type sizes in boxes at the cursor** (Tab, Enter) and they become dimensions, lines chain, **D** dimensions and types the value, profiles are shaded and the sketch turns white when fully constrained.
+- **Constraint sketches** (Fusion-style): H/V, parallel, perpendicular, tangent, equal, coincident, midpoint, symmetric and fix constraints, plus driving dimensions you can type as `1-1/2` or `25mm`. Sketches also do **fillet**, **mirror** and **offset**, and show a live degrees-of-freedom count. SolidCraft-style drawing: **type sizes in boxes at the cursor** (Tab, Enter) and they become dimensions, lines chain (with **tangent arcs** on A or by resting on the end), **trim** pieces back to crossings, **alignment guides** from end/mid/centre points, **D** dimensions and types the value, profiles are shaded and the sketch turns white when fully constrained.
 - Trim, join, booleans, offset, weld, arrays, **pattern fill** (grilles), **bridges**, **backing plates** and simplify.
 - **Make**: parametric flanges, gussets, brackets, involute gears, sprockets, signs, mandalas, bolt circles and kerf test coupons.
 - **Scripting**: a built-in Rhai console for generative art.
@@ -142,7 +142,7 @@ Try asking:
 
 ## Thanks
 
-The sketching workflow (value boxes at the cursor, chained lines, D to dimension, white when fully constrained) follows [SolidCraft](https://github.com/tangency-labs/solidcraft), an open-source parametric CAD app.
+The sketching workflow (value boxes at the cursor, chained lines and tangent arcs, sketch trim, alignment guides, D to dimension, white when fully constrained) follows [SolidCraft](https://github.com/tangency-labs/solidcraft), an open-source parametric CAD app.
 
 ## License
 
