@@ -206,6 +206,50 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             }
             Ok(json!({"editing": app.sketch_edit, "status": app.status_msg.0}))
         }
+        "maker" => {
+            // Open a maker window and optionally change its settings: window = sign | monogram | stack | text_on_curve | none.
+            fn merge<T: serde::Serialize + serde::de::DeserializeOwned>(cur: &mut T, patch: Option<&Value>) -> Result<(), String> {
+                let Some(Value::Object(patch)) = patch else { return Ok(()) };
+                let mut v = serde_json::to_value(&*cur).map_err(|e| e.to_string())?;
+                if let Value::Object(m) = &mut v {
+                    for (k, x) in patch {
+                        m.insert(k.clone(), x.clone());
+                    }
+                }
+                *cur = serde_json::from_value(v).map_err(|e| e.to_string())?;
+                Ok(())
+            }
+            app.ensure_fonts();
+            let opts = p.get("opts");
+            let m = &mut app.makers;
+            let r = match p.get("window").and_then(|v| v.as_str()).unwrap_or("") {
+                "sign" => {
+                    m.sign_open = true;
+                    m.sign.as_mut().map_or(Ok(()), |o| merge(o, opts))
+                }
+                "monogram" => {
+                    m.mono_open = true;
+                    m.mono.as_mut().map_or(Ok(()), |o| merge(o, opts))
+                }
+                "stack" => {
+                    m.stack_open = true;
+                    merge(&mut m.stack, opts)
+                }
+                "text_on_curve" => {
+                    m.path_open = true;
+                    m.path_text.as_mut().map_or(Ok(()), |o| merge(o, opts))
+                }
+                _ => {
+                    m.sign_open = false;
+                    m.mono_open = false;
+                    m.stack_open = false;
+                    m.path_open = false;
+                    Ok(())
+                }
+            };
+            app.makers.press = p.get("press").and_then(|v| v.as_bool()).unwrap_or(false);
+            r.map(|_| json!({"ok": true, "note": "settings apply once the window has opened (one frame)"}))
+        }
         "ribbon" => {
             use crate::app::Ribbon;
             let r = match p.get("tab").and_then(|v| v.as_str()).unwrap_or("").to_lowercase().as_str() {

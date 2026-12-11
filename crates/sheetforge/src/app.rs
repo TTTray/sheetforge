@@ -124,6 +124,8 @@ pub struct App {
     pub gcode_preview: Option<GcodePreview>,
     pub clipboard: Vec<Entity>,
     pub dialogs: crate::dialogs::Dialogs,
+    /// Sign, monogram, stacked-layer and text-on-curve windows.
+    pub makers: crate::makers_ui::MakersState,
     pub time: f64,
     pub control: Option<crate::control::ControlServer>,
     /// Synthetic input from the control port, one batch of events per frame.
@@ -304,6 +306,7 @@ impl App {
             gcode_preview: None,
             clipboard: vec![],
             dialogs: Default::default(),
+            makers: Default::default(),
             time: 0.0,
             control,
             input_queue: Default::default(),
@@ -1617,13 +1620,25 @@ impl App {
                         self.dialogs.pattern_open = true;
                     }
                     group_sep(ui);
+                    if icons::big_button(ui, Icon::Text, "Sign", self.makers.sign_open, "Sign maker: one or two lines of text, cut out of a plate or as connected letters, with a border and mounting holes").clicked() {
+                        self.makers.sign_open = true;
+                    }
+                    if icons::big_button(ui, Icon::Circle, "Monogram", self.makers.mono_open, "Monogram maker: a big initial in a ring with a name banner").clicked() {
+                        self.makers.mono_open = true;
+                    }
+                    if icons::big_button(ui, Icon::Offset, "Stack", self.makers.stack_open, "Stacked layers: turn the selected art into 2-3 layers that bolt together with spacers").clicked() {
+                        self.makers.stack_open = true;
+                    }
+                    if icons::big_button(ui, Icon::Arc, "Text on curve", self.makers.path_open, "Put text along the selected line, arc, circle or outline").clicked() {
+                        self.makers.path_open = true;
+                    }
+                    group_sep(ui);
                     let gens = [
                         ("Flange", Icon::Circle),
                         ("Gusset", Icon::Polygon),
                         ("Bracket", Icon::Rect),
                         ("Gear", Icon::Gear),
                         ("Sprocket", Icon::Gear),
-                        ("Sign", Icon::Text),
                         ("Mandala", Icon::Star),
                         ("Bolt circle", Icon::Circle),
                         ("Kerf test", Icon::Measure),

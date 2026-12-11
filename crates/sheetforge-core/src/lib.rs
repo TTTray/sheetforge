@@ -10,6 +10,7 @@ pub mod generators;
 pub mod geom;
 pub mod import;
 pub mod library;
+pub mod makers;
 pub mod nest;
 pub mod post;
 pub mod raster;

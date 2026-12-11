@@ -621,3 +621,313 @@ mod tests {
         assert!(im.x > 600.0, "whole picture in mm for the preview: {im:?}");
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Straightening phone photos
+// ---------------------------------------------------------------------------------------------
+
+/// Solve the 3×3 homography taking `src[i]` to `dst[i]` (four point pairs).
+fn homography(src: &[V2; 4], dst: &[V2; 4]) -> Option<[f64; 9]> {
+    // h = [a b c d e f g h], with H33 = 1.
+    let mut m = [[0.0f64; 9]; 8];
+    for i in 0..4 {
+        let (x, y, u, v) = (src[i].x, src[i].y, dst[i].x, dst[i].y);
+        m[2 * i] = [x, y, 1.0, 0.0, 0.0, 0.0, -u * x, -u * y, u];
+        m[2 * i + 1] = [0.0, 0.0, 0.0, x, y, 1.0, -v * x, -v * y, v];
+    }
+    // Gaussian elimination with partial pivoting.
+    for col in 0..8 {
+        let piv = (col..8).max_by(|&a, &b| m[a][col].abs().partial_cmp(&m[b][col].abs()).unwrap())?;
+        if m[piv][col].abs() < 1e-12 {
+            return None;
+        }
+        m.swap(col, piv);
+        for r in 0..8 {
+            if r != col {
+                let f = m[r][col] / m[col][col];
+                for k in col..9 {
+                    m[r][k] -= f * m[col][k];
+                }
+            }
+        }
+    }
+    let mut h = [0.0; 9];
+    for i in 0..8 {
+        h[i] = m[i][8] / m[i][i];
+    }
+    h[8] = 1.0;
+    Some(h)
+}
+
+/// Pull the quadrilateral `corners` (picture pixels: top-left, top-right, bottom-right,
+/// bottom-left) out of a photo taken at an angle, as a flat `out_w` × `out_h` picture.
+pub fn warp_perspective(img: &image::RgbaImage, corners: [V2; 4], out_w: u32, out_h: u32) -> Result<image::RgbaImage, String> {
+    let (ow, oh) = (out_w.clamp(8, 8000), out_h.clamp(8, 8000));
+    let dst = [v2(0.0, 0.0), v2(ow as f64, 0.0), v2(ow as f64, oh as f64), v2(0.0, oh as f64)];
+    // Map output pixels back into the photo.
+    let h = homography(&dst, &corners).ok_or("those four corners don't make a usable shape")?;
+    let (iw, ih) = (img.width() as i64, img.height() as i64);
+    let px = |x: i64, y: i64| -> [f64; 4] {
+        let p = img.get_pixel(x.clamp(0, iw - 1) as u32, y.clamp(0, ih - 1) as u32).0;
+        [p[0] as f64, p[1] as f64, p[2] as f64, p[3] as f64]
+    };
+    let mut out = image::RgbaImage::new(ow, oh);
+    for oy in 0..oh {
+        for ox in 0..ow {
+            let (x, y) = (ox as f64 + 0.5, oy as f64 + 0.5);
+            let w = h[6] * x + h[7] * y + h[8];
+            let sx = (h[0] * x + h[1] * y + h[2]) / w - 0.5;
+            let sy = (h[3] * x + h[4] * y + h[5]) / w - 0.5;
+            let (x0, y0) = (sx.floor() as i64, sy.floor() as i64);
+            let (fx, fy) = (sx - x0 as f64, sy - y0 as f64);
+            let (a, b, c, d) = (px(x0, y0), px(x0 + 1, y0), px(x0, y0 + 1), px(x0 + 1, y0 + 1));
+            let mut o = [0u8; 4];
+            for k in 0..4 {
+                let top = a[k] + (b[k] - a[k]) * fx;
+                let bot = c[k] + (d[k] - c[k]) * fx;
+                o[k] = (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8;
+            }
+            out.put_pixel(ox, oy, image::Rgba(o));
+        }
+    }
+    Ok(out)
+}
+
+/// Output size for a straightened picture: keeps the photo's resolution along the longer
+/// measured edge and the paper's true proportions. `paper` is (width, height) in any unit.
+pub fn straightened_size(corners: &[V2; 4], paper: (f64, f64)) -> (u32, u32) {
+    let top = corners[0].dist(corners[1]);
+    let bottom = corners[3].dist(corners[2]);
+    let left = corners[0].dist(corners[3]);
+    let right = corners[1].dist(corners[2]);
+    let (pw, ph) = paper;
+    // Pixels per paper unit, from whichever direction has more of them.
+    let ppu = (top.max(bottom) / pw).max(left.max(right) / ph).clamp(0.5, 1e4);
+    let w = (pw * ppu).round().clamp(8.0, 6000.0);
+    let h = (ph * ppu).round().clamp(8.0, 6000.0);
+    (w as u32, h as u32)
+}
+
+/// True width/height of the rectangle photographed as `corners` (TL, TR, BR, BL, picture
+/// pixels), allowing for perspective (Zhang & He's whiteboard method: principal point at the
+/// picture centre, square pixels). Falls back to edge lengths when the photo is square-on.
+pub fn estimate_aspect(corners: &[V2; 4], img_w: u32, img_h: u32) -> f64 {
+    let (u0, v0) = (img_w as f64 * 0.5, img_h as f64 * 0.5);
+    let h = |p: V2| [p.x - u0, p.y - v0, 1.0];
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let dot = |a: [f64; 3], b: [f64; 3]| a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+    // Zhang's numbering: m1 TL, m2 TR, m3 BL, m4 BR.
+    let (m1, m2, m3, m4) = (h(corners[0]), h(corners[1]), h(corners[3]), h(corners[2]));
+    let fallback = || {
+        let across = corners[0].dist(corners[1]) + corners[3].dist(corners[2]);
+        let down = corners[0].dist(corners[3]) + corners[1].dist(corners[2]);
+        across / down.max(1e-9)
+    };
+    let c14 = cross(m1, m4);
+    let (d2, d3) = (dot(cross(m2, m4), m3), dot(cross(m3, m4), m2));
+    if d2.abs() < 1e-12 || d3.abs() < 1e-12 {
+        return fallback();
+    }
+    let k2 = dot(c14, m3) / d2;
+    let k3 = dot(c14, m2) / d3;
+    let n2 = [k2 * m2[0] - m1[0], k2 * m2[1] - m1[1], k2 * m2[2] - m1[2]];
+    let n3 = [k3 * m3[0] - m1[0], k3 * m3[1] - m1[1], k3 * m3[2] - m1[2]];
+    let zz = n2[2] * n3[2];
+    let plain = ((n2[0] * n2[0] + n2[1] * n2[1]) / (n3[0] * n3[0] + n3[1] * n3[1]).max(1e-12)).sqrt();
+    // Nearly no perspective: edges are parallel and their lengths tell the truth.
+    if zz.abs() < 1e-9 {
+        return plain;
+    }
+    let f2 = -(n2[0] * n3[0] + n2[1] * n3[1]) / zz;
+    if !(f2 > 0.0) || !f2.is_finite() {
+        return fallback();
+    }
+    let num = n2[0] * n2[0] / f2 + n2[1] * n2[1] / f2 + n2[2] * n2[2];
+    let den = n3[0] * n3[0] / f2 + n3[1] * n3[1] / f2 + n3[2] * n3[2];
+    let r = (num / den.max(1e-12)).sqrt();
+    if r.is_finite() && r > 0.05 && r < 20.0 { r } else { fallback() }
+}
+
+/// Turn standard paper (portrait width, height) to whichever way it lies in the photo.
+pub fn orient_paper(corners: &[V2; 4], img_w: u32, img_h: u32, paper: (f64, f64)) -> (f64, f64) {
+    let a = estimate_aspect(corners, img_w, img_h);
+    let (w, h) = (paper.0.min(paper.1), paper.0.max(paper.1));
+    // Compare in log space: closer to portrait or to landscape?
+    if (a.ln() - (w / h).ln()).abs() <= (a.ln() - (h / w).ln()).abs() { (w, h) } else { (h, w) }
+}
+
+/// Put four corners in order: top-left, top-right, bottom-right, bottom-left (picture pixels,
+/// y down).
+pub fn order_corners(pts: &[V2]) -> Option<[V2; 4]> {
+    if pts.len() != 4 {
+        return None;
+    }
+    let c = pts.iter().fold(V2::ZERO, |a, p| a + *p) * 0.25;
+    let mut v: Vec<V2> = pts.to_vec();
+    // Clockwise on screen (y down) from the top-left.
+    v.sort_by(|a, b| (a.y - c.y).atan2(a.x - c.x).partial_cmp(&(b.y - c.y).atan2(b.x - c.x)).unwrap());
+    // atan2 order starts at the left (-π): rotate so the corner with the smallest x+y leads.
+    let start = (0..4).min_by(|&i, &j| (v[i].x + v[i].y).partial_cmp(&(v[j].x + v[j].y)).unwrap())?;
+    v.rotate_left(start);
+    Some([v[0], v[1], v[2], v[3]])
+}
+
+/// Find a sheet of paper in a photo: the biggest bright blob, and its four corners (picture
+/// pixels, ordered top-left, top-right, bottom-right, bottom-left).
+pub fn find_paper(img: &image::RgbaImage) -> Option<[V2; 4]> {
+    let (iw, ih) = (img.width(), img.height());
+    if iw < 8 || ih < 8 {
+        return None;
+    }
+    // Work small.
+    let s = (400.0 / iw.max(ih) as f64).min(1.0);
+    let (w, h) = (((iw as f64 * s).round() as usize).max(4), ((ih as f64 * s).round() as usize).max(4));
+    let mut g = vec![0u8; w * h];
+    for y in 0..h {
+        for x in 0..w {
+            let p = img.get_pixel(((x as f64 + 0.5) / s).min(iw as f64 - 1.0) as u32, ((y as f64 + 0.5) / s).min(ih as f64 - 1.0) as u32).0;
+            g[y * w + x] = ((p[0] as u32 * 30 + p[1] as u32 * 59 + p[2] as u32 * 11) / 100) as u8;
+        }
+    }
+    // Otsu threshold.
+    let mut hist = [0usize; 256];
+    for &v in &g {
+        hist[v as usize] += 1;
+    }
+    let total = g.len() as f64;
+    let sum_all: f64 = (0..256).map(|i| i as f64 * hist[i] as f64).sum();
+    let (mut wb, mut sb, mut best, mut thr) = (0.0, 0.0, -1.0, 128u8);
+    for t in 0..256 {
+        wb += hist[t] as f64;
+        if wb == 0.0 {
+            continue;
+        }
+        let wf = total - wb;
+        if wf == 0.0 {
+            break;
+        }
+        sb += t as f64 * hist[t] as f64;
+        let (mb, mf) = (sb / wb, (sum_all - sb) / wf);
+        let between = wb * wf * (mb - mf) * (mb - mf);
+        if between > best {
+            best = between;
+            thr = t as u8;
+        }
+    }
+    // Biggest bright connected blob.
+    let mut label = vec![0u32; w * h];
+    let (mut best_n, mut best_l, mut next) = (0usize, 0u32, 1u32);
+    let mut stack = vec![];
+    for i in 0..w * h {
+        if g[i] <= thr || label[i] != 0 {
+            continue;
+        }
+        let mut n = 0;
+        label[i] = next;
+        stack.push(i);
+        while let Some(k) = stack.pop() {
+            n += 1;
+            let (x, y) = (k % w, k / w);
+            let mut visit = |j: usize| {
+                if g[j] > thr && label[j] == 0 {
+                    label[j] = next;
+                    stack.push(j);
+                }
+            };
+            if x > 0 {
+                visit(k - 1);
+            }
+            if x + 1 < w {
+                visit(k + 1);
+            }
+            if y > 0 {
+                visit(k - w);
+            }
+            if y + 1 < h {
+                visit(k + w);
+            }
+        }
+        if n > best_n {
+            best_n = n;
+            best_l = next;
+        }
+        next += 1;
+    }
+    // Too small, or the whole picture (no paper edge to find).
+    if best_n < w * h / 20 || best_n > w * h * 97 / 100 {
+        return None;
+    }
+    // Corners: extremes along the two diagonals.
+    let (mut tl, mut tr, mut br, mut bl) = ((f64::MAX, V2::ZERO), (f64::MIN, V2::ZERO), (f64::MIN, V2::ZERO), (f64::MAX, V2::ZERO));
+    for y in 0..h {
+        for x in 0..w {
+            if label[y * w + x] != best_l {
+                continue;
+            }
+            let p = v2(x as f64 + 0.5, y as f64 + 0.5);
+            if p.x + p.y < tl.0 {
+                tl = (p.x + p.y, p);
+            }
+            if p.x - p.y > tr.0 {
+                tr = (p.x - p.y, p);
+            }
+            if p.x + p.y > br.0 {
+                br = (p.x + p.y, p);
+            }
+            if p.x - p.y < bl.0 {
+                bl = (p.x - p.y, p);
+            }
+        }
+    }
+    let back = |p: V2| p * (1.0 / s);
+    let q = [back(tl.1), back(tr.1), back(br.1), back(bl.1)];
+    // A real quadrilateral, not a sliver.
+    let area = 0.5 * ((q[0].x * q[1].y - q[1].x * q[0].y) + (q[1].x * q[2].y - q[2].x * q[1].y) + (q[2].x * q[3].y - q[3].x * q[2].y) + (q[3].x * q[0].y - q[0].x * q[3].y)).abs();
+    (area > (iw as f64 * ih as f64) * 0.04).then_some(q)
+}
+
+#[cfg(test)]
+mod straighten_tests {
+    use super::*;
+
+    #[test]
+    fn warp_undoes_a_perspective_photo() {
+        // A white page with a black square in the middle, photographed at an angle.
+        let page = |x: f64, y: f64| -> u8 { if (0.4..0.6).contains(&x) && (0.4..0.6).contains(&y) { 0 } else { 255 } };
+        let corners = [v2(120.0, 60.0), v2(520.0, 100.0), v2(560.0, 440.0), v2(80.0, 400.0)];
+        let h = homography(&[v2(0.0, 0.0), v2(1.0, 0.0), v2(1.0, 1.0), v2(0.0, 1.0)], &corners).unwrap();
+        let hi = homography(&corners, &[v2(0.0, 0.0), v2(1.0, 0.0), v2(1.0, 1.0), v2(0.0, 1.0)]).unwrap();
+        let _ = h;
+        let mut img = image::RgbaImage::from_pixel(640, 480, image::Rgba([40, 40, 40, 255]));
+        for y in 0..480 {
+            for x in 0..640 {
+                let (fx, fy) = (x as f64 + 0.5, y as f64 + 0.5);
+                let w = hi[6] * fx + hi[7] * fy + hi[8];
+                let (u, v) = ((hi[0] * fx + hi[1] * fy + hi[2]) / w, (hi[3] * fx + hi[4] * fy + hi[5]) / w);
+                if (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v) {
+                    let g = page(u, v);
+                    img.put_pixel(x, y, image::Rgba([g, g, g, 255]));
+                }
+            }
+        }
+        // Auto-detect the page and straighten it.
+        let found = find_paper(&img).expect("finds the page");
+        for (a, b) in found.iter().zip(corners.iter()) {
+            assert!(a.dist(*b) < 6.0, "corner {a:?} vs {b:?}");
+        }
+        let flat = warp_perspective(&img, found, 200, 200).unwrap();
+        // The square is back in the middle, square and upright.
+        let dark = |x: u32, y: u32| flat.get_pixel(x, y).0[0] < 128;
+        assert!(dark(100, 100));
+        assert!(!dark(60, 100) && !dark(140, 100) && !dark(100, 60) && !dark(100, 140));
+        assert!(dark(85, 85) && dark(115, 115) && dark(85, 115) && dark(115, 85));
+        // Ordering helper.
+        let shuffled = [corners[2], corners[0], corners[3], corners[1]];
+        assert_eq!(order_corners(&shuffled).unwrap(), corners);
+        // Square-on photo of a landscape page: the edge lengths say landscape.
+        let flat_on = [v2(100.0, 100.0), v2(540.0, 100.0), v2(540.0, 440.0), v2(100.0, 440.0)];
+        assert_eq!(orient_paper(&flat_on, 640, 480, (8.5, 11.0)), (11.0, 8.5));
+        let (w, h) = straightened_size(&corners, (8.5, 11.0));
+        assert!((w as f64 / h as f64 - 8.5 / 11.0).abs() < 0.01);
+    }
+}

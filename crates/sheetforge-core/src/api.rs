@@ -53,6 +53,11 @@ pub fn commands() -> Vec<CommandInfo> {
             schema: || obj(json!({"path": {"type": "string"}, "mode": {"type": "string", "enum": ["outline", "posterize", "centerline", "edges"]}, "quality": {"type": "string", "enum": ["fast", "fine", "max"]}, "threshold": {"type": "integer"}, "adaptive": {"type": "boolean"}, "width": {"type": "number"}, "invert": {"type": "boolean"}, "speckle": {"type": "integer"}, "smooth": {"type": "number"}, "levels": {"type": "integer"}, "edge": {"type": "integer"}, "main_only": {"type": "boolean"}, "fit_width": {"type": "boolean"}}), &["path"]),
         },
         CommandInfo {
+            name: "straighten_image",
+            description: "Flatten a phone photo of a drawing on paper taken at an angle, so it traces at true size. path (photo), paper letter|legal|tabloid|a4|a3 (or width+height in doc units), corners [[x,y]×4] in picture pixels (omit to find the paper automatically), out (PNG path to write; default beside the photo as name-straightened.png). Then trace_image the output with fit_width=false and width = the paper width.",
+            schema: || obj(json!({"path": {"type": "string"}, "paper": {"type": "string"}, "width": {"type": "number"}, "height": {"type": "number"}, "corners": {"type": "array"}, "out": {"type": "string"}}), &["path"]),
+        },
+        CommandInfo {
             name: "halftone_image",
             description: "Turn a photo into a halftone of round holes (bigger = darker). width, pitch (spacing), min_d, max_d, border in doc units; invert; gamma (contrast).",
             schema: || obj(json!({"path": {"type": "string"}, "width": {"type": "number"}, "pitch": {"type": "number"}, "min_d": {"type": "number"}, "max_d": {"type": "number"}, "border": {"type": "number"}, "invert": {"type": "boolean"}, "gamma": {"type": "number"}}), &["path"]),
@@ -72,6 +77,10 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "trim", description: "Trim at a point: removes the piece of the nearest line/arc around x,y back to where other shapes cross it (like CAD trim). Coordinates in doc units.", schema: || obj(json!({"x": {"type": "number"}, "y": {"type": "number"}}), &["x", "y"]) },
         CommandInfo { name: "remove_duplicates", description: "Delete shapes stacked exactly on top of others (common in downloaded DXFs; they'd be cut twice). ids omitted = all.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
         CommandInfo { name: "set_lead", description: "Give shapes their own lead-in (overrides the operation's): kind arc|line|none|default, length in doc units (arc radius or line length). start = [x,y] sets where the cut starts (nearest point on the outline); start=false clears it.", schema: || obj(json!({"ids": {"type": "array"}, "kind": {"type": "string", "enum": ["arc", "line", "none", "default"]}, "length": {"type": "number"}, "start": {}}), &["ids"]) },
+        CommandInfo { name: "make_sign", description: "Make a sign ready to cut as one piece. style cutout (letters cut out of a plate, bridges added) | connected (the letters are the sign, joined by rails and an optional frame). border none|plain|rounded|double. line1, line2 (optional), font, bold, size (cap height of line 1, doc units), line2_scale (0.15-1), margin, web (frame/rail/bridge width), holes (0/2/4), hole_d, top_rail. Placed beside what's on the sheet; returns ids and notes.", schema: || obj(json!({"line1": {"type": "string"}, "line2": {"type": "string"}, "font": {"type": "string"}, "bold": {"type": "boolean"}, "size": {"type": "number"}, "line2_scale": {"type": "number"}, "style": {"type": "string", "enum": ["cutout", "connected"]}, "border": {"type": "string", "enum": ["none", "plain", "rounded", "double"]}, "margin": {"type": "number"}, "web": {"type": "number"}, "holes": {"type": "integer"}, "hole_d": {"type": "number"}, "top_rail": {"type": "boolean"}}), &["line1"]) },
+        CommandInfo { name: "make_monogram", description: "Make a monogram: a big initial welded into a ring, with the name (and an optional subtitle like EST. 2024) cut into a ribbon banner. initial, name, subtitle, font, initial_font, bold, diameter, ring (true/false), ring_w, name_size, holes (hanging holes 0/1/2), hole_d. Doc units. One piece; returns ids and notes.", schema: || obj(json!({"initial": {"type": "string"}, "name": {"type": "string"}, "subtitle": {"type": "string"}, "font": {"type": "string"}, "initial_font": {"type": "string"}, "bold": {"type": "boolean"}, "diameter": {"type": "number"}, "ring": {"type": "boolean"}, "ring_w": {"type": "number"}, "name_size": {"type": "number"}, "holes": {"type": "integer"}, "hole_d": {"type": "number"}}), &["initial"]) },
+        CommandInfo { name: "make_stack", description: "Turn the selected art (ids) into stacked-layer art: the art on top, solid backing layer(s) under it that grow by margin, and spacer bolt holes through every layer where the top has metal. layers 2|3, margin, holes (count), hole_d, web (metal around a hole), gap (between layers on the sheet). Doc units. Layers go on their own layers named Stack 1 (top), Stack 2 …; returns ids per layer.", schema: || obj(json!({"ids": {"type": "array"}, "layers": {"type": "integer"}, "margin": {"type": "number"}, "holes": {"type": "integer"}, "hole_d": {"type": "number"}, "web": {"type": "number"}, "gap": {"type": "number"}}), &[]) },
+        CommandInfo { name: "text_on_path", description: "Put text along a shape (id): a line, arc, circle, spline, any outline. Closed shapes: text stands outside, centred on top (flip=true: inside, along the bottom). text, font, bold, size (cap height), offset (from the curve), align left|center|right, flip, start (extra distance along). The text stays linked to that curve shape (a copy is kept in the text); returns the new id.", schema: || obj(json!({"id": {"type": "integer"}, "text": {"type": "string"}, "font": {"type": "string"}, "bold": {"type": "boolean"}, "size": {"type": "number"}, "offset": {"type": "number"}, "align": {"type": "string", "enum": ["left", "center", "right"]}, "flip": {"type": "boolean"}, "start": {"type": "number"}}), &["id", "text"]) },
         CommandInfo { name: "array", description: "Grid copies of shapes: cols × rows with gap (doc units) between their bounding boxes. common_line=true sets the gap to one kerf and turns on common-line cutting so shared edges are cut once.", schema: || obj(json!({"ids": {"type": "array"}, "cols": {"type": "integer"}, "rows": {"type": "integer"}, "gap": {"type": "number"}, "common_line": {"type": "boolean"}}), &["cols"]) },
         CommandInfo { name: "duplicate", description: "Copy shapes, offset by [dx,dy] in doc units. Returns new ids.", schema: || obj(json!({"ids": {"type": "array"}, "offset": {"type": "array"}}), &["ids"]) },
         CommandInfo { name: "boolean", description: "Union / subtract / intersect closed shapes (first id is the base).", schema: || obj(json!({"ids": {"type": "array"}, "op": {"type": "string", "enum": ["union", "subtract", "intersect"]}}), &["ids", "op"]) },
@@ -296,6 +305,43 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             let warnings = imp.warnings.clone();
             let ids = add_imported(doc, imp, &name, place);
             Ok(json!({"ids": ids, "count": ids.len(), "bbox": bbox_json(u, &doc.bbox_of(&ids)), "warnings": warnings}))
+        }
+        "straighten_image" => {
+            use crate::raster;
+            let path = std::path::Path::new(s(p, "path").ok_or("missing path")?);
+            let img = crate::import::load_image(path)?;
+            let corners = match p.get("corners").and_then(|v| v.as_array()) {
+                Some(a) => {
+                    let pts: Vec<V2> = a.iter().filter_map(|q| Some(v2(q.get(0)?.as_f64()?, q.get(1)?.as_f64()?))).collect();
+                    raster::order_corners(&pts).ok_or("corners: four [x,y] points in picture pixels")?
+                }
+                None => raster::find_paper(&img).ok_or("couldn't find a sheet of paper in the photo: pass corners")?,
+            };
+            let (mut pw, mut ph): (f64, f64) = match s(p, "paper").map(|x| x.to_lowercase()) {
+                Some(x) if x == "letter" => (215.9, 279.4),
+                Some(x) if x == "legal" => (215.9, 355.6),
+                Some(x) if x == "tabloid" => (279.4, 431.8),
+                Some(x) if x == "a4" => (210.0, 297.0),
+                Some(x) if x == "a3" => (297.0, 420.0),
+                Some(x) => return Err(format!("unknown paper '{x}': letter, legal, tabloid, a4, a3, or give width and height")),
+                None => match (num(p, "width"), num(p, "height")) {
+                    (Some(w), Some(h)) => (mm(w), mm(h)),
+                    _ => (215.9, 279.4),
+                },
+            };
+            // Standard paper turns to match how it lies in the photo.
+            let aspect = raster::estimate_aspect(&corners, img.width(), img.height());
+            if s(p, "paper").is_some() {
+                (pw, ph) = raster::orient_paper(&corners, img.width(), img.height(), (pw, ph));
+            }
+            let (ow, oh) = raster::straightened_size(&corners, (pw, ph));
+            let flat = raster::warp_perspective(&img, corners, ow, oh)?;
+            let out = match s(p, "out") {
+                Some(o) => std::path::PathBuf::from(o),
+                None => path.with_file_name(format!("{}-straightened.png", path.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default())),
+            };
+            flat.save(&out).map_err(|e| format!("couldn't write {}: {e}", out.display()))?;
+            Ok(json!({"out": out.display().to_string(), "pixels": [ow, oh], "paper": [u.from_mm(pw), u.from_mm(ph)], "corners": corners.iter().map(|c| [c.x.round(), c.y.round()]).collect::<Vec<_>>(), "measured_aspect": (aspect * 1000.0).round() / 1000.0, "next": "trace_image with fit_width=false and width = paper width"}))
         }
         "trace_image" => {
             use crate::raster::{RasterOpts, TraceMode, TraceQuality};
@@ -541,6 +587,150 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 }
             }
             Ok(json!({"ok": true, "shapes": ids.len()}))
+        }
+        "make_sign" | "make_monogram" => {
+            use crate::makers::*;
+            let fonts = ctx.fonts.ok_or("fonts aren't loaded")?;
+            let b = |k: &str| p.get(k).and_then(|v| v.as_bool());
+            let made = if method == "make_sign" {
+                let mut o = SignOpts::default();
+                if let Some(v) = s(p, "line1") {
+                    o.line1 = v.into();
+                }
+                o.line2 = s(p, "line2").unwrap_or("").into();
+                if let Some(v) = s(p, "font") {
+                    o.family = v.into();
+                }
+                if let Some(v) = b("bold") {
+                    o.bold = v;
+                }
+                if let Some(v) = num(p, "size") {
+                    o.size = mm(v);
+                }
+                if let Some(v) = num(p, "line2_scale") {
+                    o.line2_scale = v;
+                }
+                if let Some(v) = s(p, "style") {
+                    o.style = if v.starts_with('c') && v.contains("onn") { SignStyle::Connected } else { SignStyle::CutOut };
+                }
+                if let Some(v) = s(p, "border") {
+                    o.border = match v {
+                        "none" => SignBorder::None,
+                        "plain" => SignBorder::Plain,
+                        "double" => SignBorder::Double,
+                        _ => SignBorder::Rounded,
+                    };
+                }
+                if let Some(v) = num(p, "margin") {
+                    o.margin = mm(v);
+                }
+                if let Some(v) = num(p, "web") {
+                    o.web = mm(v);
+                }
+                if let Some(v) = p.get("holes").and_then(|v| v.as_u64()) {
+                    o.holes = v as usize;
+                }
+                if let Some(v) = num(p, "hole_d") {
+                    o.hole_d = mm(v);
+                }
+                if let Some(v) = b("top_rail") {
+                    o.top_rail = v;
+                }
+                make_sign(fonts, &o)?
+            } else {
+                let mut o = MonogramOpts::default();
+                if let Some(v) = s(p, "initial") {
+                    o.initial = v.into();
+                }
+                o.name = s(p, "name").unwrap_or("").into();
+                o.subtitle = s(p, "subtitle").unwrap_or("").into();
+                if let Some(v) = s(p, "font") {
+                    o.family = v.into();
+                }
+                if let Some(v) = s(p, "initial_font") {
+                    o.initial_family = v.into();
+                }
+                if let Some(v) = b("bold") {
+                    o.bold = v;
+                }
+                if let Some(v) = num(p, "diameter") {
+                    o.diameter = mm(v);
+                }
+                if let Some(v) = b("ring") {
+                    o.ring = v;
+                }
+                if let Some(v) = num(p, "ring_w") {
+                    o.ring_w = mm(v);
+                }
+                if let Some(v) = num(p, "name_size") {
+                    o.name_size = mm(v);
+                }
+                if let Some(v) = p.get("holes").and_then(|v| v.as_u64()) {
+                    o.holes = v as usize;
+                }
+                if let Some(v) = num(p, "hole_d") {
+                    o.hole_d = mm(v);
+                }
+                make_monogram(fonts, &o)?
+            };
+            let imp = crate::import::Imported { layers: vec![("Cut".into(), made.contours)], ..Default::default() };
+            let ids = add_imported(doc, imp, if method == "make_sign" { "Sign" } else { "Monogram" }, true);
+            Ok(json!({"ids": ids, "bbox": bbox_json(u, &doc.bbox_of(&ids)), "notes": made.notes}))
+        }
+        "make_stack" => {
+            use crate::makers::*;
+            let ids = ids(doc, p);
+            let art: Vec<Contour> = doc.entities.iter().filter(|e| ids.contains(&e.id)).flat_map(|e| e.contours.clone()).collect();
+            let mut o = StackOpts::default();
+            if let Some(v) = p.get("layers").and_then(|v| v.as_u64()) {
+                o.layers = v as usize;
+            }
+            if let Some(v) = num(p, "margin") {
+                o.margin = mm(v);
+            }
+            if let Some(v) = p.get("holes").and_then(|v| v.as_u64()) {
+                o.holes = v as usize;
+            }
+            if let Some(v) = num(p, "hole_d") {
+                o.hole_d = mm(v);
+            }
+            if let Some(v) = num(p, "web") {
+                o.web = mm(v);
+            }
+            if let Some(v) = num(p, "gap") {
+                o.gap = mm(v);
+            }
+            let st = make_stack(&art, &o)?;
+            let out = place_stack(doc, &ids, st.layers, o.gap);
+            Ok(json!({"layers": out, "holes": st.holes.len(), "notes": st.notes}))
+        }
+        "text_on_path" => {
+            let fonts = ctx.fonts.ok_or("fonts aren't loaded")?;
+            let id = p.get("id").and_then(|v| v.as_u64()).ok_or("missing id (the curve)")?;
+            let e = doc.entity(id).ok_or("no such shape")?;
+            let curve = e.contours.iter().max_by(|a, b| a.length().partial_cmp(&b.length()).unwrap()).cloned().ok_or("that shape has no outline")?;
+            let mut t = TextSpec { text: s(p, "text").unwrap_or("TEXT").into(), size: num(p, "size").map(mm).unwrap_or(25.4), path: Some(curve), ..Default::default() };
+            if let Some(v) = s(p, "font") {
+                t.family = v.into();
+            }
+            if let Some(v) = p.get("bold").and_then(|v| v.as_bool()) {
+                t.bold = v;
+            }
+            t.path_offset = num(p, "offset").map(mm).unwrap_or(0.0);
+            t.path_flip = p.get("flip").and_then(|v| v.as_bool()).unwrap_or(false);
+            t.path_start = num(p, "start").map(mm).unwrap_or(0.0);
+            t.align = match s(p, "align").unwrap_or("center") {
+                "left" => crate::text::Align::Left,
+                "right" => crate::text::Align::Right,
+                _ => crate::text::Align::Center,
+            };
+            let cs = fonts.layout(&t);
+            if cs.is_empty() {
+                return Err("no font could draw that text".into());
+            }
+            let layer = layer_for(doc, p);
+            let nid = doc.add_entity(layer, cs, Some(Prim::Text(t)));
+            Ok(json!({"id": nid, "bbox": bbox_json(u, &doc.bbox_of(&[nid]))}))
         }
         "array" => {
             let ids = ids(doc, p);
@@ -1271,6 +1461,31 @@ pub fn placement_for(doc: &Document, size: V2) -> V2 {
         return right;
     }
     v2(12.7, existing.max.y + 12.7)
+}
+
+/// Put a stack's layers on the sheet: the top layer replaces the original art in place, each
+/// layer below goes to the right of the one above. Returns ids per layer.
+pub fn place_stack(doc: &mut Document, original: &[Id], layers: Vec<Vec<Contour>>, gap: f64) -> Vec<Vec<Id>> {
+    let bb = doc.bbox_of(original);
+    doc.remove_entities(original);
+    let mut out = vec![];
+    let mut x = bb.min.x;
+    for (k, cs) in layers.into_iter().enumerate() {
+        let lb = cs.iter().fold(BBox::EMPTY, |b, c| b.union(&c.bbox()));
+        // Line the layers up on their own centres, laid out left to right.
+        let shift = if k == 0 { V2::ZERO } else { v2(x - lb.min.x, 0.0) };
+        x = lb.max.x + shift.x + gap;
+        let layer = doc.layer_named(&if k == 0 { "Stack 1 (top)".to_string() } else { format!("Stack {}", k + 1) });
+        let g = doc.add_group(&format!("Stack layer {}", k + 1));
+        let mut ids = vec![];
+        for c in cs {
+            let id = doc.add_entity(layer, vec![c.transformed(&Xform::translate(shift))], None);
+            doc.entity_mut(id).unwrap().group = Some(g);
+            ids.push(id);
+        }
+        out.push(ids);
+    }
+    out
 }
 
 pub fn add_imported(doc: &mut Document, mut imp: crate::import::Imported, name: &str, place: bool) -> Vec<Id> {

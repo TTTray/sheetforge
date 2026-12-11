@@ -23,6 +23,57 @@ pub struct TraceState {
     pub dirty: bool,
     /// Background trace in progress: (receiver, started at, the options it runs with).
     pub job: Option<(std::sync::mpsc::Receiver<Result<import::Imported, String>>, std::time::Instant, sheetforge_core::raster::RasterOpts)>,
+    /// Straighten mode: picking the paper's corners in a photo taken at an angle.
+    pub straighten: Option<Straighten>,
+    /// The picture was straightened to this paper (name, width mm): traces come out true size.
+    pub straightened: Option<(String, f64)>,
+    /// The photo looks like a sheet of paper on a darker background.
+    pub paper_hint: bool,
+}
+
+/// Paper sizes for straightening, portrait (width, height) in mm.
+pub const PAPERS: [(&str, f64, f64); 6] = [
+    ("Letter (8.5 × 11)", 215.9, 279.4),
+    ("Legal (8.5 × 14)", 215.9, 355.6),
+    ("Tabloid (11 × 17)", 279.4, 431.8),
+    ("A4", 210.0, 297.0),
+    ("A3", 297.0, 420.0),
+    ("Custom", 0.0, 0.0),
+];
+
+pub struct Straighten {
+    /// Corners picked so far, in picture pixels.
+    pub corners: Vec<V2>,
+    pub paper: usize,
+    pub custom: (f64, f64),
+    pub drag: Option<usize>,
+    pub note: Option<String>,
+}
+
+impl Straighten {
+    pub fn new(img: &image::RgbaImage) -> Straighten {
+        let found = sheetforge_core::raster::find_paper(img);
+        Straighten {
+            corners: found.map(|c| c.to_vec()).unwrap_or_default(),
+            paper: 0,
+            custom: (12.0 * 25.4, 12.0 * 25.4),
+            drag: None,
+            note: Some(if found.is_some() { "Found the paper. Drag a corner to fix it, then Straighten.".into() } else { "Click the paper's four corners.".into() }),
+        }
+    }
+    /// The paper's (width, height) in mm, turned to match how it lies in the photo.
+    pub fn paper_mm(&self, img: &image::RgbaImage) -> (f64, f64) {
+        let (_, w, h) = PAPERS[self.paper];
+        if w <= 0.0 {
+            // Custom sizes are taken as typed.
+            return self.custom;
+        }
+        match sheetforge_core::raster::order_corners(&self.corners) {
+            // Standard paper turns to match how it lies in the photo.
+            Some(c) => sheetforge_core::raster::orient_paper(&c, img.width(), img.height(), (w, h)),
+            None => (w, h),
+        }
+    }
 }
 
 pub struct GeneratorState {
@@ -181,9 +232,12 @@ impl Default for Dialogs {
 
 impl Dialogs {
     pub fn open_trace(&mut self, p: &Path) {
-        let mut st = TraceState { halftone: false, ht: Default::default(), path: p.to_path_buf(), image: None, texture: None, ro: Default::default(), result: None, error: None, dirty: true, job: None };
+        let mut st = TraceState { halftone: false, ht: Default::default(), path: p.to_path_buf(), image: None, texture: None, ro: Default::default(), result: None, error: None, dirty: true, job: None, straighten: None, straightened: None, paper_hint: false };
         match import::load_image(p) {
-            Ok(img) => st.image = Some(std::sync::Arc::new(img)),
+            Ok(img) => {
+                st.paper_hint = sheetforge_core::raster::find_paper(&img).is_some();
+                st.image = Some(std::sync::Arc::new(img));
+            }
             Err(e) => st.error = Some(e),
         }
         self.trace = Some(st);
@@ -209,6 +263,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     pattern_window(app, ctx);
     script_window(app, ctx);
     kerf_window(app, ctx);
+    app.makers_windows(ctx);
 }
 
 /// "Some cuts were adjusted" popup: lists every detail that couldn't get a normal cut.
@@ -757,7 +812,11 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
                         ui.label("Path smoothing");
                         changed |= len_edit(ui, "", &mut o.smooth, u).on_hover_text("Re-fit tolerance: bigger = smoother paths and shorter G-code").changed();
                         ui.end_row();
-                        ui.label("Artwork width").on_hover_text("Width of the traced shapes themselves, not the whole picture");
+                        if o.fit_width {
+                            ui.label("Artwork width").on_hover_text("Width of the traced shapes themselves, not the whole picture");
+                        } else {
+                            ui.label("Picture width").on_hover_text("Width of the whole (straightened) picture: the paper. Shapes keep their true size.");
+                        }
                         changed |= len_edit(ui, "", &mut o.width_mm, u).changed();
                         ui.end_row();
                     });
@@ -822,6 +881,10 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
                 }
             });
             ui.vertical(|ui| {
+                if st.straighten.is_some() {
+                    straighten_ui(ui, st, &img, u);
+                    return;
+                }
                 let avail = egui::vec2(340.0, 340.0);
                 let (rect, _) = ui.allocate_exact_size(avail, egui::Sense::hover());
                 ui.painter().rect_filled(rect, 4.0, egui::Color32::WHITE);
@@ -844,6 +907,16 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
                         }
                     }
                 }
+                ui.horizontal(|ui| {
+                    if ui.button("Straighten photo…").on_hover_text("Drawing photographed on a sheet of paper at an angle? Pick the paper's corners to flatten it, and it traces at true size").clicked() {
+                        st.straighten = Some(Straighten::new(&img));
+                    }
+                    if let Some((name, _)) = &st.straightened {
+                        ui.label(RichText::new(format!("Straightened to {name}: true size")).small().color(theme::OK));
+                    } else if st.paper_hint {
+                        ui.label(RichText::new("Looks like a photo of paper: straighten it to trace at true size").small().color(theme::WARN));
+                    }
+                });
             });
         });
     });
@@ -866,6 +939,125 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
     }
     if !open {
         app.dialogs.trace = None;
+    }
+}
+
+/// Corner picking for a photo of a drawing on paper, then the flattening warp.
+fn straighten_ui(ui: &mut egui::Ui, st: &mut TraceState, img: &std::sync::Arc<image::RgbaImage>, u: sheetforge_core::Units) {
+    use sheetforge_core::raster;
+    let Some(sg) = &mut st.straighten else { return };
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(340.0, 340.0), egui::Sense::click_and_drag());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, 4.0, egui::Color32::from_gray(30));
+    let (iw, ih) = (img.width() as f32, img.height() as f32);
+    let k = (rect.width() / iw).min(rect.height() / ih);
+    let r = egui::Rect::from_center_size(rect.center(), egui::vec2(iw * k, ih * k));
+    if let Some(tex) = &st.texture {
+        p.image(tex.id(), r, egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), egui::Color32::WHITE);
+    }
+    let to_s = |q: V2| egui::pos2(r.min.x + q.x as f32 * k, r.min.y + q.y as f32 * k);
+    let to_i = |q: egui::Pos2| v2(((q.x - r.min.x) / k).clamp(0.0, iw) as f64, ((q.y - r.min.y) / k).clamp(0.0, ih) as f64);
+    // Pick / drag corners.
+    if let Some(m) = resp.interact_pointer_pos() {
+        if resp.drag_started() || resp.clicked() {
+            let near = sg.corners.iter().enumerate().map(|(i, c)| (i, to_s(*c).distance(m))).filter(|(_, d)| *d < 14.0).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|(i, _)| i);
+            sg.drag = near;
+            if near.is_none() && sg.corners.len() < 4 && resp.clicked() {
+                sg.corners.push(to_i(m));
+            }
+        }
+        if let Some(i) = sg.drag
+            && resp.dragged()
+        {
+            sg.corners[i] = to_i(m);
+        }
+    }
+    if resp.drag_stopped() {
+        sg.drag = None;
+    }
+    // Draw the quad.
+    let ordered = raster::order_corners(&sg.corners);
+    if let Some(q) = ordered {
+        let pts: Vec<egui::Pos2> = q.iter().map(|c| to_s(*c)).collect();
+        p.add(egui::Shape::convex_polygon(pts.clone(), egui::Color32::from_rgba_unmultiplied(136, 192, 208, 40), egui::Stroke::NONE));
+        for i in 0..4 {
+            p.line_segment([pts[i], pts[(i + 1) % 4]], egui::Stroke::new(2.0, theme::ACCENT));
+        }
+    }
+    for (i, c) in sg.corners.iter().enumerate() {
+        let s = to_s(*c);
+        p.circle(s, 7.0, egui::Color32::from_rgba_unmultiplied(0, 0, 0, 120), egui::Stroke::new(2.0, if sg.drag == Some(i) { theme::WARN } else { theme::ACCENT }));
+        p.circle_filled(s, 2.0, theme::ACCENT);
+    }
+    if let Some(n) = &sg.note {
+        ui.label(RichText::new(n).small().color(theme::TEXT_DIM));
+    }
+    let mut apply = false;
+    let mut cancel = false;
+    egui::Grid::new("straighten").num_columns(2).show(ui, |ui| {
+        ui.label("Paper");
+        egui::ComboBox::from_id_salt("paper").selected_text(PAPERS[sg.paper].0).show_ui(ui, |ui| {
+            for (i, (name, _, _)) in PAPERS.iter().enumerate() {
+                ui.selectable_value(&mut sg.paper, i, *name);
+            }
+        });
+        ui.end_row();
+        if PAPERS[sg.paper].1 <= 0.0 {
+            ui.label("Size");
+            ui.horizontal(|ui| {
+                len_edit(ui, "W", &mut sg.custom.0, u);
+                len_edit(ui, "H", &mut sg.custom.1, u);
+            });
+            ui.end_row();
+        }
+    });
+    ui.horizontal(|ui| {
+        if ui.button("Find paper").on_hover_text("Look for the biggest bright sheet in the photo").clicked() {
+            match raster::find_paper(img) {
+                Some(c) => {
+                    sg.corners = c.to_vec();
+                    sg.note = Some("Found the paper. Drag a corner to fix it, then Straighten.".into());
+                }
+                None => sg.note = Some("Couldn't see a sheet of paper — click its four corners.".into()),
+            }
+        }
+        if ui.button("Clear").clicked() {
+            sg.corners.clear();
+            sg.note = Some("Click the paper's four corners.".into());
+        }
+        apply = ui.add_enabled(ordered.is_some(), egui::Button::new(RichText::new("Straighten").strong())).clicked();
+        cancel = ui.button("Cancel").clicked();
+    });
+    if cancel {
+        st.straighten = None;
+        return;
+    }
+    if apply && let Some(q) = ordered {
+        let (pw, ph) = sg.paper_mm(img);
+        let (ow, oh) = raster::straightened_size(&q, (pw, ph));
+        match raster::warp_perspective(img, q, ow, oh) {
+            Ok(flat) => {
+                let name = if PAPERS[sg.paper].1 > 0.0 { PAPERS[sg.paper].0.split(" (").next().unwrap_or("paper").to_string() } else { format!("{} × {}", u.fmt(pw), u.fmt(ph)) };
+                // Keep a copy, so "Use as reference image" shows the flat picture too.
+                let dir = crate::app::config_dir().join("straightened");
+                let stem = st.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
+                let out = dir.join(format!("{}-straightened.png", stem.trim_end_matches("-straightened")));
+                if std::fs::create_dir_all(&dir).is_ok() && flat.save(&out).is_ok() {
+                    st.path = out;
+                }
+                st.image = Some(std::sync::Arc::new(flat));
+                st.texture = None;
+                st.result = None;
+                st.dirty = true;
+                st.ro.fit_width = false;
+                st.ro.width_mm = pw;
+                st.ht.width_mm = pw;
+                st.straightened = Some((name, pw));
+                st.paper_hint = false;
+                st.straighten = None;
+            }
+            Err(e) => sg.note = Some(e),
+        }
     }
 }
 

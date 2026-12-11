@@ -519,7 +519,11 @@ pub fn outline(contours: &[Contour], dist: f64, corner_round: bool) -> Vec<Conto
         if inside {
             continue;
         }
-        let grown = crate::geom::offset_outward(c, dist); // offsets round outside corners
+        let mut grown = crate::geom::offset_outward(c, dist); // offsets round outside corners
+        if grown.is_empty() {
+            // The exact arc offset gave up (many tiny arcs): fall back to a polygon offset.
+            grown = crate::makers::grow(std::slice::from_ref(*c), dist);
+        }
         let _ = corner_round;
         if let Some(g) = grown.into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) {
             let mut g = g;

@@ -30,6 +30,10 @@ From art to a cut part in five steps, plus the tools that make plasma art easier
 
 **Quality** sets how hard it works: *Fast* traces the image as it is; *Fine* (default) doubles the resolution and smooths it first, which gives cleaner curves and fewer jaggies; *Max* triples it and is the slowest. Tracing runs in the background, so the window stays usable. Use **Adaptive** for photos of paper with uneven light, **Speckle** to drop specks, **Smooth** for fewer, rounder moves.
 
+**Straighten photo…** is for a drawing on paper that you photographed with your phone at an angle. SheetForge finds the sheet of paper and marks its four corners (drag any corner to fix it, or click **Clear** and click the four corners yourself). Pick the paper size (Letter, Legal, Tabloid, A4, A3 or a custom size) and press **Straighten**. The picture is flattened square-on, works out whether the page was portrait or landscape from the perspective, and traces at **true size**: a 2″ circle drawn on the paper comes out 2″. The window offers this by itself when the picture looks like a page on a table.
+
+![Straighten a phone photo: corners found automatically (left), then traced at true size (right)](images/straighten-photo.png)
+
 **Use as reference image** puts the picture under the drawing instead (set its opacity under Sheet & machine) so you can trace over it by hand with Points, Polyline or a Sketch.
 
 Imported art lands at the sheet corner as one **group**: click it to select it all. Use **Ungroup** to edit single pieces.
@@ -71,6 +75,37 @@ Imported art lands at the sheet corner as one **group**: click it to select it a
 - **Keys in a sketch:** **D** dimensions the selection and lets you type its value right away, **O** offsets, **T** trims (with nothing selected), and with something selected **H** horizontal, **V** vertical, **E** equal, **T** tangent, **X** construction. L, R, C, P pick the drawing tools as usual; **A** starts the Arc tool, or switches to a tangent arc mid-chain.
 - Closed profiles are shaded while you sketch, and the curves turn **white** once the sketch is fully constrained (blue while something can still move).
 - Double-click a sketch later to edit it again. **Finish sketch** (or Esc) closes it.
+
+## Makers (Make tab)
+
+Finished pieces in a few clicks. Every maker shows the finished metal as you change it, and everything it makes is **one piece that won't fall apart**: letter centres get bridges, loose parts are joined, and small holes get metal around them.
+
+### Sign
+One or two lines of text in any font.
+- **Cut out**: the letters are cut out of a plate. Borders: plain, rounded, or **double** (an inner frame line). With a double border, mounting holes sit on the frame line, which breaks round them.
+- **Letters**: the letters are the sign, joined by rails under each line (and over it with **Top rail**), with an optional frame. Without a frame, end posts tie the lines together and pads carry the mounting holes.
+- Set the letter height, line 2 size, margin, the rail/bridge width, and 0, 2 or 4 mounting holes.
+
+![Sign maker](images/sign-maker.png)
+
+### Monogram
+A big initial in a ring with the name on a ribbon banner, and an optional line under it (EST. 2019). The initial reaches into the ring top and bottom and is trimmed where it would poke out; a wide letter (W, M) is shrunk to fit. Long names shrink to fit the banner. Add 1 or 2 hanging holes.
+
+![Monogram maker](images/monogram-maker.png)
+
+### Stacked layers
+Select some art (a traced picture, a monogram, a sign) and press **Stack**. You get 2 or 3 layers: the art on top and solid backing layers under it, each growing by **Each layer grows**. **Spacer holes** go through every layer where the top has metal, spread out and lined up, so you can bolt the layers together with standoffs or nuts between them for a 3D look. The preview shows the layers stacked. The layers land side by side on their own layers: *Stack 1 (top)*, *Stack 2*…
+
+![Stacked layers](images/stacked-layers.png)
+
+### Text on curve
+Select a line, arc, circle, spline or any outline and press **Text on curve**.
+- On a **closed shape** the text stands outside it, centred over the top. Tick **Other side** for text along the bottom, still reading left to right.
+- On an **open curve** it reads left to right whichever way the curve was drawn; **Other side** hangs it underneath.
+- **Gap from curve** moves the text away from the curve (negative moves it across), **Along** sets start/middle/end, and **Shift along** slides it.
+- The curve stays in the drawing. Delete it, or move it to a layer that isn't cut, if it shouldn't be cut. The text keeps its own copy of the curve, so it stays editable in **Properties**.
+
+![Text around a circle](images/text-on-curve.png)
 
 ## 2. Make it cuttable
 

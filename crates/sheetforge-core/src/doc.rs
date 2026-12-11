@@ -212,7 +212,14 @@ impl Prim {
                 }
                 t.pos = xf.apply(t.pos);
                 t.size *= s;
-                t.rotation += rot;
+                t.path_offset *= s;
+                t.path_start *= s;
+                if let Some(pth) = &mut t.path {
+                    // Text on a curve moves with its curve (rotation is the curve's job).
+                    *pth = pth.transformed(xf);
+                } else {
+                    t.rotation += rot;
+                }
                 true
             }
         }

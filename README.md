@@ -61,6 +61,14 @@ Made to run on the old PC next to the table.
 |---|---|
 | ![The 3D table running the real program](docs/images/digital-twin.png) | ![Close-up of the torch cutting, with sparks](docs/images/digital-twin-closeup.png) |
 
+| **Sign maker** | **Monogram maker** |
+|---|---|
+| ![Sign maker: two lines of text cut out of a plate with a double border](docs/images/sign-maker.png) | ![Monogram maker: an initial in a ring with a name banner](docs/images/monogram-maker.png) |
+| **Stacked layers** | **Text on a curve** |
+| ![Stacked layers: the art over a grown backing layer with spacer holes](docs/images/stacked-layers.png) | ![Text around a circle, outside on top and hanging underneath](docs/images/text-on-curve.png) |
+
+![Straighten a phone photo of a drawing on paper, then trace it at true size](docs/images/straighten-photo.png)
+
 ![FireControl G-code with IHS probing, THC on/off and the program-speed line](docs/images/gcode.png)
 
 ## Features
@@ -69,6 +77,7 @@ Made to run on the old PC next to the table.
 - **DXF**: lines, arcs, bulge polylines, splines, ellipses and blocks. Sloppy files are repaired, and hidden or `Defpoints` layers are skipped.
 - **SVG** (text converted to outlines) and existing **G-code** for preview.
 - **Pictures to paths**: *Outline* (silhouettes), *Posterize* (2–6 tone layers for stacked art), *Centerline* (pen drawings to single etch lines), *Edges* (photos) and *Halftone* (hole grids). Fast/Fine/Max quality, adaptive threshold, and **Main piece only** to drop wall texture and fall-out bits from photos of metal art. Or place a picture underneath as a reference to trace by hand.
+- **Phone photos of drawings**: **Straighten photo** finds the sheet of paper, flattens the perspective and traces at true size (Letter, Legal, Tabloid, A4, A3 or custom).
 - **CAD hand-off**: a **SolidCraft plugin** (flat patterns, sketches, top views), a **Fusion add-in**, a watched inbox folder, and `sheetforge send part.dxf`. See [integrations](integrations/README.md).
 
 ### Draw and edit
@@ -76,7 +85,8 @@ Made to run on the old PC next to the table.
 - **Points mode** (Torchmate-style): drag points, bend segments into arcs, add or delete points, and fillet or chamfer single corners.
 - **Constraint sketches** (Fusion-style): H/V, parallel, perpendicular, tangent, equal, coincident, midpoint, symmetric and fix constraints, plus driving dimensions you can type as `1-1/2` or `25mm`. Sketches also do **fillet**, **mirror** and **offset**, and show a live degrees-of-freedom count. SolidCraft-style drawing: **type sizes in boxes at the cursor** (Tab, Enter) and they become dimensions, lines chain (with **tangent arcs** on A or by resting on the end), **trim** pieces back to crossings, **alignment guides** from end/mid/centre points, **D** dimensions and types the value, profiles are shaded and the sketch turns white when fully constrained.
 - Trim, join, booleans, offset, weld, arrays, **pattern fill** (grilles), **bridges**, **backing plates** and simplify.
-- **Make**: parametric flanges, gussets, brackets, involute gears, sprockets, signs, mandalas, bolt circles and kerf test coupons.
+- **Makers**: a **sign maker** (cut-out or connected letters, plain/rounded/double borders, mounting holes), a **monogram maker** (initial in a ring with a name banner), **stacked layers** (2–3 layers with lined-up spacer holes for a 3D piece) and **text on a curve** (around circles, along arcs and any outline). Each one previews the finished metal and always comes out as one piece.
+- **Make**: parametric flanges, gussets, brackets, involute gears, sprockets, mandalas, bolt circles and kerf test coupons.
 - **Scripting**: a built-in Rhai console for generative art.
 
 ### CAM that knows plasma
@@ -143,6 +153,8 @@ Try asking:
 - "Trace `eagle.jpg` 24 inches wide, main piece only, and nest it on the sheet."
 - "Make 40 gussets, nest them on as many 24 × 24 sheets as needed, and save the G-code."
 - "Sketch a 6 × 3 bracket with 1/2-inch corner fillets and two 3/8 holes 1 inch from each end."
+- "Make a monogram for the Rodriguez family, est. 2019, 18 inches, then stack it on a backing layer with 4 spacer holes."
+- "Straighten `drawing.jpg` (it's on letter paper) and trace it at true size."
 
 ## Documentation
 

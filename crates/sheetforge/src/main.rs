@@ -5,6 +5,7 @@ mod canvas;
 mod control;
 mod dialogs;
 mod icons;
+mod makers_ui;
 mod panels;
 mod sketch_ui;
 mod theme;
