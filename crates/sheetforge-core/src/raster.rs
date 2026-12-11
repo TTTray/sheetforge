@@ -703,6 +703,8 @@ pub fn straightened_size(corners: &[V2; 4], paper: (f64, f64)) -> (u32, u32) {
     let (pw, ph) = paper;
     // Pixels per paper unit, from whichever direction has more of them.
     let ppu = (top.max(bottom) / pw).max(left.max(right) / ph).clamp(0.5, 1e4);
+    // At most 6000 px on the long side: shrink both sides together so the paper keeps its shape.
+    let ppu = ppu.min(6000.0 / pw.max(ph).max(1e-9));
     let w = (pw * ppu).round().clamp(8.0, 6000.0);
     let h = (ph * ppu).round().clamp(8.0, 6000.0);
     (w as u32, h as u32)

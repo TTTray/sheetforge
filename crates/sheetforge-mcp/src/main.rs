@@ -97,6 +97,8 @@ struct Live {
     w: TcpStream,
     r: BufReader<TcpStream>,
     next: u64,
+    /// The app's control-port secret (from <config>/control-token).
+    token: String,
 }
 
 impl Live {
@@ -106,11 +108,12 @@ impl Live {
         let w = TcpStream::connect_timeout(&s, Duration::from_millis(300)).ok()?;
         w.set_read_timeout(Some(Duration::from_secs(150))).ok()?;
         let r = BufReader::new(w.try_clone().ok()?);
-        Some(Live { w, r, next: 1 })
+        let token = sheetforge_core::control_auth::read_token(&config_dir())?;
+        Some(Live { w, r, next: 1, token })
     }
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         self.next += 1;
-        let msg = json!({"id": self.next, "method": method, "params": params});
+        let msg = json!({"id": self.next, "method": method, "params": params, "token": self.token});
         writeln!(self.w, "{msg}").map_err(|e| e.to_string())?;
         let mut line = String::new();
         self.r.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -185,7 +188,11 @@ impl Server {
                 let mut cmd = std::process::Command::new(&app);
                 cmd.arg("--control").arg(port().to_string());
                 if let Some(o) = args.get("open").and_then(|v| v.as_str()) {
-                    cmd.arg(o);
+                    if !std::path::Path::new(o).is_file() {
+                        return Err(format!("open: no such file: {o}"));
+                    }
+                    // `--`: the file can't be mistaken for an option.
+                    cmd.arg("--").arg(o);
                 }
                 cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
                 cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.display()))?;
@@ -194,10 +201,9 @@ impl Server {
                     if self.live().is_some() {
                         // Hand the headless document over so nothing is lost.
                         if !self.headless.doc.entities.is_empty() {
-                            let tmp = std::env::temp_dir().join("sheetforge-mcp-handoff.sfg");
-                            let _ = std::fs::write(&tmp, self.headless.doc.save_json());
+                            let json_doc = self.headless.doc.save_json();
                             if let Some(l) = self.live() {
-                                let _ = l.call("open_project", &json!({"path": tmp}));
+                                let _ = l.call("open_project", &json!({"json": json_doc}));
                                 let _ = l.call("zoom_fit", &json!({}));
                             }
                         }

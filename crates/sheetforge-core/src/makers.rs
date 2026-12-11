@@ -305,10 +305,22 @@ pub struct Made {
     pub notes: Vec<String>,
 }
 
+/// A size setting must be a real number within sensible limits (mm).
+fn check_size(what: &str, v: f64, lo: f64, hi: f64) -> Result<(), String> {
+    if !v.is_finite() || v < lo || v > hi {
+        return Err(format!("{what} must be between {:.2}\" and {:.0}\"", lo / 25.4, hi / 25.4));
+    }
+    Ok(())
+}
+
 pub fn make_sign(fonts: &FontLib, o: &SignOpts) -> Result<Made, String> {
     if o.line1.trim().is_empty() && o.line2.trim().is_empty() {
         return Err("type some text for the sign".into());
     }
+    check_size("letter height", o.size, 3.0, 5000.0)?;
+    check_size("margin", o.margin, 0.0, 2000.0)?;
+    check_size("rail / bridge width", o.web, 0.0, 500.0)?;
+    check_size("hole size", o.hole_d, 0.0, 500.0)?;
     let mut notes = vec![];
     // Lay out the lines, centred on x = 0, first line's baseline at y = 0.
     let l1 = if o.line1.trim().is_empty() { vec![] } else { text_shapes(fonts, o.line1.trim(), &o.family, o.bold, o.size, Align::Center) };
@@ -329,7 +341,20 @@ pub fn make_sign(fonts: &FontLib, o: &SignOpts) -> Result<Made, String> {
     }
     let tb = bbox_of(&text);
     let web = o.web.max(1.0);
-    let m = o.margin.max(web);
+    let mut m = o.margin.max(web);
+    // A cut-out plate needs room in the margin for its mounting holes and metal round them,
+    // or a hole would break into the letters.
+    if o.style == SignStyle::CutOut && o.holes > 0 && o.hole_d > 0.0 {
+        // Plain: the hole sits mid-margin. Double: on the frame line at 0.45 × margin.
+        let need = if o.border == SignBorder::Double { (1.5 * web + o.hole_d * 0.5) / 0.55 } else { o.hole_d + 2.0 * web };
+        if m < need {
+            m = need;
+            notes.push(format!("Margin widened to {:.2}\" to fit the mounting holes", m / 25.4));
+        }
+    }
+    if o.style == SignStyle::Connected && o.border == SignBorder::None && o.holes > 2 {
+        notes.push("Letters without a border take 2 mounting holes, at the ends of the bottom rail".into());
+    }
     let r = match o.border {
         SignBorder::Rounded | SignBorder::Double => (m * 0.8).max(web),
         _ => 0.0,
@@ -342,7 +367,7 @@ pub fn make_sign(fonts: &FontLib, o: &SignOpts) -> Result<Made, String> {
         // Sit the hole on the frame line, which breaks round it with a pad of metal.
         frame_i + web * 0.5
     } else {
-        (m * 0.5).max(o.hole_d)
+        m * 0.5
     };
     // Mounting hole centres.
     let mut hole_pts: Vec<V2> = vec![];
@@ -492,9 +517,14 @@ pub fn make_monogram(fonts: &FontLib, o: &MonogramOpts) -> Result<Made, String> 
     if initial.is_empty() {
         return Err("type the initial".into());
     }
+    check_size("diameter", o.diameter, 2.0 * 25.4, 5000.0)?;
+    check_size("ring width", o.ring_w, 0.0, 1000.0)?;
+    check_size("name height", o.name_size, 0.0, 1000.0)?;
+    check_size("bridge width", o.web, 0.0, 200.0)?;
+    check_size("hole size", o.hole_d, 0.0, 200.0)?;
     let mut notes = vec![];
     let r_out = o.diameter * 0.5;
-    let rw = o.ring_w.clamp(o.web.max(1.0), r_out * 0.4);
+    let rw = o.ring_w.max(o.web.max(1.0)).min(r_out * 0.4);
     let r_in = r_out - rw;
     let mut pieces: Vec<Vec<Contour>> = vec![];
     if o.ring {
@@ -570,10 +600,32 @@ pub fn make_monogram(fonts: &FontLib, o: &MonogramOpts) -> Result<Made, String> 
     }
     // Hanging hole(s) near the top of the ring.
     if o.holes > 0 && o.hole_d > 0.0 {
-        let y = if o.ring { r_out - rw * 0.5 } else { gb.max.y - o.hole_d * 2.0 };
-        let pts: Vec<V2> = if o.holes >= 2 { vec![v2(-r_out * 0.5, (r_out * r_out - (r_out * 0.5).powi(2)).sqrt() - rw * 0.5), v2(r_out * 0.5, (r_out * r_out - (r_out * 0.5).powi(2)).sqrt() - rw * 0.5)] } else { vec![v2(0.0, y)] };
+        // Each hole goes where there's solid metal all round it: start near the top (on the
+        // ring if there is one) and move down until it fits.
+        let polys: Vec<Vec<V2>> = metal.iter().map(|c| c.flatten(TOL)).collect();
+        let need = o.hole_d * 0.5 + o.web.max(1.0);
+        let top = bbox_of(&metal).max.y;
+        let xs: Vec<f64> = if o.holes >= 2 { vec![-r_out * 0.5, r_out * 0.5] } else { vec![0.0] };
+        let mut pts: Vec<V2> = vec![];
+        for x in xs {
+            let mut y = top - need;
+            let floor = top - o.diameter * 0.45;
+            while y > floor {
+                let p = v2(x, y);
+                if inside(&metal, &polys, p) && metal.iter().all(|c| c.distance(p) >= need) {
+                    pts.push(p);
+                    break;
+                }
+                y -= (need * 0.25).max(0.5);
+            }
+        }
+        if pts.len() < o.holes.min(2) {
+            notes.push(format!("Only room for {} hanging hole(s) with metal round them", pts.len()));
+        }
         let holes: Vec<Contour> = pts.iter().map(|p| Contour::circle(*p, o.hole_d * 0.5)).collect();
-        metal = subtract(&metal, &holes);
+        if !holes.is_empty() {
+            metal = subtract(&metal, &holes);
+        }
     }
     let (metal, n) = bridge_islands(&metal, o.web.max(1.0));
     if n > 0 {
@@ -617,6 +669,10 @@ pub struct Stack {
 /// Turn art into a stack: the art on top, solid backing layer(s) below growing by `margin`, and
 /// spacer holes through every layer where the top art has enough metal.
 pub fn make_stack(art: &[Contour], o: &StackOpts) -> Result<Stack, String> {
+    check_size("layer growth", o.margin, 0.0, 1000.0)?;
+    check_size("spacer hole size", o.hole_d, 0.0, 200.0)?;
+    check_size("metal round holes", o.web, 0.0, 200.0)?;
+    check_size("gap", o.gap, 0.0, 10_000.0)?;
     let top = union(art);
     if top.is_empty() {
         return Err("select closed shapes for the top layer".into());

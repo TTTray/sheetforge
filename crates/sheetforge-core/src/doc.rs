@@ -528,5 +528,30 @@ impl Document {
         for op in &mut self.operations {
             crate::cam::upgrade_hole_rules(&mut op.hole_rules);
         }
+        self.sanitize();
+    }
+
+    /// Make settings and geometry from a file safe to use: a project from someone else (or a
+    /// damaged one) must not hang the app, crash it, or post nonsense G-code.
+    pub fn sanitize(&mut self) {
+        let fin = |x: f64, lo: f64, hi: f64, default: f64| if x.is_finite() { x.clamp(lo, hi) } else { default };
+        self.sheet_count = self.sheet_count.clamp(1, 100);
+        self.sheet.w = fin(self.sheet.w, 1.0, 100_000.0, 48.0 * 25.4);
+        self.sheet.h = fin(self.sheet.h, 1.0, 100_000.0, 30.0 * 25.4);
+        self.sheet.thickness = fin(self.sheet.thickness, 0.0, 500.0, 1.5);
+        for op in &mut self.operations {
+            crate::cam::sanitize_operation(op);
+        }
+        // Shapes with impossible coordinates (NaN, infinity, light-years away) are dropped.
+        let ok = |c: &Contour| c.verts.iter().all(|v| v.p.x.is_finite() && v.p.y.is_finite() && v.b.is_finite() && v.p.x.abs() < 1e7 && v.p.y.abs() < 1e7);
+        for e in &mut self.entities {
+            e.contours.retain(|c| ok(c));
+        }
+        self.entities.retain(|e| !e.contours.is_empty() || e.prim.is_some());
+        if let Some(o) = &self.sheet.outline
+            && !ok(o)
+        {
+            self.sheet.outline = None;
+        }
     }
 }

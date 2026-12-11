@@ -683,7 +683,7 @@ impl App {
         }
         if self.underlay_tex.as_ref().is_none_or(|t| t.0 != u.path) {
             self.underlay_tex = None;
-            if let Ok(img) = image::open(&u.path) {
+            if let Ok(img) = sheetforge_core::util::read_file(std::path::Path::new(&u.path)).map_err(|e| e.to_string()).and_then(|b| image::load_from_memory(&b).map_err(|e| e.to_string())) {
                 let img = img.to_rgba8();
                 let size = [img.width() as usize, img.height() as usize];
                 let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());

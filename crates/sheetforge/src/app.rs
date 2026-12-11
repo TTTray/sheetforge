@@ -140,6 +140,12 @@ pub struct App {
     /// The inbox folder as the background watcher sees it.
     inbox_watch: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
     pub sketch_edit: Option<Id>,
+    /// For starting file pickers (the browser's picker reports back through it).
+    pub egui_ctx: egui::Context,
+    /// Side panels shown (they fold away on small screens: phones, small tablets).
+    pub show_left: bool,
+    pub show_right: bool,
+    layout_checked: bool,
     last_autosave: f64,
     autosaved_doc: Option<Document>,
     pub recover: Option<Document>,
@@ -246,7 +252,7 @@ impl App {
         theme::install_fallback_fonts(&cc.egui_ctx);
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = cc.egui_ctx.clone();
-        std::thread::spawn(move || {
+        crate::files::spawn(move || {
             let f = FontLib::load();
             let _ = tx.send(f);
             ctx.request_repaint();
@@ -319,6 +325,10 @@ impl App {
             last_inbox_poll: 0.0,
             inbox_watch: Default::default(),
             sketch_edit: None,
+            egui_ctx: cc.egui_ctx.clone(),
+            show_left: true,
+            show_right: true,
+            layout_checked: false,
             last_autosave: 0.0,
             autosaved_doc: None,
             recover: None,
@@ -357,6 +367,7 @@ impl App {
         if let Ok(mut w) = app.inbox_watch.lock() {
             *w = app.inbox.clone();
         }
+        #[cfg(not(target_arch = "wasm32"))]
         {
             let watch = app.inbox_watch.clone();
             let ctx = cc.egui_ctx.clone();
@@ -390,6 +401,14 @@ impl App {
         if self.fonts.is_none()
             && let Some(rx) = self.font_rx.take()
         {
+            if let Ok(f) = rx.try_recv() {
+                self.fonts = Some(Arc::new(f));
+                return;
+            }
+            if crate::files::WEB {
+                self.font_rx = Some(rx);
+                return;
+            }
             match rx.recv_timeout(std::time::Duration::from_secs(20)) {
                 Ok(f) => self.fonts = Some(Arc::new(f)),
                 Err(_) => self.font_rx = Some(rx),
@@ -501,9 +520,9 @@ impl App {
     fn write_sheets(&mut self, path: &std::path::Path, progs: &[(usize, String)], dry: bool) {
         if progs.len() == 1 && self.doc.sheet_count <= 1 {
             let g = if dry { post::dry_run(&progs[0].1) } else { progs[0].1.clone() };
-            match std::fs::write(path, &g) {
-                Ok(_) => self.status(format!("Wrote {} ({} lines)", path.display(), g.lines().count())),
-                Err(e) => self.error(e.to_string()),
+            match crate::files::write(path, &g) {
+                Ok(_) => self.status(format!("{} ({} lines)", crate::files::shown(path), g.lines().count())),
+                Err(e) => self.error(e),
             }
             return;
         }
@@ -514,8 +533,8 @@ impl App {
         for (k, g) in progs {
             let g = if dry { post::dry_run(g) } else { g.clone() };
             let target = path.with_file_name(format!("{stem}-sheet{}.{ext}", k + 1));
-            if let Err(e) = std::fs::write(&target, &g) {
-                self.error(e.to_string());
+            if let Err(e) = crate::files::write(&target, &g) {
+                self.error(e);
                 return;
             }
             names.push(target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
@@ -554,23 +573,42 @@ impl App {
         self.zoom_extents();
     }
 
-    pub fn open_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter("All supported", &["sfg", "dxf", "svg", "png", "jpg", "jpeg", "bmp", "webp", "gif", "nc", "tap", "gcode", "ngc"])
-            .add_filter("SheetForge project", &["sfg"])
-            .add_filter("Drawings", &["dxf", "svg"])
-            .add_filter("Images (trace)", &["png", "jpg", "jpeg", "bmp", "webp", "gif"])
-            .add_filter("G-code (preview)", &["nc", "tap", "gcode", "ngc"])
-            .pick_file()
-        {
-            self.open_path(&p);
+    /// Ask for a file and act on it (now on the desktop; when the browser hands it over on
+    /// the web).
+    pub fn pick_file(&mut self, kind: crate::files::Pick, filters: crate::files::Filters) {
+        if let Some(p) = crate::files::pick(kind, filters, &self.egui_ctx) {
+            self.on_picked(kind, p);
         }
+    }
+
+    pub fn on_picked(&mut self, kind: crate::files::Pick, p: PathBuf) {
+        use crate::files::Pick;
+        match kind {
+            Pick::Open => self.open_path(&p),
+            Pick::Trace => self.dialogs.open_trace(&p),
+            Pick::Underlay => {
+                self.checkpoint();
+                self.doc.underlay = Some(sheetforge_core::doc::Underlay { path: p.display().to_string(), pos: v2(12.7, 12.7), width: 12.0 * 25.4, opacity: 0.5, visible: true });
+                self.zoom_extents();
+            }
+        }
+    }
+
+    pub fn open_dialog(&mut self) {
+        let filters: crate::files::Filters = &[
+            ("All supported", &["sfg", "dxf", "svg", "png", "jpg", "jpeg", "bmp", "webp", "gif", "nc", "tap", "gcode", "ngc"]),
+            ("SheetForge project", &["sfg"]),
+            ("Drawings", &["dxf", "svg"]),
+            ("Images (trace)", crate::files::IMAGES),
+            ("G-code (preview)", &["nc", "tap", "gcode", "ngc"]),
+        ];
+        self.pick_file(crate::files::Pick::Open, filters);
     }
 
     pub fn open_path(&mut self, p: &Path) {
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         match ext.as_str() {
-            "sfg" | "json" => match std::fs::read_to_string(p).map_err(|e| e.to_string()).and_then(|s| Document::load_json(&s)) {
+            "sfg" | "json" => match sheetforge_core::util::read_text(p).map_err(|e| e.to_string()).and_then(|s| Document::load_json(&s)) {
                 Ok(d) => {
                     self.checkpoint();
                     self.doc = d;
@@ -584,7 +622,7 @@ impl App {
                 Err(e) => self.error(format!("Could not open project: {e}")),
             },
             "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" => self.dialogs.open_trace(p),
-            "nc" | "tap" | "gcode" | "ngc" | "txt" => match std::fs::read_to_string(p) {
+            "nc" | "tap" | "gcode" | "ngc" | "txt" => match sheetforge_core::util::read_text(p) {
                 Ok(s) => {
                     let g = import::parse_gcode(&s);
                     self.status(format!("G-code preview: {} moves, {} pierces from {}", g.paths.len(), g.pierces.len(), p.display()));
@@ -600,12 +638,7 @@ impl App {
     }
 
     pub fn import_dialog(&mut self) {
-        if let Some(p) = rfd::FileDialog::new()
-            .add_filter("Drawings & images", &["dxf", "svg", "png", "jpg", "jpeg", "bmp", "webp", "gif"])
-            .pick_file()
-        {
-            self.open_path(&p);
-        }
+        self.pick_file(crate::files::Pick::Open, &[("Drawings & images", &["dxf", "svg", "png", "jpg", "jpeg", "bmp", "webp", "gif"])]);
     }
 
     pub fn import_path(&mut self, p: &Path) {
@@ -613,7 +646,7 @@ impl App {
         let opts = ImportOpts { unitless_scale: self.doc.units.scale(), ..Default::default() };
         let res = match ext.as_str() {
             "dxf" => import::import_dxf(p, &opts),
-            "svg" => std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| import::import_svg(&b, self.fonts.as_ref().map(|f| Arc::new(f.fontdb().clone())), &opts)),
+            "svg" => sheetforge_core::util::read_file(p).map_err(|e| e.to_string()).and_then(|b| import::import_svg(&b, self.fonts.as_ref().map(|f| Arc::new(f.fontdb().clone())), &opts)),
             _ => Err(format!("Unsupported file type: .{ext}")),
         };
         match res {
@@ -665,17 +698,18 @@ impl App {
 
     pub fn save(&mut self, save_as: bool) {
         let path = if save_as || self.path.is_none() {
-            match rfd::FileDialog::new().add_filter("SheetForge project", &["sfg"]).set_file_name("design.sfg").save_file() {
+            let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "design.sfg".into());
+            match crate::files::save_path(None, &[("SheetForge project", &["sfg"])], &name) {
                 Some(p) => p.with_extension("sfg"),
                 None => return,
             }
         } else {
             self.path.clone().unwrap()
         };
-        match std::fs::write(&path, self.doc.save_json()) {
+        match crate::files::write(&path, self.doc.save_json()) {
             Ok(_) => {
                 self.saved_doc = self.doc.clone();
-                self.status(format!("Saved {}", path.display()));
+                self.status(crate::files::shown(&path));
                 self.push_recent(&path);
                 self.path = Some(path);
             }
@@ -688,20 +722,21 @@ impl App {
             "dxf" => ("DXF", "dxf"),
             _ => ("SVG", "svg"),
         };
-        let Some(path) = rfd::FileDialog::new().add_filter(filter, &[ext]).set_file_name(format!("export.{ext}")).save_file() else { return };
+        let Some(path) = crate::files::save_path(None, &[(filter, &[ext])], &format!("export.{ext}")) else { return };
         let res = match kind {
-            "dxf" => sheetforge_core::export::export_dxf(&self.doc, self.doc.units).and_then(|b| std::fs::write(&path, b).map_err(|e| e.to_string())),
-            _ => std::fs::write(&path, sheetforge_core::export::export_svg(&self.doc)).map_err(|e| e.to_string()),
+            "dxf" => sheetforge_core::export::export_dxf(&self.doc, self.doc.units).and_then(|b| crate::files::write(&path, b)),
+            _ => crate::files::write(&path, sheetforge_core::export::export_svg(&self.doc)),
         };
         match res {
-            Ok(_) => self.status(format!("Exported {}", path.display())),
+            Ok(_) => self.status(crate::files::shown(&path)),
             Err(e) => self.error(e),
         }
     }
 
     fn welcome_card(&mut self, ui: &mut egui::Ui) {
         let rect = ui.max_rect();
-        let size = egui::vec2(460.0, 330.0);
+        // Fits a phone screen: narrower card, buttons wrap onto two rows.
+        let size = egui::vec2(460.0f32.min(rect.width() - 16.0).max(200.0), 330.0);
         let r = egui::Rect::from_center_size(rect.center(), size);
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(r));
         egui::Frame::new().fill(theme::PANEL.gamma_multiply(0.97)).stroke(egui::Stroke::new(1.0, theme::BORDER)).corner_radius(12).inner_margin(18).show(&mut child, |ui| {
@@ -709,14 +744,12 @@ impl App {
             ui.label(RichText::new("SheetForge").size(22.0).strong().color(theme::ACCENT));
             ui.label(RichText::new("Plasma CAD/CAM — draw, nest, cut.").color(theme::TEXT_DIM));
             ui.add_space(10.0);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if icons::big_button(ui, Icon::Import, "Import art", false, "DXF or SVG (or drag a file onto the window)").clicked() {
                     self.import_dialog();
                 }
-                if icons::big_button(ui, Icon::Image, "Trace image", false, "Turn a PNG/JPG into cut paths").clicked()
-                    && let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_file()
-                {
-                    self.dialogs.open_trace(&p);
+                if icons::big_button(ui, Icon::Image, "Trace image", false, "Turn a PNG/JPG into cut paths").clicked() {
+                    self.pick_file(crate::files::Pick::Trace, &[("Images", crate::files::IMAGES)]);
                 }
                 if icons::big_button(ui, Icon::Gear, "Make a part", false, "Flanges, gears, signs, mandalas…").clicked() {
                     self.dialogs.generator_open = true;
@@ -730,7 +763,7 @@ impl App {
                 }
             });
             ui.add_space(8.0);
-            if !self.recent.is_empty() {
+            if !self.recent.is_empty() && !crate::files::WEB {
                 ui.label(RichText::new("RECENT").small().strong().color(theme::TEXT_DIM));
                 for r in self.recent.clone().into_iter().take(5) {
                     let name = Path::new(&r).file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or(r.clone());
@@ -739,11 +772,15 @@ impl App {
                     }
                 }
             } else {
-                ui.label(RichText::new("Tip: drop DXF, SVG, PNG or .nc files anywhere on the window.").color(theme::TEXT_DIM));
+                ui.add(egui::Label::new(RichText::new(if crate::files::WEB {
+                    "Tip: drop DXF, SVG, PNG or .nc files on the page, or tap Import. Everything stays on this device."
+                } else {
+                    "Tip: drop DXF, SVG, PNG or .nc files anywhere on the window."
+                }).color(theme::TEXT_DIM)).wrap());
             }
             ui.add_space(6.0);
             let m = self.machine();
-            ui.label(RichText::new(format!("Machine: {} · post: {}", m.name, m.post)).small().color(theme::TEXT_DIM));
+            ui.add(egui::Label::new(RichText::new(format!("Machine: {} · post: {}", m.name, m.post)).small().color(theme::TEXT_DIM)).wrap());
         });
     }
 
@@ -784,12 +821,12 @@ impl App {
 
     pub fn export_job_sheet(&mut self) {
         let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "job".into());
-        let Some(path) = rfd::FileDialog::new().add_filter("HTML", &["html"]).set_file_name(format!("{stem}-job-sheet.html")).save_file() else { return };
+        let Some(path) = crate::files::save_path(None, &[("HTML", &["html"])], &format!("{stem}-job-sheet.html")) else { return };
         let fonts = self.fonts.clone();
         let ctx = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), config_dir: Some(config_dir()), machines: &self.lib.machines, posts: &self.lib.posts, tools: &self.lib.tools };
         let html = sheetforge_core::api::job_sheet_html(&self.doc, &ctx, &stem);
-        match std::fs::write(&path, html) {
-            Ok(_) => self.status(format!("Job sheet written to {}", path.display())),
+        match crate::files::write(&path, html) {
+            Ok(_) => self.status(format!("Job sheet: {}", crate::files::shown(&path))),
             Err(e) => self.error(e.to_string()),
         }
     }
@@ -798,7 +835,7 @@ impl App {
         match self.post_sheets() {
             Ok(progs) => {
                 let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "program".into());
-                if let Some(path) = rfd::FileDialog::new().add_filter("G-code", &["nc", "tap"]).set_file_name(format!("{stem}-DRYRUN.nc")).save_file() {
+                if let Some(path) = crate::files::save_path(None, &[("G-code", &["nc", "tap"])], &format!("{stem}-DRYRUN.nc")) {
                     self.write_sheets(&path, &progs, true);
                 }
             }
@@ -813,7 +850,7 @@ impl App {
                 let ext = self.post_for(&m).map(|p| p.extension.clone()).unwrap_or_else(|| "nc".into());
                 let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "program".into());
                 let title = if progs.len() > 1 { format!("Save G-code ({} sheets → one file each)", progs.len()) } else { "Save G-code".into() };
-                if let Some(path) = rfd::FileDialog::new().set_title(title).add_filter("G-code", &[ext.as_str(), "nc", "tap"]).set_file_name(format!("{stem}.{ext}")).save_file() {
+                if let Some(path) = crate::files::save_path(Some(&title), &[("G-code", &[ext.as_str(), "nc", "tap"])], &format!("{stem}.{ext}")) {
                     self.write_sheets(&path, &progs, false);
                 }
             }
@@ -1149,10 +1186,30 @@ impl App {
             self.inbox_seen.remove(&p);
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             let before = self.doc.entities.len();
-            self.open_path(&p);
+            let is_project = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sfg") || e.eq_ignore_ascii_case("json"));
+            if is_project {
+                // A project in the inbox adds its shapes; it never replaces the drawing you're
+                // working on (or becomes the file Save writes to).
+                match sheetforge_core::util::read_text(&p).map_err(|e| e.to_string()).and_then(|t| Document::load_json(&t)) {
+                    Ok(d) => {
+                        let mut imp = import::Imported::default();
+                        for e in &d.entities {
+                            let layer = d.layer(e.layer).map(|l| l.name.clone()).unwrap_or_else(|| "Inbox".into());
+                            match imp.layers.iter_mut().find(|(n, _)| *n == layer) {
+                                Some((_, v)) => v.extend(e.contours.iter().cloned()),
+                                None => imp.layers.push((layer, e.contours.clone())),
+                            }
+                        }
+                        self.add_imported(imp, &name, true);
+                    }
+                    Err(e) => self.error(format!("Inbox: {name}: {e}")),
+                }
+            } else {
+                self.open_path(&p);
+            }
             let done = dir.join("imported");
             let _ = std::fs::create_dir_all(&done);
-            let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+            let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let _ = std::fs::rename(&p, done.join(format!("{stamp}-{name}")));
             let added = self.doc.entities.len().saturating_sub(before);
             self.status(format!("Inbox: imported {name} ({added} shapes)"));
@@ -1387,9 +1444,23 @@ impl App {
     }
 
     fn handle_drops(&mut self, ctx: &egui::Context) {
-        let files: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
-        for f in files {
-            self.open_path(&f);
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let files: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().map(|f| f.path().to_path_buf()).filter(|p| !p.as_os_str().is_empty()).collect());
+            for f in files {
+                self.open_path(&f);
+            }
+        }
+        // In a browser, dropped files are read in the background and arrive as picked files.
+        #[cfg(target_arch = "wasm32")]
+        {
+            let handles = ctx.input(|i| i.raw.dropped_files.clone());
+            if !handles.is_empty() {
+                crate::files::read_dropped(handles, ctx);
+            }
+        }
+        for (kind, p) in crate::files::take_picked() {
+            self.on_picked(kind, p);
         }
     }
 
@@ -1411,33 +1482,66 @@ impl App {
         self.ribbon = r;
     }
 
-    fn ribbon_ui(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 4.0;
-            let tabs = [
-                (Ribbon::Draw, "Draw", "1", "Draw and bring art in: open, import, save, lines, shapes, text, constraint sketches, and Trace (pictures to cut paths)."),
-                (Ribbon::Modify, "Modify", "2", "Change shapes you already have: rotate, mirror, array, offset, corners, union/subtract, weld letters, join open paths, bridges, backing plate, centre on the sheet."),
-                (Ribbon::Cam, "Cut (CAM)", "3", "How it gets cut: toolpath and metal preview, hole preview, start points, nesting, the design check, machine, posts, cut chart and kerf wizard. Then Save .nc for the table."),
-                (Ribbon::Make, "Make", "4", "Ready-made parts and makers: sign, monogram, stacked layers, text on a curve, flanges, gussets, brackets, gears, sprockets, mandalas, bolt circles, pattern fill and scripts."),
-                (Ribbon::Simulate, "Simulate", "5", "Watch a 3D model of your table run the real G-code: probing, pierces, cut heights, THC, with a timeline and run time."),
-            ];
-            for (r, name, key, tip) in tabs {
-                let sel = self.ribbon == r;
-                let txt = RichText::new(name).size(13.0).strong().color(if sel { egui::Color32::WHITE } else { theme::TEXT });
-                let btn = egui::Button::new(txt)
-                    .min_size(egui::vec2(96.0, 26.0))
-                    .corner_radius(5.0)
-                    .fill(if sel { theme::ACCENT_DIM } else { theme::PANEL_HI })
-                    .stroke(egui::Stroke::new(1.0, if sel { theme::ACCENT } else { theme::BORDER }));
-                if ui.add(btn).on_hover_text(format!("{tip}\n\nShortcut: Alt+{key}")).clicked() {
-                    self.set_ribbon(r);
-                }
+    /// The Draw / Modify / Cut / Make / Simulate buttons.
+    fn ribbon_tabs(&mut self, ui: &mut egui::Ui) {
+        let tabs = [
+            (Ribbon::Draw, "Draw", "1", "Draw and bring art in: open, import, save, lines, shapes, text, constraint sketches, and Trace (pictures to cut paths)."),
+            (Ribbon::Modify, "Modify", "2", "Change shapes you already have: rotate, mirror, array, offset, corners, union/subtract, weld letters, join open paths, bridges, backing plate, centre on the sheet."),
+            (Ribbon::Cam, "Cut (CAM)", "3", "How it gets cut: toolpath and metal preview, hole preview, start points, nesting, the design check, machine, posts, cut chart and kerf wizard. Then Save .nc for the table."),
+            (Ribbon::Make, "Make", "4", "Ready-made parts and makers: sign, monogram, stacked layers, text on a curve, flanges, gussets, brackets, gears, sprockets, mandalas, bolt circles, pattern fill and scripts."),
+            (Ribbon::Simulate, "Simulate", "5", "Watch a 3D model of your table run the real G-code: probing, pierces, cut heights, THC, with a timeline and run time."),
+        ];
+        let w = if self.narrow(ui.ctx()) { 76.0 } else { 96.0 };
+        for (r, name, key, tip) in tabs {
+            let sel = self.ribbon == r;
+            let txt = RichText::new(name).size(13.0).strong().color(if sel { egui::Color32::WHITE } else { theme::TEXT });
+            let btn = egui::Button::new(txt)
+                .min_size(egui::vec2(w, 26.0))
+                .corner_radius(5.0)
+                .fill(if sel { theme::ACCENT_DIM } else { theme::PANEL_HI })
+                .stroke(egui::Stroke::new(1.0, if sel { theme::ACCENT } else { theme::BORDER }));
+            if ui.add(btn).on_hover_text(format!("{tip}\n\nShortcut: Alt+{key}")).clicked() {
+                self.set_ribbon(r);
             }
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(self.title()).color(theme::TEXT_DIM).small());
+        }
+    }
+
+    fn panel_toggles(&mut self, ui: &mut egui::Ui, left: bool) {
+        if left {
+            if self.ribbon != Ribbon::Simulate {
+                ui.toggle_value(&mut self.show_left, RichText::new("◀ Objects").small()).on_hover_text("Show or hide the left panel: layers, shapes, operations and parts");
+            }
+        } else {
+            ui.toggle_value(&mut self.show_right, RichText::new("Properties ▶").small())
+                .on_hover_text("Show or hide the right panel: sheet & machine, the selection's size and settings, the operation editor");
+        }
+    }
+
+    fn ribbon_ui(&mut self, ui: &mut egui::Ui) {
+        if self.narrow(ui.ctx()) {
+            // Small screen: panel buttons first, then the tabs, swiping sideways if needed.
+            egui::ScrollArea::horizontal().id_salt("ribbon_tabs").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    self.panel_toggles(ui, true);
+                    self.panel_toggles(ui, false);
+                    self.ribbon_tabs(ui);
+                });
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 4.0;
+                self.ribbon_tabs(ui);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.panel_toggles(ui, false);
+                    self.panel_toggles(ui, true);
+                    ui.add(egui::Label::new(RichText::new(self.title()).color(theme::TEXT_DIM).small()).truncate());
+                });
+            });
+        }
         ui.add_space(2.0);
+        // The tool row swipes sideways when it doesn't fit (phones, small windows).
+        egui::ScrollArea::horizontal().id_salt("ribbon_tools").show(ui, |ui| {
         ui.horizontal(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             let group_sep = |ui: &mut egui::Ui| {
@@ -1496,10 +1600,8 @@ impl App {
                             self.new_sketch();
                         }
                     }
-                    if icons::big_button(ui, Icon::Image, "Trace", false, "Trace an image into cut paths").clicked()
-                        && let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_file()
-                    {
-                        self.dialogs.open_trace(&p);
+                    if icons::big_button(ui, Icon::Image, "Trace", false, "Trace an image into cut paths").clicked() {
+                        self.pick_file(crate::files::Pick::Trace, &[("Images", crate::files::IMAGES)]);
                     }
                 }
                 Ribbon::Modify => {
@@ -1676,6 +1778,7 @@ impl App {
                 }
             }
         });
+        });
     }
 
     fn tool_options_ui(&mut self, ui: &mut egui::Ui) {
@@ -1769,9 +1872,14 @@ impl App {
                 let (msg, t) = &self.status_msg;
                 let age = self.time - t;
                 let col = if age < 3.0 { theme::TEXT } else { theme::TEXT_DIM };
-                ui.label(RichText::new(msg).color(col));
+                ui.add(egui::Label::new(RichText::new(msg).color(col)).truncate()).on_hover_text(msg);
             });
         });
+    }
+
+    /// A small screen (phone or small tablet): folds panels away and keeps popups out of the way.
+    pub fn narrow(&self, ctx: &egui::Context) -> bool {
+        ctx.content_rect().width() < 900.0
     }
 
     fn sim_bar(&mut self, ui: &mut egui::Ui) {
@@ -1818,7 +1926,8 @@ impl App {
                 if ui.button("Import… (Ctrl+I)").clicked() {
                     self.import_dialog();
                 }
-                let recent = self.recent.clone();
+                // A browser can't reopen files by path: no recent list there.
+                let recent = if crate::files::WEB { vec![] } else { self.recent.clone() };
                 ui.add_enabled_ui(!recent.is_empty(), |ui| {
                     ui.menu_button("Open recent", |ui| {
                         for r in recent {
@@ -1837,12 +1946,8 @@ impl App {
                     self.save(true);
                 }
                 ui.separator();
-                if ui.button("Place reference image…").on_hover_text("A picture behind the drawing to trace over by hand").clicked()
-                    && let Some(p) = rfd::FileDialog::new().add_filter("Images", &["png", "jpg", "jpeg", "bmp", "webp", "gif"]).pick_file()
-                {
-                    self.checkpoint();
-                    self.doc.underlay = Some(sheetforge_core::doc::Underlay { path: p.display().to_string(), pos: v2(12.7, 12.7), width: 12.0 * 25.4, opacity: 0.5, visible: true });
-                    self.zoom_extents();
+                if ui.button("Place reference image…").on_hover_text("A picture behind the drawing to trace over by hand").clicked() {
+                    self.pick_file(crate::files::Pick::Underlay, &[("Images", crate::files::IMAGES)]);
                 }
                 ui.separator();
                 if ui.button("Export DXF…").clicked() {
@@ -1858,6 +1963,7 @@ impl App {
                     self.export_job_sheet();
                 }
                 ui.separator();
+                #[cfg(not(target_arch = "wasm32"))]
                 ui.menu_button("Inbox folder", |ui| {
                     let mut on = self.inbox.is_some();
                     if ui.checkbox(&mut on, "Import files dropped in the inbox").changed() {
@@ -1870,6 +1976,7 @@ impl App {
                             let opener = if cfg!(windows) { "explorer" } else if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
                             let _ = std::process::Command::new(opener).arg(&dir).spawn();
                         }
+                        #[cfg(not(target_arch = "wasm32"))]
                         if ui.button("Choose folder…").clicked()
                             && let Some(p) = rfd::FileDialog::new().set_directory(&dir).pick_folder()
                         {
@@ -1878,9 +1985,12 @@ impl App {
                     }
                     ui.label(RichText::new("The SolidCraft plugin and Fusion add-in drop parts here.").small().color(theme::TEXT_DIM));
                 });
-                ui.separator();
-                if ui.button("Quit").clicked() {
-                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                #[cfg(not(target_arch = "wasm32"))]
+                {
+                    ui.separator();
+                    if ui.button("Quit").clicked() {
+                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
                 }
             });
             ui.menu_button("Edit", |ui| {
@@ -2066,6 +2176,14 @@ impl eframe::App for App {
             self.refresh_toolpath();
         }
 
+        // Small screen (phone, small tablet): start with the side panels folded away.
+        if !self.layout_checked {
+            self.layout_checked = true;
+            if self.narrow(&ctx) {
+                self.show_left = false;
+                self.show_right = false;
+            }
+        }
         egui::Panel::top("menubar").frame(egui::Frame::new().fill(theme::PANEL_LO).inner_margin(egui::Margin::symmetric(6, 2))).show(ui, |ui| {
             self.menu_bar(ui);
         });
@@ -2080,9 +2198,11 @@ impl eframe::App for App {
             egui::Panel::bottom("twintime").frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| {
                 self.twin_timeline(ui);
             });
-            egui::Panel::right("twinright").resizable(true).default_size(330.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
-                self.twin_side_panel(ui);
-            });
+            if self.show_right {
+                egui::Panel::right("twinright").resizable(true).default_size(330.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
+                    self.twin_side_panel(ui);
+                });
+            }
             egui::CentralPanel::no_frame().show(ui, |ui| {
                 self.twin_view(ui);
             });
@@ -2111,12 +2231,16 @@ impl eframe::App for App {
                 self.sim_bar(ui);
             });
         }
-        egui::Panel::left("left").resizable(true).default_size(250.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
-            crate::panels::left_panel(self, ui);
-        });
-        egui::Panel::right("right").resizable(true).default_size(290.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
-            crate::panels::right_panel(self, ui);
-        });
+        if self.show_left {
+            egui::Panel::left("left").resizable(true).default_size(250.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
+                crate::panels::left_panel(self, ui);
+            });
+        }
+        if self.show_right {
+            egui::Panel::right("right").resizable(true).default_size(290.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
+                crate::panels::right_panel(self, ui);
+            });
+        }
         egui::CentralPanel::no_frame().show(ui, |ui| {
             self.canvas_ui(ui);
             if self.doc.entities.is_empty() && self.tool == Tool::Select && self.gcode_preview.is_none() {

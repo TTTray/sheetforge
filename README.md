@@ -141,6 +141,17 @@ cargo build --release
 
 Linux needs the usual X11/Wayland development libraries.
 
+**In a browser (phone, tablet, any computer)**: SheetForge also builds for the web. Everything still runs on the device; nothing is uploaded.
+
+```bash
+rustup target add wasm32-unknown-unknown
+cargo install wasm-bindgen-cli --version 0.2.130   # match the version in Cargo.lock
+./scripts/build-web.sh      # builds into web/
+./scripts/serve-web.sh      # prints a link your phone can open on the same Wi-Fi
+```
+
+The web version opens files with the browser's picker (or drag and drop), and Save / Save .nc download the file. Side panels fold away on small screens (◀ Objects / Properties ▶ buttons), and the tab and tool rows swipe sideways. A phone-first layout is still to come; a tablet or a phone held sideways works best for now.
+
 ## AI / MCP
 
 ```bash
@@ -148,6 +159,8 @@ claude mcp add sheetforge -- /path/to/sheetforge-mcp
 ```
 
 When the app is running (it listens on `127.0.0.1:27879`, localhost only), tools act on the open document and you watch it happen. When it isn't, the server works headless, and `launch_app` opens the window with the drawing. Start the app with `--no-control` to turn the port off.
+
+The port only answers requests that carry a secret token. The app makes a new one at every start and saves it in `control-token` in the SheetForge config folder (`~/.config/sheetforge`, `%APPDATA%\SheetForge` on Windows), readable only by you. The MCP server, `sheetforge send` and the CAD add-ins read it from there. Commands can only write their own kinds of files (`.nc`, `.sfg`, `.dxf`, `.svg`, `.html`, `.png`).
 
 Try asking:
 - "Trace `eagle.jpg` 24 inches wide, main piece only, and nest it on the sheet."

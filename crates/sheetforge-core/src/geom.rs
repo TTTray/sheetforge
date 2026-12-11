@@ -390,12 +390,12 @@ impl Contour {
         Contour::new(verts, false)
     }
     pub fn polygon(c: V2, r: f64, sides: usize, rot: f64) -> Self {
-        let sides = sides.max(3);
+        let sides = sides.clamp(3, 10_000);
         let pts: Vec<V2> = (0..sides).map(|i| c + V2::from_angle(rot + TAU * i as f64 / sides as f64) * r).collect();
         Contour::polyline(&pts, true)
     }
     pub fn star(c: V2, r_out: f64, r_in: f64, points: usize, rot: f64) -> Self {
-        let n = points.max(2) * 2;
+        let n = points.clamp(2, 10_000) * 2;
         let pts: Vec<V2> = (0..n)
             .map(|i| {
                 let r = if i % 2 == 0 { r_out } else { r_in };

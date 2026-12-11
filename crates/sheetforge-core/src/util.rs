@@ -1,6 +1,8 @@
 //! Small helpers without extra dependencies.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+use web_time::{SystemTime, UNIX_EPOCH};
 
 /// "YYYY-MM-DD HH:MM UTC" from the system clock.
 pub fn now_string() -> String {
@@ -34,4 +36,38 @@ pub fn fmt_duration(s: f64) -> String {
     let total = t.round() as u64;
     let (h, m, sec) = (total / 3600, (total % 3600) / 60, total % 60);
     if h > 0 { format!("{h}h {m:02}m {sec:02}s") } else { format!("{m}m {sec:02}s") }
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Files handed in without a real path (the web build: uploads, the phone's file picker)
+// ---------------------------------------------------------------------------------------------
+
+static MEMORY_FILES: Mutex<Vec<(PathBuf, Arc<Vec<u8>>)>> = Mutex::new(Vec::new());
+
+/// Keep a file's bytes under `path` so the importers can read it like a file on disk.
+pub fn put_file(path: &Path, bytes: Vec<u8>) {
+    if let Ok(mut m) = MEMORY_FILES.lock() {
+        m.retain(|(p, _)| p != path);
+        // A handful at most: drop the oldest past that.
+        if m.len() >= 8 {
+            m.remove(0);
+        }
+        m.push((path.to_path_buf(), Arc::new(bytes)));
+    }
+}
+
+/// Read a file: one handed in with `put_file` first, else from disk.
+pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
+    if let Ok(m) = MEMORY_FILES.lock()
+        && let Some((_, b)) = m.iter().find(|(p, _)| p == path)
+    {
+        return Ok(b.as_ref().clone());
+    }
+    std::fs::read(path)
+}
+
+/// `read_file` as text.
+pub fn read_text(path: &Path) -> std::io::Result<String> {
+    String::from_utf8(read_file(path)?).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }

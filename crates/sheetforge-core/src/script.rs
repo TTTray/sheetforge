@@ -106,6 +106,19 @@ for i in 0..8 {
     ),
 ];
 
+/// Most shapes and text items one script may draw.
+const MAX_SHAPES: usize = 200_000;
+const MAX_TEXTS: usize = 2_000;
+
+/// Add a drawn shape: skipped past the limit, or if it has impossible coordinates.
+fn keep(out: &mut Vec<Contour>, c: Contour) {
+    let b = c.bbox();
+    let finite = [b.min.x, b.min.y, b.max.x, b.max.y].iter().all(|v| v.is_finite() && v.abs() < 1e9);
+    if out.len() < MAX_SHAPES && finite {
+        out.push(c);
+    }
+}
+
 /// Run a script. `fonts` enables text().
 pub fn run(src: &str, units: Units, fonts: Option<&FontLib>) -> Result<ScriptOutput, String> {
     let out: Rc<RefCell<Vec<Contour>>> = Rc::new(RefCell::new(vec![]));
@@ -115,6 +128,13 @@ pub fn run(src: &str, units: Units, fonts: Option<&FontLib>) -> Result<ScriptOut
     let mut engine = Engine::new();
     engine.set_max_operations(80_000_000);
     engine.set_max_expr_depths(128, 64);
+    // Scripts draw shapes and nothing else: no loading other script files from disk, and no
+    // giant strings / arrays / maps that would eat all the memory.
+    engine.set_module_resolver(rhai::module_resolvers::DummyModuleResolver::new());
+    engine.set_max_string_size(1_000_000);
+    engine.set_max_array_size(1_000_000);
+    engine.set_max_map_size(100_000);
+    engine.set_max_call_levels(64);
 
     // Math helpers that accept ints or floats.
     engine.register_fn("sin", |x: Dynamic| f(&x).sin());
@@ -154,7 +174,7 @@ pub fn run(src: &str, units: Units, fonts: Option<&FontLib>) -> Result<ScriptOut
             let out = out.clone();
             engine.register_fn($name, move |$($a: Dynamic),*| {
                 let c: Contour = $body;
-                out.borrow_mut().push(c);
+                keep(&mut out.borrow_mut(), c);
             });
         }};
     }
@@ -178,7 +198,7 @@ pub fn run(src: &str, units: Units, fonts: Option<&FontLib>) -> Result<ScriptOut
                 })
                 .collect();
             if v.len() >= 2 {
-                out.borrow_mut().push(crate::curves::fit_arcs(&v, closed, 0.01));
+                keep(&mut out.borrow_mut(), crate::curves::fit_arcs(&v, closed, 0.01));
             }
         });
     }
@@ -187,18 +207,27 @@ pub fn run(src: &str, units: Units, fonts: Option<&FontLib>) -> Result<ScriptOut
     {
         let texts = texts.clone();
         engine.register_fn("text", move |t: &str, x: Dynamic, y: Dynamic, size: Dynamic| {
-            texts.borrow_mut().push(TextSpec { text: t.to_string(), pos: p(&x, &y), size: f(&size) * s, ..Default::default() });
+            let mut tx = texts.borrow_mut();
+            if tx.len() < MAX_TEXTS {
+                tx.push(TextSpec { text: t.chars().take(500).collect(), pos: p(&x, &y), size: f(&size) * s, ..Default::default() });
+            }
         });
     }
     {
         let texts = texts.clone();
         engine.register_fn("text_arc", move |t: &str, x: Dynamic, y: Dynamic, size: Dynamic, r: Dynamic| {
-            texts.borrow_mut().push(TextSpec { text: t.to_string(), pos: p(&x, &y), size: f(&size) * s, arc_radius: f(&r) * s, align: crate::text::Align::Center, ..Default::default() });
+            let mut tx = texts.borrow_mut();
+            if tx.len() < MAX_TEXTS {
+                tx.push(TextSpec { text: t.chars().take(500).collect(), pos: p(&x, &y), size: f(&size) * s, arc_radius: f(&r) * s, align: crate::text::Align::Center, ..Default::default() });
+            }
         });
     }
 
     engine.run(src).map_err(|e: Box<EvalAltResult>| format!("{e}"))?;
     let mut contours = out.borrow().clone();
+    if contours.len() >= MAX_SHAPES {
+        log.borrow_mut().push(format!("Stopped at {MAX_SHAPES} shapes"));
+    }
     let pending = texts.borrow().clone();
     if !pending.is_empty() {
         match fonts {

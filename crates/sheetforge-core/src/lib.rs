@@ -18,6 +18,7 @@ pub mod script;
 pub mod sim;
 pub mod sketch;
 pub mod text;
+pub mod control_auth;
 pub mod util;
 
 pub use doc::{Document, Id, Units};

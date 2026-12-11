@@ -164,7 +164,10 @@ pub fn expand_opt(tpl: &str, vars: &HashMap<&str, Val>, decimals: usize, force_d
                 let name = &after[..j];
                 match vars.get(name) {
                     Some(Val::Num(n)) => out.push_str(&if force_decimal { fmt_num_dec(*n, decimals) } else { fmt_num(*n, decimals) }),
-                    Some(Val::Str(t)) => out.push_str(t),
+                    // Text from the drawing (names, file names, material…) never adds a line:
+                    // a newline in a name would otherwise become a G-code block that moves
+                    // the machine.
+                    Some(Val::Str(t)) => out.extend(t.chars().filter(|c| !c.is_control())),
                     Some(Val::Bool(b)) => out.push_str(if *b { "1" } else { "0" }),
                     None => {}
                 }
@@ -246,7 +249,17 @@ impl Post {
         let max_feed = input.toolpath.cuts.iter().map(|c| c.feed).fold(0.0, f64::max) * sc;
         base.insert("program_speed", Val::Num(max_feed.round()));
         let comment = |t: &str| -> String {
-            let safe: String = t.chars().map(|c| if c == '(' || c == ')' { '[' } else { c }).collect();
+            // Nothing that could end the comment early or start a new block: brackets become
+            // [ ], comment/program characters and control characters (newlines) are dropped.
+            let safe: String = t
+                .chars()
+                .filter(|c| !c.is_control() && !matches!(c, ';' | '%'))
+                .map(|c| match c {
+                    '(' => '[',
+                    ')' => ']',
+                    c => c,
+                })
+                .collect();
             self.comment.replace("{text}", &safe)
         };
         base.insert("comment_filename", Val::Str(comment(input.filename)));
@@ -258,6 +271,19 @@ impl Post {
         let mut pos = V2 { x: f64::NAN, y: f64::NAN };
         for (ci, cut) in input.toolpath.cuts.iter().enumerate() {
             let Some(op) = input.doc.operations.get(cut.op) else { continue };
+            // Never post a coordinate that isn't a real number (NaN/infinity from broken input).
+            let finite = |q: V2| q.x.is_finite() && q.y.is_finite();
+            if !finite(cut.pierce)
+                || cut.moves.iter().any(|m| match *m {
+                    Move::Line { to } => !finite(to),
+                    Move::Arc { to, c, .. } => !finite(to) || !finite(c),
+                })
+                || !cut.feed.is_finite()
+                || (cut.feed <= 0.0 && !cut.mark)
+            {
+                em.push_block(&self.comment.replace("{text}", "skipped a cut with invalid coordinates or zero feed"));
+                continue;
+            }
             let t = &op.tool;
             let mut v = base.clone();
             v.insert("op_name", Val::Str(op.name.clone()));
@@ -323,6 +349,7 @@ impl Post {
                     } else {
                         String::new()
                     };
+                    let had_feed = !fstr.is_empty();
                     v.insert("F", Val::Str(fstr));
                     match piece {
                         Move::Line { to } => {
@@ -332,6 +359,25 @@ impl Post {
                             p = to;
                         }
                         Move::Arc { to, c, ccw } => {
+                            // An arc whose end rounds to (nearly) its start would be read by the
+                            // controller as a whole circle and gouge the part. Unless it really
+                            // goes most of the way round, write it as a straight move.
+                            let unit = 10f64.powi(d.min(9) as i32);
+                            let q = |x: f64| (x * sc * unit).round();
+                            let steps = (q(to.x) - q(p.x)).abs() + (q(to.y) - q(p.y)).abs();
+                            let big = matches!(piece.seg(p), Seg::Arc { sweep, .. } if sweep.abs() > std::f64::consts::PI);
+                            if steps <= 2.0 && !big {
+                                if steps > 0.0 {
+                                    v.insert("x", Val::Num(to.x * sc));
+                                    v.insert("y", Val::Num(to.y * sc));
+                                    em.push_block(&expand(&self.line, &v, d));
+                                } else if had_feed {
+                                    // Nothing written: the feed still has to go out on the next move.
+                                    last_feed = None;
+                                }
+                                p = to;
+                                continue;
+                            }
                             v.insert("x", Val::Num(to.x * sc));
                             v.insert("y", Val::Num(to.y * sc));
                             v.insert("i", Val::Num((c.x - p.x) * sc));
@@ -662,5 +708,28 @@ mod tests {
         let mark = &mark[..mark.find("M5").unwrap()];
         assert!(mark.contains("Z0.05"), "mark height in the pierce block: {mark}");
         assert!(mark.contains("P0.25"), "mark time as the dwell: {mark}");
+    }
+
+    #[test]
+    fn names_cannot_inject_gcode() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 50.0))], None);
+        let mut op = Operation::default();
+        op.name = "Outer\nG92 X0 Y0\r\nG0 X-40 Y-40\nM3 ; (x)".into();
+        op.tool.name = "tool\nG0 X77".into();
+        d.operations.push(op);
+        d.sheet.material = "steel\nG0 Z-9".into();
+        let tp = generate(&d);
+        let m = crate::library::builtin_machines().remove(0);
+        for post in builtin_posts() {
+            let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "job\nG0 X99 Y99" });
+            for bad in ["G92 X0 Y0", "G0 X-40", "G0 X99", "G0 X77", "G0 Z-9"] {
+                assert!(!g.lines().any(|l| l.trim_start().trim_start_matches(|c: char| c == 'N' || c.is_ascii_digit()).trim_start().starts_with(bad)), "{} let '{bad}' through:\n{g}", post.name);
+            }
+            // Exactly the program's own M3s: one per cut.
+            let strip = |l: &str| l.trim_start().trim_start_matches(|c: char| c == 'N' || c.is_ascii_digit()).trim_start().to_string();
+            assert_eq!(g.lines().filter(|l| { let w = strip(l); let first = w.split_whitespace().next().unwrap_or(""); first == "M3" || first == "M03" }).count(), tp.cuts.len(), "{}:\n{g}", post.name);
+        }
     }
 }

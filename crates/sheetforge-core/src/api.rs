@@ -31,6 +31,31 @@ fn obj(props: Value, required: &[&str]) -> Value {
     json!({"type": "object", "properties": props, "required": required})
 }
 
+/// G-code file types a post may write: the post's own extension and the usual ones.
+fn gcode_exts(post_ext: &str) -> Vec<&str> {
+    let mut v = vec!["nc", "tap", "ngc", "gcode", "cnc"];
+    if !post_ext.is_empty() && !v.iter().any(|x| x.eq_ignore_ascii_case(post_ext)) {
+        v.push(post_ext);
+    }
+    v
+}
+
+/// Write a file the command produces, only as its own kind of file: a caller can't use it to
+/// overwrite a script, a shell profile or a program (`~/.bashrc`, `*.exe`…). Links are refused
+/// so the write can't be bounced somewhere else.
+pub fn write_out(path: &std::path::Path, exts: &[&str], bytes: impl AsRef<[u8]>) -> Result<(), String> {
+    let ext = path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+    if !exts.iter().any(|x| x.eq_ignore_ascii_case(&ext)) {
+        return Err(format!("{}: this command only writes .{} files", path.display(), exts.join(" / .")));
+    }
+    if let Ok(m) = std::fs::symlink_metadata(path)
+        && !m.file_type().is_file()
+    {
+        return Err(format!("{}: not a regular file (a link or folder); pick another name", path.display()));
+    }
+    std::fs::write(path, bytes).map_err(|e| format!("couldn't write {}: {e}", path.display()))
+}
+
 pub fn commands() -> Vec<CommandInfo> {
     vec![
         CommandInfo { name: "summary", description: "Document overview: units, sheet, machine, layers, shape count, operations, toolpath stats.", schema: || obj(json!({}), &[]) },
@@ -125,15 +150,18 @@ pub fn commands() -> Vec<CommandInfo> {
     ]
 }
 
+/// A number parameter. Non-finite or absurd values (beyond ±1e9) count as missing, so they can't
+/// reach the geometry or the G-code.
 fn num(p: &Value, k: &str) -> Option<f64> {
-    p.get(k).and_then(|v| v.as_f64())
+    p.get(k).and_then(|v| v.as_f64()).filter(|x| x.is_finite() && x.abs() < 1e9)
 }
 fn s<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
     p.get(k).and_then(|v| v.as_str())
 }
 fn pt(p: &Value, k: &str) -> Option<V2> {
     let a = p.get(k)?.as_array()?;
-    Some(v2(a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+    let ok = |x: f64| (x.is_finite() && x.abs() < 1e9).then_some(x);
+    Some(v2(ok(a.first()?.as_f64()?)?, ok(a.get(1)?.as_f64()?)?))
 }
 fn ids(doc: &Document, p: &Value) -> Vec<Id> {
     match p.get("ids").and_then(|v| v.as_array()) {
@@ -340,7 +368,9 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 Some(o) => std::path::PathBuf::from(o),
                 None => path.with_file_name(format!("{}-straightened.png", path.file_stem().map(|x| x.to_string_lossy().to_string()).unwrap_or_default())),
             };
-            flat.save(&out).map_err(|e| format!("couldn't write {}: {e}", out.display()))?;
+            let mut png = std::io::Cursor::new(Vec::new());
+            flat.write_to(&mut png, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+            write_out(&out, &["png"], png.into_inner())?;
             Ok(json!({"out": out.display().to_string(), "pixels": [ow, oh], "paper": [u.from_mm(pw), u.from_mm(ph)], "corners": corners.iter().map(|c| [c.x.round(), c.y.round()]).collect::<Vec<_>>(), "measured_aspect": (aspect * 1000.0).round() / 1000.0, "next": "trace_image with fit_width=false and width = paper width"}))
         }
         "trace_image" => {
@@ -394,7 +424,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             if let Some(v) = num(p, "edge") {
                 o.edge = v.clamp(0.0, 100.0) as u8;
             }
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             let imp = crate::raster::trace(&img, &o)?;
             let warnings = imp.warnings.clone();
             let ids = add_imported(doc, imp, "Trace", true);
@@ -972,7 +1002,8 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             for (ents, xf) in &r.placed {
                 doc.transform_entities(ents, xf, ctx.fonts);
             }
-            Ok(json!({"placed": r.placed.len(), "unplaced": r.unplaced.len(), "utilisation_pct": (r.utilisation * 1000.0).round() / 10.0}))
+            crate::nest::park_unplaced(doc, &r.unplaced);
+            Ok(json!({"placed": r.placed.len(), "unplaced": r.unplaced.len(), "unplaced_note": if r.unplaced.is_empty() { "" } else { "parts that didn't fit were moved beside the sheet" }, "utilisation_pct": (r.utilisation * 1000.0).round() / 10.0}))
         }
         "leftover" => {
             let k = p.get("sheet").and_then(|v| v.as_u64()).unwrap_or(1).max(1) as usize - 1;
@@ -1141,6 +1172,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 }
                 op.hole_rules = out;
             }
+            crate::cam::sanitize_operation(&mut doc.operations[idx]);
             let o = doc.operations[idx].clone();
             Ok(op_json(doc, idx, &o))
         }
@@ -1359,7 +1391,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                             let pp = std::path::Path::new(pth);
                             let ext = pp.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| post.extension.clone());
                             let target = pp.with_file_name(format!("{name}.{ext}"));
-                            std::fs::write(&target, &g).map_err(|e| e.to_string())?;
+                            write_out(&target, &gcode_exts(&post.extension), &g)?;
                             Some(target.display().to_string())
                         }
                         None => None,
@@ -1373,7 +1405,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 g = crate::post::dry_run(&g);
             }
             if let Some(path) = path {
-                std::fs::write(path, &g).map_err(|e| e.to_string())?;
+                write_out(std::path::Path::new(path), &gcode_exts(&post.extension), &g)?;
             }
             let max = p.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
             Ok(json!({"lines": g.lines().count(), "written": path, "post": post.name, "head": g.lines().take(max).collect::<Vec<_>>().join("\n"), "tail": g.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")}))
@@ -1411,32 +1443,37 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             let path = s(p, "path").ok_or("missing path")?;
             let fmt = s(p, "format").map(|x| x.to_string()).unwrap_or_else(|| path.rsplit('.').next().unwrap_or("dxf").to_lowercase());
             match fmt.as_str() {
-                "svg" => std::fs::write(path, crate::export::export_svg(doc)).map_err(|e| e.to_string())?,
-                _ => std::fs::write(path, crate::export::export_dxf(doc, u)?).map_err(|e| e.to_string())?,
+                "svg" => write_out(std::path::Path::new(path), &["svg"], crate::export::export_svg(doc))?,
+                _ => write_out(std::path::Path::new(path), &["dxf"], crate::export::export_dxf(doc, u)?)?,
             }
             Ok(json!({"written": path}))
         }
         "save_project" => {
             let path = s(p, "path").ok_or("missing path")?;
-            std::fs::write(path, doc.save_json()).map_err(|e| e.to_string())?;
+            write_out(std::path::Path::new(path), &["sfg", "json"], doc.save_json())?;
             Ok(json!({"written": path}))
         }
         "open_project" => {
-            let path = s(p, "path").ok_or("missing path")?;
-            let d = Document::load_json(&std::fs::read_to_string(path).map_err(|e| e.to_string())?)?;
+            // A project file, or the project itself as JSON text ("json").
+            let text = match (s(p, "json"), s(p, "path")) {
+                (Some(j), _) => j.to_string(),
+                (None, Some(path)) => crate::util::read_text(std::path::Path::new(path)).map_err(|e| e.to_string())?,
+                (None, None) => return Err("missing path (or json)".into()),
+            };
+            let d = Document::load_json(&text)?;
             *doc = d;
             Ok(json!({"shapes": doc.entities.len()}))
         }
         "job_sheet" => {
             let path = s(p, "path").ok_or("missing path")?;
             let title = s(p, "title").unwrap_or("SheetForge job");
-            std::fs::write(path, job_sheet_html(doc, ctx, title)).map_err(|e| e.to_string())?;
+            write_out(std::path::Path::new(path), &["html", "htm"], job_sheet_html(doc, ctx, title))?;
             Ok(json!({"written": path}))
         }
         "preview_svg" => {
             let path = s(p, "path").ok_or("missing path")?;
             let with_tp = p.get("toolpath").and_then(|v| v.as_bool()).unwrap_or(true);
-            std::fs::write(path, preview_svg(doc, with_tp)).map_err(|e| e.to_string())?;
+            write_out(std::path::Path::new(path), &["svg"], preview_svg(doc, with_tp))?;
             Ok(json!({"written": path}))
         }
         other => Err(format!("unknown command '{other}'")),

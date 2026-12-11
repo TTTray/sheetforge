@@ -36,6 +36,26 @@ _ui = None
 _handlers = []  # keep event handlers alive
 
 
+def sheetforge_config_dir():
+    """SheetForge's settings folder (same rules as the app)."""
+    if os.environ.get("SHEETFORGE_CONFIG"):
+        return os.environ["SHEETFORGE_CONFIG"]
+    if os.name == "nt" and os.environ.get("APPDATA"):
+        return os.path.join(os.environ["APPDATA"], "SheetForge")
+    if os.environ.get("XDG_CONFIG_HOME"):
+        return os.path.join(os.environ["XDG_CONFIG_HOME"], "sheetforge")
+    return os.path.join(os.path.expanduser("~"), ".config", "sheetforge")
+
+
+def control_token():
+    """The running app's secret for its control port (only this user can read the file)."""
+    try:
+        with open(os.path.join(sheetforge_config_dir(), "control-token"), "r", encoding="utf-8") as f:
+            return f.read().strip()
+    except Exception:
+        return None
+
+
 def default_inbox():
     return os.path.join(os.path.expanduser("~"), "SheetForge", "Inbox")
 
@@ -69,10 +89,13 @@ def safe_name(name, fallback="part"):
 
 def send_to_running_sheetforge(path):
     """Ask a running SheetForge to open the file. Returns True on success."""
+    token = control_token()
+    if not token:
+        return False
     try:
         with socket.create_connection(("127.0.0.1", PORT), timeout=0.6) as s:
             s.settimeout(60)
-            msg = {"id": 1, "method": "open_file", "params": {"path": os.path.abspath(path)}}
+            msg = {"id": 1, "method": "open_file", "params": {"path": os.path.abspath(path)}, "token": token}
             s.sendall((json.dumps(msg) + "\n").encode("utf-8"))
             buf = b""
             while not buf.endswith(b"\n"):

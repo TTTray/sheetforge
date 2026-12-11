@@ -119,7 +119,19 @@ pub fn install_fallback_fonts(ctx: &egui::Context) {
         "/System/Library/Fonts/Apple Symbols.ttf",
     ];
     let mut fonts = egui::FontDefinitions::default();
-    let mut added = false;
+    // The web build always has the bundled font.
+    let mut added = cfg!(target_arch = "wasm32");
+    // The web build can't read the device's fonts: use the bundled DejaVu Sans for symbols.
+    #[cfg(target_arch = "wasm32")]
+    {
+        let name = "bundled-dejavu".to_string();
+        fonts.font_data.insert(name.clone(), std::sync::Arc::new(egui::FontData::from_static(sheetforge_core::text::BUNDLED_FONTS[0])));
+        for fam in [FontFamily::Proportional, FontFamily::Monospace] {
+            if let Some(list) = fonts.families.get_mut(&fam) {
+                list.push(name.clone());
+            }
+        }
+    }
     for (i, path) in candidates.iter().enumerate() {
         if let Ok(bytes) = std::fs::read(path) {
             let name = format!("fallback{i}");

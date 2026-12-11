@@ -41,6 +41,9 @@ pub struct Part {
     pub entities: Vec<Id>,
     pub outer: Contour,
     pub holes: Vec<Contour>,
+    /// Loops deeper inside the holes (a part or island sitting in a hole, and holes in those):
+    /// (loop, solid?). They move with the part, and nothing may be nested on top of them.
+    pub islands: Vec<(Contour, bool)>,
     pub area: f64,
 }
 
@@ -99,7 +102,7 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
     for i in 0..loops.len() {
         let r = root(i);
         let pi = *part_of_root.entry(r).or_insert_with(|| {
-            parts.push(Part { entities: vec![], outer: loops[r].c.clone(), holes: vec![], area: loops[r].area });
+            parts.push(Part { entities: vec![], outer: loops[r].c.clone(), holes: vec![], islands: vec![], area: loops[r].area });
             parts.len() - 1
         });
         if !parts[pi].entities.contains(&loops[i].ent) {
@@ -107,6 +110,14 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
         }
         if parent[i] == Some(r) {
             parts[pi].holes.push(loops[i].c.clone());
+        } else if i != r {
+            let mut depth = 0;
+            let mut k = i;
+            while let Some(p) = parent[k] {
+                depth += 1;
+                k = p;
+            }
+            parts[pi].islands.push((loops[i].c.clone(), depth % 2 == 0));
         }
     }
     // Entities that are a single loop but also belong to the same entity as a root (multi-contour
@@ -121,11 +132,13 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
             }
             m.holes.push(p.outer.clone());
             m.holes.extend(p.holes);
+            m.islands.extend(p.islands);
             m.area += p.area;
             // Grow the outer to the union bbox so the raster covers both.
             let bb = m.outer.bbox().union(&p.outer.bbox());
             if !m.outer.bbox().contains_box(&p.outer.bbox()) {
                 m.holes.retain(|_| false);
+                m.islands.clear();
                 m.outer = Contour::rect(bb.min, bb.max);
             }
         } else {
@@ -271,6 +284,11 @@ fn part_shapes(part: &Part, rotations: &[f64], grow: f64, cell: f64, fill_holes:
         if fill_holes {
             for h in &part.holes {
                 for s in offset_outward(&h.transformed(&xf), -grow) {
+                    loops.push(s.flatten(cell * 0.25));
+                }
+            }
+            for (c, solid) in &part.islands {
+                for s in offset_outward(&c.transformed(&xf), if *solid { grow } else { -grow }) {
                     loops.push(s.flatten(cell * 0.25));
                 }
             }
@@ -559,6 +577,12 @@ pub fn nest_on(doc: &Document, ids: &[Id], kerf: f64, opts: &NestOpts, k: usize)
                     loops.push(c.flatten(cell * 0.25));
                 }
             }
+            // Parts or islands sitting in those holes are solid again.
+            for (c, solid) in &part.islands {
+                for c in offset_outward(c, if *solid { grow } else { -grow }) {
+                    loops.push(c.flatten(cell * 0.25));
+                }
+            }
         }
         let m = rasterize(&loops, raster_org, cell, gw, gh);
         for (a, b) in base.rows.iter_mut().zip(&m.rows) {
@@ -580,8 +604,10 @@ pub fn nest_on(doc: &Document, ids: &[Id], kerf: f64, opts: &NestOpts, k: usize)
     let rotations: Vec<f64> = if opts.rotation_step <= 0.0 {
         vec![0.0]
     } else {
-        let n = (360.0 / opts.rotation_step).round().max(1.0) as usize;
-        (0..n).map(|i| (i as f64 * opts.rotation_step).to_radians()).collect()
+        // At least 1° apart: a tiny step would ask for millions of rotations.
+        let step = opts.rotation_step.max(1.0);
+        let n = (360.0 / step).round().max(1.0) as usize;
+        (0..n).map(|i| (i as f64 * step).to_radians()).collect()
     };
     let shapes: Vec<Vec<Shape>> = parts.iter().map(|p| part_shapes(p, &rotations, grow, cell, opts.fill_holes, gw, gh)).collect();
     // Unit sets to try: every part on its own, and identical awkward parts paired up.
@@ -698,8 +724,28 @@ pub fn nest_sheets(doc: &mut Document, ids: &[Id], kerf: f64, opts: &NestOpts, m
     doc.sheet_count = doc.sheet_count.max(used).max(1);
     if !remaining.is_empty() {
         out.unplaced = find_parts(doc, &remaining).into_iter().map(|p| p.entities).collect();
+        park_unplaced(doc, &out.unplaced);
     }
     out
+}
+
+/// Parts that didn't fit: line them up beside the last sheet, off the material, so they can't
+/// be cut on top of a placed part by mistake (and are easy to see).
+pub fn park_unplaced(doc: &mut Document, groups: &[Vec<Id>]) {
+    if groups.is_empty() {
+        return;
+    }
+    let last = doc.sheet_origin(doc.sheet_count.max(1) - 1);
+    let x0 = last.x + doc.sheet.w + crate::doc::SHEET_GAP;
+    let mut y = last.y;
+    for g in groups {
+        let bb = doc.bbox_of(g);
+        if bb.is_empty() {
+            continue;
+        }
+        doc.transform_entities(g, &Xform::translate(v2(x0 - bb.min.x, y - bb.min.y)), None);
+        y += bb.h() + 0.5 * 25.4;
+    }
 }
 
 /// The cut parts on sheet `k` (ids).

@@ -17,3 +17,10 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 vtracer = "1.0"
 i_overlay = "9"
 rhai = "1"
+web-time = "1"
+
+# Web build (wasm32): browsers supply randomness and the clock through JavaScript.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+uuid = { version = "1", features = ["js"] }
+getrandom = { version = "0.4", features = ["wasm_js"] }
+rhai = { version = "1", features = ["wasm-bindgen"] }

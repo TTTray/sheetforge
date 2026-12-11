@@ -5,10 +5,12 @@ Design in your CAD program, press one button, and the part shows up in SheetForg
 Both integrations hand SheetForge a DXF the same way:
 
 1. **Straight into the running app** when SheetForge is open on the same computer (it listens on
-   `127.0.0.1:27879`).
+   `127.0.0.1:27879` and only accepts requests carrying the secret from the `control-token`
+   file in its config folder; the add-ins read it from there).
 2. **Through the inbox folder** otherwise: `~/SheetForge/Inbox` (Windows:
    `%USERPROFILE%\SheetForge\Inbox`). SheetForge imports whatever lands there as soon as it's
-   running, then moves the file to `Inbox/imported`. To use another folder (for example a synced
+   running, then moves the file to `Inbox/imported`. A project (`.sfg`) dropped there adds its shapes
+   to the drawing; it never replaces the one you're working on. To use another folder (for example a synced
    or network folder shared between two PCs), set it in **File ▸ Inbox folder**.
 
 Imported parts land beside what's already on the sheet. Bend lines, notes and centerlines go on

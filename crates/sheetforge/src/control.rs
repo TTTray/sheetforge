@@ -8,6 +8,7 @@ use std::net::TcpListener;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
+#[cfg_attr(target_arch = "wasm32", allow(dead_code))]
 pub const DEFAULT_PORT: u16 = 27879;
 
 pub struct Request {
@@ -20,47 +21,83 @@ pub struct ControlServer {
     rx: Receiver<Request>,
 }
 
+/// Longest request line accepted (a whole drawing as JSON fits easily).
+const MAX_LINE: u64 = 64 * 1024 * 1024;
+/// Connections at once (the MCP server and a CAD add-in need one each).
+const MAX_CONNECTIONS: usize = 16;
+
 impl ControlServer {
+    /// Listen on 127.0.0.1:`port`. A fresh random token is written to `<config>/control-token`
+    /// (readable only by this user) and every request must carry it as `"token"`.
     pub fn start(port: u16, ctx: egui::Context) -> Result<ControlServer, String> {
         let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))?;
+        let token = sheetforge_core::control_auth::new_token();
+        sheetforge_core::control_auth::write_token(&crate::app::config_dir(), &token).map_err(|e| format!("can't save the control token: {e}"))?;
         let (tx, rx) = channel::<Request>();
+        let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
-                let tx = tx.clone();
-                let ctx = ctx.clone();
+                use std::sync::atomic::Ordering;
+                if open.load(Ordering::SeqCst) >= MAX_CONNECTIONS {
+                    continue; // dropped: closes the connection
+                }
+                open.fetch_add(1, Ordering::SeqCst);
+                let (tx, ctx, token, open) = (tx.clone(), ctx.clone(), token.clone(), open.clone());
                 std::thread::spawn(move || {
-                    let Ok(read) = stream.try_clone() else { return };
-                    let mut w = stream;
-                    for line in BufReader::new(read).lines() {
-                        let Ok(line) = line else { break };
-                        if line.trim().is_empty() {
-                            continue;
-                        }
-                        let (id, resp) = match serde_json::from_str::<Value>(&line) {
-                            Ok(v) => {
-                                let id = v.get("id").cloned().unwrap_or(Value::Null);
-                                let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
-                                let params = v.get("params").cloned().unwrap_or(json!({}));
-                                let (rtx, rrx) = channel();
-                                let _ = tx.send(Request { method, params, reply: rtx });
-                                ctx.request_repaint();
-                                let r = rrx.recv_timeout(Duration::from_secs(120)).unwrap_or_else(|_| Err("timed out waiting for the app".into()));
-                                (id, r)
-                            }
-                            Err(e) => (Value::Null, Err(format!("bad JSON: {e}"))),
-                        };
-                        let out = match resp {
-                            Ok(r) => json!({"id": id, "result": r}),
-                            Err(e) => json!({"id": id, "error": e}),
-                        };
-                        if writeln!(w, "{out}").is_err() {
-                            break;
-                        }
-                    }
+                    serve(stream, &tx, &ctx, &token);
+                    open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
         Ok(ControlServer { rx })
+    }
+}
+
+/// One client connection: JSON lines in, JSON lines out. Anything that isn't a well-formed,
+/// authorised request (an HTTP request from a web page, a wrong token, a huge line) closes it.
+fn serve(stream: std::net::TcpStream, tx: &Sender<Request>, ctx: &egui::Context, token: &str) {
+    use std::io::Read;
+    let Ok(read) = stream.try_clone() else { return };
+    let mut w = stream;
+    let mut reader = BufReader::new(read);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        match (&mut reader).take(MAX_LINE + 1).read_until(b'\n', &mut buf) {
+            Ok(0) | Err(_) => return,
+            Ok(_) => {}
+        }
+        if buf.len() as u64 > MAX_LINE {
+            let _ = writeln!(w, "{}", json!({"id": null, "error": "request too long"}));
+            return;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else { return };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            let _ = writeln!(w, "{}", json!({"id": null, "error": "bad request"}));
+            return;
+        };
+        let id = v.get("id").cloned().unwrap_or(Value::Null);
+        let given = v.get("token").and_then(|t| t.as_str()).unwrap_or("");
+        if !sheetforge_core::control_auth::same(given, token) {
+            let _ = writeln!(w, "{}", json!({"id": id, "error": "unauthorized: send the token from the control-token file in the SheetForge config folder"}));
+            return;
+        }
+        let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
+        let params = v.get("params").cloned().unwrap_or(json!({}));
+        let (rtx, rrx) = channel();
+        let _ = tx.send(Request { method, params, reply: rtx });
+        ctx.request_repaint();
+        let r = rrx.recv_timeout(Duration::from_secs(120)).unwrap_or_else(|_| Err("timed out waiting for the app".into()));
+        let out = match r {
+            Ok(r) => json!({"id": id, "result": r}),
+            Err(e) => json!({"id": id, "error": e}),
+        };
+        if writeln!(w, "{out}").is_err() {
+            return;
+        }
     }
 }
 
@@ -81,7 +118,17 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
     Some(match req.method.as_str() {
         "app_status" => Ok(json!({"app": "SheetForge", "version": env!("CARGO_PKG_VERSION"), "file": app.path.as_ref().map(|p| p.display().to_string()), "selection": app.sel, "tool": app.tool.label(), "dirty": app.dirty()})),
         "screenshot" => {
-            let path = p.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| std::env::temp_dir().join("sheetforge-screenshot.png").display().to_string());
+            // A .png only, and never a link; the default is a fresh name in the temp folder.
+            let path = p.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| {
+                let n = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0);
+                std::env::temp_dir().join(format!("sheetforge-screenshot-{}-{n}.png", std::process::id())).display().to_string()
+            });
+            if !path.to_lowercase().ends_with(".png") {
+                return Some(Err("screenshot path must end in .png".into()));
+            }
+            if std::fs::symlink_metadata(&path).is_ok_and(|m| !m.file_type().is_file()) {
+                return Some(Err("screenshot path is a link or folder".into()));
+            }
             let reply = req.reply.clone();
             ctx.request_screenshot(move |img| {
                 let r = save_png(&img, &path).map(|_| json!({"path": path, "width": img.resolution()[0], "height": img.resolution()[1]}));
@@ -182,7 +229,9 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
                             .iter()
                             .filter_map(|x| x.as_str())
                             .filter_map(|t| {
-                                let (k, n) = t.split_at(1);
+                                // "p3" / "c12": a letter, then a number (anything else is ignored).
+                                let k = t.get(..1)?;
+                                let n = t.get(1..)?;
                                 let n: usize = n.parse().ok()?;
                                 match k {
                                     "p" => Some(crate::sketch_ui::NodeRef::Pt(n)),

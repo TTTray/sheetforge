@@ -22,7 +22,7 @@ pub struct TraceState {
     pub error: Option<String>,
     pub dirty: bool,
     /// Background trace in progress: (receiver, started at, the options it runs with).
-    pub job: Option<(std::sync::mpsc::Receiver<Result<import::Imported, String>>, std::time::Instant, sheetforge_core::raster::RasterOpts)>,
+    pub job: Option<(std::sync::mpsc::Receiver<Result<import::Imported, String>>, web_time::Instant, sheetforge_core::raster::RasterOpts)>,
     /// Straighten mode: picking the paper's corners in a photo taken at an angle.
     pub straighten: Option<Straighten>,
     /// The picture was straightened to this paper (name, width mm): traces come out true size.
@@ -271,7 +271,8 @@ fn adjust_window(app: &mut App, ctx: &egui::Context) {
     let Some(tp) = &app.toolpath else { return };
     let key: Vec<(Id, String)> = tp.adjusted.iter().map(|a| (a.entity, format!("{:?}", a.kind))).collect();
     // Not while sketching: it would pop up on every stroke. It shows once the sketch is finished.
-    if !key.is_empty() && key != app.dialogs.adjust_ack && !app.dialogs.adjust_open && app.show_toolpath && app.sketch_edit.is_none() && app.ribbon != crate::app::Ribbon::Simulate {
+    // On a small screen the list doesn't pop up by itself (the ⚑ badge in the status bar opens it).
+    if !key.is_empty() && key != app.dialogs.adjust_ack && !app.dialogs.adjust_open && app.show_toolpath && app.sketch_edit.is_none() && app.ribbon != crate::app::Ribbon::Simulate && !app.narrow(ctx) {
         app.dialogs.adjust_open = true;
     }
     if !app.dialogs.adjust_open || app.ribbon == crate::app::Ribbon::Simulate {
@@ -848,11 +849,11 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
                             let ro = st.ro;
                             let im = img.clone();
                             let c = ui.ctx().clone();
-                            std::thread::spawn(move || {
+                            crate::files::spawn(move || {
                                 let _ = tx.send(sheetforge_core::raster::trace(&im, &ro));
                                 c.request_repaint();
                             });
-                            st.job = Some((rx, std::time::Instant::now(), ro));
+                            st.job = Some((rx, web_time::Instant::now(), ro));
                             st.dirty = false;
                         }
                         if let Some((_, t0, _)) = &st.job {
@@ -1042,7 +1043,15 @@ fn straighten_ui(ui: &mut egui::Ui, st: &mut TraceState, img: &std::sync::Arc<im
                 let dir = crate::app::config_dir().join("straightened");
                 let stem = st.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
                 let out = dir.join(format!("{}-straightened.png", stem.trim_end_matches("-straightened")));
-                if std::fs::create_dir_all(&dir).is_ok() && flat.save(&out).is_ok() {
+                if crate::files::WEB {
+                    // No disk in a browser: keep it in memory under that name instead.
+                    let mut png = std::io::Cursor::new(Vec::new());
+                    if flat.write_to(&mut png, image::ImageFormat::Png).is_ok() {
+                        let p = std::path::PathBuf::from("/upload").join(out.file_name().unwrap_or_default());
+                        sheetforge_core::util::put_file(&p, png.into_inner());
+                        st.path = p;
+                    }
+                } else if std::fs::create_dir_all(&dir).is_ok() && flat.save(&out).is_ok() {
                     st.path = out;
                 }
                 st.image = Some(std::sync::Arc::new(flat));
@@ -1118,7 +1127,7 @@ fn nest_window(app: &mut App, ctx: &egui::Context) {
         if ui.add(egui::Button::new(RichText::new("Nest now").strong())).clicked() {
             let ids: Vec<Id> = if app.sel.is_empty() { app.doc.entities.iter().map(|e| e.id).collect() } else { app.sel.clone() };
             let kerf = app.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
-            let t = std::time::Instant::now();
+            let t = web_time::Instant::now();
             app.checkpoint();
             let opts = app.dialogs.nest_opts;
             if app.dialogs.nest_sheets > 1 && !app.dialogs.nest_fill {
@@ -1133,6 +1142,8 @@ fn nest_window(app: &mut App, ctx: &egui::Context) {
                     for (ents, xf) in &r.placed {
                         app.doc.transform_entities(ents, xf, app.fonts.as_deref());
                     }
+                    // What didn't fit goes beside the sheet, not on top of placed parts.
+                    nest::park_unplaced(&mut app.doc, &r.unplaced);
                     (r, ids.clone())
                 };
                 app.sel = all;

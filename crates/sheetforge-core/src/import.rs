@@ -145,7 +145,7 @@ pub fn chain(open: Vec<Contour>, tol: f64) -> Vec<Contour> {
 // ---------------------------------------------------------------------------------------------
 
 pub fn import_dxf(path: &std::path::Path, opts: &ImportOpts) -> Result<Imported, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("Can't read {}: {e}", path.display()))?;
+    let bytes = crate::util::read_file(path).map_err(|e| format!("Can't read {}: {e}", path.display()))?;
     import_dxf_bytes(&bytes, opts)
 }
 
@@ -220,6 +220,7 @@ fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Impor
     // Layers that should never be cut: switched off in the DXF, or AutoCAD's Defpoints.
     let hidden: std::collections::HashSet<String> = drawing.layers().filter(|l| !l.is_layer_on || l.name.eq_ignore_ascii_case("defpoints")).map(|l| l.name.clone()).collect();
     let mut hidden_count = 0usize;
+    DXF_BUDGET.with(|b| b.set(DXF_MAX_ENTITIES));
     for e in drawing.entities() {
         if hidden.contains(&e.common.layer) || e.common.is_visible == false {
             hidden_count += 1;
@@ -229,6 +230,9 @@ fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Impor
     }
     if hidden_count > 0 {
         out.warnings.push(format!("Skipped {hidden_count} entities on hidden/Defpoints layers"));
+    }
+    if DXF_BUDGET.with(|b| b.get()) == 0 {
+        out.warnings.push(format!("Stopped after {DXF_MAX_ENTITIES} shapes: the file repeats blocks far too many times (a broken or hostile DXF)"));
     }
     let mut names: Vec<String> = loose.keys().cloned().collect();
     names.sort();
@@ -247,6 +251,13 @@ fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Impor
     Ok(out)
 }
 
+/// Most entities one DXF may expand to (block inserts and arrays multiply): stops a tiny file
+/// from asking for billions of copies.
+const DXF_MAX_ENTITIES: usize = 2_000_000;
+thread_local! {
+    static DXF_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(DXF_MAX_ENTITIES) };
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dxf_entity(
     e: &dxf::entities::Entity,
@@ -260,6 +271,17 @@ fn dxf_entity(
     parent_layer: Option<&str>,
 ) {
     use dxf::entities::EntityType as T;
+    // Every entity (and every block copy) spends from the budget; at zero, stop.
+    if DXF_BUDGET.with(|b| {
+        let left = b.get();
+        if left == 0 {
+            return true;
+        }
+        b.set(left - 1);
+        false
+    }) {
+        return;
+    }
     let layer_raw = e.common.layer.as_str();
     let layer = if layer_raw == "0" { parent_layer.unwrap_or("0") } else { layer_raw };
     let p = |pt: &dxf::Point| v2(pt.x, pt.y);
@@ -305,10 +327,21 @@ fn dxf_entity(
             let c = p(&el.center);
             let major = v2(el.major_axis.x, el.major_axis.y);
             let minor = major.perp() * el.minor_axis_ratio;
-            let (t0, mut t1) = (el.start_parameter, el.end_parameter);
-            while t1 <= t0 {
-                t1 += std::f64::consts::TAU;
+            let (t0, t1) = (el.start_parameter, el.end_parameter);
+            if !t0.is_finite() || !t1.is_finite() || t0.abs() > 1e6 || t1.abs() > 1e6 {
+                *skipped.entry("broken ellipse").or_default() += 1;
+                return;
             }
+            // End after start, by at most one turn (an equal end means the full ellipse).
+            let tau = std::f64::consts::TAU;
+            let span = t1 - t0;
+            let span = if span > 0.0 && span <= tau + 1e-9 {
+                span
+            } else {
+                let r = span.rem_euclid(tau);
+                if r < 1e-12 { tau } else { r }
+            };
+            let t1 = t0 + span;
             let full = (t1 - t0 - std::f64::consts::TAU).abs() < 1e-6;
             let n = 128;
             let pts: Vec<V2> = (0..=n)
@@ -343,6 +376,10 @@ fn dxf_entity(
                     .then_after(&Xform::translate(-p(&b.base_point)));
                 let rows = ins.row_count.max(1);
                 let cols = ins.column_count.max(1);
+                if rows as i64 * cols as i64 > 100_000 {
+                    *skipped.entry("block array with over 100,000 copies").or_default() += 1;
+                    return;
+                }
                 for r in 0..rows {
                     for col in 0..cols {
                         let arr = Xform::translate(v2(col as f64 * ins.column_spacing, r as f64 * ins.row_spacing).rot(ins.rotation.to_radians()));
@@ -510,7 +547,8 @@ impl Default for TraceOpts {
 }
 
 pub fn load_image(path: &std::path::Path) -> Result<image::RgbaImage, String> {
-    let img = image::open(path).map_err(|e| format!("Image read error: {e}"))?;
+    let bytes = crate::util::read_file(path).map_err(|e| format!("Can't read {}: {e}", path.display()))?;
+    let img = image::load_from_memory(&bytes).map_err(|e| format!("Image read error: {e}"))?;
     Ok(img.to_rgba8())
 }
 
@@ -673,7 +711,13 @@ pub fn parse_gcode(text: &str) -> GcodePreview {
         cur.clear();
         cur.push(at);
     };
-    for raw in text.lines() {
+    // A preview, not a cut: stop drawing past a few million points (a huge or hostile file
+    // could otherwise ask for more memory than the computer has).
+    const BUDGET: usize = 4_000_000;
+    for (n, raw) in text.lines().enumerate() {
+        if n % 1024 == 0 && out.paths.iter().map(|p| p.1.len()).sum::<usize>() + cur.len() > BUDGET {
+            break;
+        }
         // Strip comments.
         let mut line = String::new();
         let mut depth = 0;
@@ -750,7 +794,8 @@ pub fn parse_gcode(text: &str) -> GcodePreview {
             2 | 3 => {
                 let c = pos + v2(ii, jj);
                 let seg = crate::cam::Move::Arc { to: target, c, ccw: mode == 3 }.seg(pos);
-                seg.flatten_into(0.05, &mut cur);
+                // Coarser on big arcs so one line can't make thousands of points.
+                seg.flatten_into(0.05_f64.max(seg.length() / 512.0), &mut cur);
             }
             _ => cur.push(target),
         }

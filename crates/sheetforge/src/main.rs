@@ -4,6 +4,7 @@ mod app;
 mod canvas;
 mod control;
 mod dialogs;
+mod files;
 mod icons;
 mod makers_ui;
 mod panels;
@@ -11,14 +12,43 @@ mod sketch_ui;
 mod theme;
 mod twin;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
 
+/// The web build: SheetForge in a browser canvas (`web/index.html`).
+#[cfg(target_arch = "wasm32")]
+fn main() {
+    use wasm_bindgen::JsCast;
+    wasm_bindgen_futures::spawn_local(async {
+        let doc = web_sys::window().and_then(|w| w.document()).expect("no document");
+        let canvas = doc.get_element_by_id("sheetforge").expect("no canvas #sheetforge").dyn_into::<web_sys::HtmlCanvasElement>().expect("#sheetforge is not a canvas");
+        let started = eframe::WebRunner::new()
+            .start(canvas, eframe::WebOptions::default(), Box::new(|cc| Ok(Box::new(app::App::new(cc, None, None)))))
+            .await;
+        // Swap the loading message for the app, or show what went wrong.
+        if let Some(el) = doc.get_element_by_id("loading") {
+            match started {
+                Ok(_) => el.remove(),
+                Err(e) => el.set_inner_html(&format!("SheetForge couldn't start: {e:?}")),
+            }
+        }
+    });
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
     let mut control: Option<u16> = Some(control::DEFAULT_PORT);
     let mut open: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
+    let mut files_only = false;
     while let Some(a) = args.next() {
+        if files_only {
+            open = Some(PathBuf::from(a));
+            continue;
+        }
         match a.as_str() {
+            // Everything after `--` is a file, even if it looks like an option.
+            "--" => files_only = true,
             "send" => {
                 // `sheetforge send file.dxf`: hand files to the running app (or the inbox).
                 let mut code = 0;
@@ -72,13 +102,15 @@ fn main() -> eframe::Result<()> {
 }
 
 /// Ask a running SheetForge to open `path`. Err if none is listening.
+#[cfg(not(target_arch = "wasm32"))]
 fn forward_to_running(path: &std::path::Path) -> Result<(), String> {
     use std::io::{BufRead, BufReader, Write};
     let abs = std::fs::canonicalize(path).map_err(|e| e.to_string())?;
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], control::DEFAULT_PORT));
     let mut s = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(std::time::Duration::from_secs(60))).ok();
-    let msg = serde_json::json!({"id": 1, "method": "open_file", "params": {"path": abs}});
+    let token = sheetforge_core::control_auth::read_token(&app::config_dir()).ok_or("no control token")?;
+    let msg = serde_json::json!({"id": 1, "method": "open_file", "params": {"path": abs}, "token": token});
     writeln!(s, "{msg}").map_err(|e| e.to_string())?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;
@@ -91,6 +123,7 @@ fn forward_to_running(path: &std::path::Path) -> Result<(), String> {
 
 /// Send a file to SheetForge: straight into the running app, else into the inbox folder so it's
 /// imported the next time SheetForge runs.
+#[cfg(not(target_arch = "wasm32"))]
 fn send_file(path: &std::path::Path) -> Result<(), String> {
     if forward_to_running(path).is_ok() {
         println!("sent {} to SheetForge", path.display());

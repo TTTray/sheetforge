@@ -136,10 +136,30 @@ impl ttf_parser::OutlineBuilder for Builder {
     }
 }
 
+/// Fonts built into the web build (DejaVu, free license: fonts/DejaVu-LICENSE.txt).
+#[cfg(target_arch = "wasm32")]
+pub const BUNDLED_FONTS: [&[u8]; 4] = [
+    include_bytes!("../fonts/DejaVuSans.ttf"),
+    include_bytes!("../fonts/DejaVuSans-Bold.ttf"),
+    include_bytes!("../fonts/DejaVuSerif.ttf"),
+    include_bytes!("../fonts/DejaVuSerif-Bold.ttf"),
+];
+
 impl FontLib {
     pub fn load() -> FontLib {
         let mut db = fontdb::Database::new();
+        #[cfg(not(target_arch = "wasm32"))]
         db.load_system_fonts();
+        // A browser can't read the device's fonts: the web build carries its own.
+        #[cfg(target_arch = "wasm32")]
+        {
+            for bytes in BUNDLED_FONTS {
+                db.load_font_data(bytes.to_vec());
+            }
+            db.set_sans_serif_family("DejaVu Sans");
+            db.set_serif_family("DejaVu Serif");
+            db.set_monospace_family("DejaVu Sans");
+        }
         let mut families: Vec<String> = db.faces().flat_map(|f| f.families.iter().map(|(n, _)| n.clone())).collect();
         families.sort();
         families.dedup();

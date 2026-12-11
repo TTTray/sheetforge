@@ -52,6 +52,43 @@ pub enum LeadKind {
     Arc,
 }
 
+/// Keep an operation's numbers in safe ranges (from files, the API or scripts): no zero or
+/// negative feed, no negative kerf, no full-circle leads, nothing non-finite.
+pub fn sanitize_operation(op: &mut Operation) {
+    let fin = |x: f64, lo: f64, hi: f64, default: f64| if x.is_finite() { x.clamp(lo, hi) } else { default };
+    let t = &mut op.tool;
+    let d = Tool::default();
+    t.kerf = fin(t.kerf, 0.0, 25.0, d.kerf);
+    t.feed = if t.feed.is_finite() && t.feed > 0.0 { t.feed.min(100_000.0) } else { d.feed };
+    t.plunge_rate = if t.plunge_rate.is_finite() && t.plunge_rate > 0.0 { t.plunge_rate.min(100_000.0) } else { d.plunge_rate };
+    t.pierce_height = fin(t.pierce_height, 0.0, 100.0, d.pierce_height);
+    t.cut_height = fin(t.cut_height, 0.0, 100.0, d.cut_height);
+    t.pierce_delay = fin(t.pierce_delay, 0.0, 30.0, d.pierce_delay);
+    t.end_delay = fin(t.end_delay, 0.0, 30.0, d.end_delay);
+    t.amps = fin(t.amps, 0.0, 1000.0, d.amps);
+    for l in [&mut op.lead_in, &mut op.lead_out] {
+        l.length = fin(l.length, 0.0, 200.0, 0.0);
+        // 0° or 360° would be a whole circle; negative wraps the wrong way.
+        l.angle = fin(l.angle, 1.0, 180.0, 90.0);
+    }
+    op.overcut = fin(op.overcut, 0.0, 50.0, 0.0);
+    op.tabs = op.tabs.min(64);
+    op.tab_width = fin(op.tab_width, 0.0, 100.0, 1.0);
+    op.tab_max_size = fin(op.tab_max_size, 0.0, 100_000.0, 0.0);
+    op.corner_lock_angle = fin(op.corner_lock_angle, 1.0, 179.0, 30.0);
+    op.corner_lock_dist = fin(op.corner_lock_dist, 0.0, 100.0, 6.35);
+    op.corner_lock_radius = fin(op.corner_lock_radius, 0.0, 1000.0, 6.35);
+    op.hole.feed_pct = fin(op.hole.feed_pct, 5.0, 100.0, 60.0);
+    op.hole.mark_delay = fin(op.hole.mark_delay, 0.0, 5.0, 0.1);
+    op.hole.mark_height = fin(op.hole.mark_height, 0.0, 100.0, 0.0);
+    op.hole.max_size = fin(op.hole.max_size, 0.0, 100_000.0, 1.5 * 25.4);
+    for r in &mut op.hole_rules {
+        r.feed_pct = fin(r.feed_pct, 5.0, 100.0, 60.0);
+        r.limit = fin(r.limit, 0.0, 100_000.0, 0.0);
+        r.undersize_d = fin(r.undersize_d, 0.1, 1000.0, 3.175);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Lead {
     pub kind: LeadKind,
@@ -726,6 +763,14 @@ fn corner_lock(cut: &mut Cut, angle_deg: f64, dist: f64, min_r: f64) -> usize {
             k += 1;
         }
     }
+    // A lock that runs to the end of the outline stays on through the overcut and lead-out:
+    // they go back over the start corner, and THC switching on there would dive the torch.
+    let total = moves.len();
+    for r in &mut ranges {
+        if r.1 >= pe && r.1 < total {
+            r.1 = total;
+        }
+    }
     cut.moves = moves;
     cut.profile_start = ps;
     cut.profile_end = pe;
@@ -869,6 +914,38 @@ fn common_line(cuts: &mut Vec<Cut>, from: usize, kerf: f64) -> (usize, f64) {
     (spans, saved)
 }
 
+/// Does a closed polygon cross itself? (Checked for shapes up to a few thousand points.)
+fn self_crosses(poly: &[V2]) -> bool {
+    let mut pts: Vec<V2> = poly.to_vec();
+    if pts.len() > 2 && pts[0].near(*pts.last().unwrap(), 1e-9) {
+        pts.pop();
+    }
+    let n = pts.len();
+    if !(4..=3000).contains(&n) {
+        return false;
+    }
+    let cross = |o: V2, a: V2, b: V2| (a.x - o.x) * (b.y - o.y) - (a.y - o.y) * (b.x - o.x);
+    let bbs: Vec<BBox> = (0..n).map(|i| BBox::from_pts(pts[i], pts[(i + 1) % n])).collect();
+    for i in 0..n {
+        let (a, b) = (pts[i], pts[(i + 1) % n]);
+        for j in i + 2..n {
+            if i == 0 && j == n - 1 {
+                continue; // neighbours through the closing point
+            }
+            if !bbs[i].intersects(&bbs[j]) {
+                continue;
+            }
+            let (c, d) = (pts[j], pts[(j + 1) % n]);
+            let (d1, d2, d3, d4) = (cross(c, d, a), cross(c, d, b), cross(a, b, c), cross(a, b, d));
+            // Proper crossing only (touching at a point isn't reported).
+            if ((d1 > 1e-9 && d2 < -1e-9) || (d1 < -1e-9 && d2 > 1e-9)) && ((d3 > 1e-9 && d4 < -1e-9) || (d3 < -1e-9 && d4 > 1e-9)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, tp: &mut Toolpath) {
     let mut items: Vec<Item> = vec![];
     let mut opens: Vec<(Id, Contour)> = vec![];
@@ -897,11 +974,40 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
             let bbox = c.bbox();
             let area = c.area().abs();
             if area < 1e-6 {
+                // A figure-8 / bow-tie loop has no area: say so instead of dropping it silently.
+                if bbox.w() > 0.1 && bbox.h() > 0.1 {
+                    tp.warnings.push(format!("A shape near {:.1}, {:.1} crosses itself (figure 8) and wasn't cut: redraw it or use Modify ▸ Union", bbox.center().x, bbox.center().y));
+                }
                 continue;
+            }
+            if self_crosses(&poly) {
+                tp.warnings.push(format!("A shape near {:.1}, {:.1} crosses itself: only part of it may be cut correctly. Redraw it or use Modify ▸ Union to clean it up", bbox.center().x, bbox.center().y));
             }
             let hint = e.start_hints.iter().map(|h| (*h, c.distance(*h))).filter(|(_, d)| *d < 6.0).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|x| x.0);
             items.push(Item { entity: e.id, contour: c, poly, bbox, area, parent: None, depth: 0, children: vec![], hint, lead: e.lead_in });
         }
+    }
+
+    // The same outline twice (common in downloaded DXFs) would be cut twice, once as a hole:
+    // keep one and say so.
+    let mut dupes = 0;
+    let mut keep: Vec<Item> = Vec::with_capacity(items.len());
+    for it in items {
+        let same = keep.iter().any(|k| {
+            k.bbox.min.near(it.bbox.min, 0.05)
+                && k.bbox.max.near(it.bbox.max, 0.05)
+                && (k.area - it.area).abs() <= 0.002 * k.area.max(1e-9)
+                && it.poly.iter().step_by((it.poly.len() / 16).max(1)).all(|p| k.contour.distance(*p) < 0.05)
+        });
+        if same {
+            dupes += 1;
+        } else {
+            keep.push(it);
+        }
+    }
+    let mut items = keep;
+    if dupes > 0 {
+        tp.warnings.push(format!("{dupes} outline(s) sat exactly on top of another and were cut once. Modify ▸ Dedupe removes the extra copies."));
     }
 
     // Containment tree: sort by area descending, then each contour's parent is the smallest
@@ -923,7 +1029,29 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
         }
     }
 
-    let ctx = Ctx { op, oi, items: &items, thickness: doc.sheet.thickness };
+    // Separate parts that overlap would both be cut, each through the other.
+    {
+        let roots: Vec<usize> = (0..items.len()).filter(|&i| items[i].parent.is_none()).collect();
+        let mut overlaps = 0;
+        for (k, &i) in roots.iter().enumerate() {
+            for &j in &roots[k + 1..] {
+                if !items[i].bbox.intersects(&items[j].bbox) {
+                    continue;
+                }
+                let step = |n: usize| (n / 64).max(1);
+                let hit = items[j].poly.iter().step_by(step(items[j].poly.len())).any(|p| point_in_poly(&items[i].poly, *p))
+                    || items[i].poly.iter().step_by(step(items[i].poly.len())).any(|p| point_in_poly(&items[j].poly, *p));
+                if hit {
+                    overlaps += 1;
+                }
+            }
+        }
+        if overlaps > 0 {
+            tp.warnings.push(format!("{overlaps} pair(s) of parts overlap and will cut into each other: move them apart, nest, or Modify ▸ Union them into one part"));
+        }
+    }
+
+    let ctx = Ctx { op, oi, items: &items, thickness: doc.sheet.thickness, no_lead: std::cell::Cell::new(0) };
 
     // Open paths first (etching / marking happens before parts can move).
     let mut open_left: Vec<usize> = (0..opens.len()).collect();
@@ -967,6 +1095,10 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
                 ctx.cut_part(&items, i, cursor, tp);
             }
         }
+    }
+    let n = ctx.no_lead.get();
+    if n > 0 {
+        tp.warnings.push(format!("{n} cut(s) had no room for a lead-in and pierce right on the outline (a pierce mark on the part): leave more space round them"));
     }
 }
 
@@ -1127,6 +1259,8 @@ struct Ctx<'a> {
     oi: usize,
     items: &'a [Item],
     thickness: f64,
+    /// Cuts where no lead-in fitted, so the torch pierces right on the outline.
+    no_lead: std::cell::Cell<usize>,
 }
 
 /// Per-cut handling resolved from the hole size groups.
@@ -1362,7 +1496,7 @@ impl Ctx<'_> {
             }
             let round = is_round(&path);
             let centre = item.contour.centroid();
-            let centre_ok = treat.center_pierce && point_in_poly(&item.poly, centre);
+            let centre_ok = treat.center_pierce && point_in_poly(&item.poly, centre) && !self.on_child(item, centre);
             if let Some(h) = item.hint {
                 if let Some((sg, t, _)) = path.closest(h) {
                     path.set_start(sg, t);
@@ -1457,7 +1591,7 @@ impl Ctx<'_> {
             // Points right next to the profile are fine (that's where the lead joins it).
             let near_edge = item.contour.distance(q) < half * 1.2;
             let ok = match kind {
-                CutKind::Hole => point_in_poly(&item.poly, q) || near_edge,
+                CutKind::Hole => (point_in_poly(&item.poly, q) && !self.on_child(item, q)) || near_edge,
                 CutKind::Outer => (!point_in_poly(&item.poly, q) || near_edge) && !self.inside_other(item, q),
                 CutKind::Open => true,
             };
@@ -1466,6 +1600,11 @@ impl Ctx<'_> {
             }
         }
         true
+    }
+
+    /// Is this point on something inside the hole (a part nested in it, an island)?
+    fn on_child(&self, hole: &Item, p: V2) -> bool {
+        hole.children.iter().any(|&c| self.items[c].bbox.contains(p) && point_in_poly(&self.items[c].poly, p))
     }
 
     /// Would this point land on another part's material (a neighbour nested close by)?
@@ -1564,9 +1703,13 @@ impl Ctx<'_> {
                 }
                 len *= 0.5;
             }
-            if !done && kind == CutKind::Hole && point_in_poly(&item.poly, centre) {
+            if !done && kind == CutKind::Hole && point_in_poly(&item.poly, centre) && !self.on_child(item, centre) {
                 pierce = centre;
                 moves.push(Move::Line { to: s });
+                done = true;
+            }
+            if !done {
+                self.no_lead.set(self.no_lead.get() + 1);
             }
         }
         let profile_start = moves.len();

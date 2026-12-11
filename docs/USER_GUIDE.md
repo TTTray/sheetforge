@@ -173,7 +173,12 @@ Run the **Kerf wizard** once with your torch and consumables, then save the resu
   - **Quantity** makes copies; **Fill the sheet** adds as many as fit.
   - **Sheets: up to N** lets what doesn't fit spill onto sheet 2, 3, …, laid out side by side. Each sheet gets its own program: **Save .nc** writes `name-sheet1.nc`, `name-sheet2.nc`, …, each in that sheet's own coordinates. Set the number of sheets by hand under *Sheet & machine*.
 - **Remnants**: after nesting, **Nest ▸ Keep leftover** saves what's left of a sheet. *Strip* is the biggest clean rectangle on the right or top (cut it off and rack it). *Hug the parts* keeps a stepped outline around what was cut, so you can put the same sheet back on the table and cut more from it. Saved remnants are under **Parts ▸ Remnants**; **Use** makes one the sheet, and nesting stays inside its outline.
-- The status bar shows pierces, cut length and estimated time all the time.
+  - Parts that don't fit are moved beside the last sheet (off the material), selected, so you can see them and nothing gets cut on top of a placed part.
+- The status bar shows pierces, cut length and estimated time all the time. A **⚠** there lists warnings about the drawing; hover over it to read them:
+  - an outline sitting exactly on top of another (common in downloaded DXFs): it's cut once; **Modify ▸ Dedupe** removes the copies,
+  - a shape that crosses itself (a figure 8): redraw it or **Union** it,
+  - parts that overlap each other,
+  - cuts with no room for a lead-in (parts closer than about a kerf), which pierce right on the outline.
 
 ## Simulate tab (digital twin)
 
@@ -209,6 +214,16 @@ Before cutting real parts, **Save dry run…** in the G-code window gives you th
 
 - **Cut ▸ Machine** edits bed size, rapid speed, probe settings and switch offset. Duplicate a profile for a home-built table.
 - **Cut ▸ Posts** edits the G-code templates (TOML). `{?ihs}…{/ihs}` blocks appear only when a setting is on. Change the `name` to save it as a new post. Posts live in `~/.config/sheetforge/posts/`.
+
+## In a browser (web version)
+
+SheetForge also runs in a web browser on a phone, tablet or any computer, built from the same code (`scripts/build-web.sh`, then `scripts/serve-web.sh` shows a link for devices on the same Wi-Fi). Everything runs on the device.
+
+- **Open / Import / Trace** use the browser's file picker; you can also drag files onto the page. On a phone that means the photo library or camera, so **Trace ▸ Straighten photo** works straight from a picture you just took.
+- **Save**, **Save .nc** and **Export** download the file (to Downloads on a phone). Copy the `.nc` to the table's PC or a USB stick.
+- On a small screen the side panels start folded away: **◀ Objects** and **Properties ▶** at the top open them. The tab and tool rows swipe sideways.
+- Fonts: the web version carries its own (DejaVu Sans and Serif), since a browser can't read the device's fonts.
+- Not in the web version: the inbox folder, recent files and the AI control port.
 
 ## Shortcuts
 
