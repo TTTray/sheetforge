@@ -106,6 +106,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "sketch_set_dimension", description: "Change dimension number `index` of sketch id to value (doc units or degrees) and re-solve.", schema: || obj(json!({"id": {"type": "integer"}, "index": {"type": "integer"}, "value": {"type": "number"}}), &["id", "index", "value"]) },
         CommandInfo { name: "toolpath", description: "Generate toolpaths; returns cuts, pierces, lengths, time estimate and warnings.", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "post_gcode", description: "Post-process to G-code for the current machine. path = where to write the file (optional). dry_run=true disables the torch and THC (motion test). Returns the first lines and stats.", schema: || obj(json!({"path": {"type": "string"}, "max_lines": {"type": "integer"}, "dry_run": {"type": "boolean"}}), &[]) },
+        CommandInfo { name: "twin_check", description: "Run the posted program through the machine simulation (digital twin): real torch heights through IHS probing, pierce and cut, torch and THC on/off. Returns run time, firings, pierce/cut heights seen and any problems (e.g. torch driven into the plate).", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "design_check", description: "Check for open paths, sub-kerf features, tiny holes, duplicates, off-sheet shapes.", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "export", description: "Export the drawing as DXF or SVG to path.", schema: || obj(json!({"path": {"type": "string"}, "format": {"type": "string", "enum": ["dxf", "svg"]}}), &["path"]) },
         CommandInfo { name: "save_project", description: "Save the project (.sfg JSON) to path.", schema: || obj(json!({"path": {"type": "string"}}), &["path"]) },
@@ -1186,6 +1187,34 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             }
             let max = p.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
             Ok(json!({"lines": g.lines().count(), "written": path, "post": post.name, "head": g.lines().take(max).collect::<Vec<_>>().join("\n"), "tail": g.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")}))
+        }
+        "twin_check" => {
+            let tp = cam::generate(doc);
+            if tp.cuts.is_empty() {
+                return Err("nothing to cut".into());
+            }
+            let m = machine_of(doc, ctx).ok_or("no machine")?;
+            let post = ctx.posts.iter().find(|x| x.name == m.post).or(ctx.posts.first()).ok_or("no post")?;
+            let progs = if doc.sheet_count > 1 { tp.split_sheets(doc) } else { vec![tp] };
+            let mut out = vec![];
+            for (k, t) in progs.iter().enumerate().filter(|(_, t)| !t.cuts.is_empty()) {
+                let g = post.run(&crate::post::PostInput { doc, toolpath: t, machine: m, filename: "check" });
+                let p = crate::sim::TwinParams { rapid_xy: m.rapid.max(100.0), rapid_z: (m.rapid * 0.25).max(600.0), float_travel: m.switch_offset.max(0.0), start_height: if m.has_z { m.safe_z.max(25.4) } else { 1.5 } };
+                let tr = crate::sim::simulate(&g, &p);
+                let pierce: Vec<f64> = tr.steps.iter().filter(|s| s.kind == crate::sim::StepKind::Dwell && s.torch).map(|s| s.a.z.max(0.0)).collect();
+                let cut: Vec<f64> = tr.steps.iter().filter(|s| s.kind == crate::sim::StepKind::Feed && s.torch && s.xy_len() > 0.5).map(|s| s.a.z.max(0.0)).collect();
+                let range = |v: &[f64]| if v.is_empty() { json!(null) } else { json!([round(u.from_mm(v.iter().cloned().fold(f64::INFINITY, f64::min))), round(u.from_mm(v.iter().cloned().fold(0.0, f64::max)))]) };
+                out.push(json!({
+                    "sheet": k + 1,
+                    "seconds": (tr.total * 10.0).round() / 10.0,
+                    "firings": tr.cuts,
+                    "probes": tr.steps.iter().filter(|s| s.kind == crate::sim::StepKind::Probe).count(),
+                    "pierce_height": range(&pierce),
+                    "cut_height": range(&cut),
+                    "problems": tr.warnings,
+                }));
+            }
+            Ok(json!(out))
         }
         "design_check" => Ok(json!(design_check(doc, ctx))),
         "export" => {

@@ -119,6 +119,26 @@ Run the **Kerf wizard** once with your torch and consumables, then save the resu
 - **Remnants**: after nesting, **Nest ▸ Keep leftover** saves what's left of a sheet. *Strip* is the biggest clean rectangle on the right or top (cut it off and rack it). *Hug the parts* keeps a stepped outline around what was cut, so you can put the same sheet back on the table and cut more from it. Saved remnants are under **Parts ▸ Remnants**; **Use** makes one the sheet, and nesting stays inside its outline.
 - The status bar shows pierces, cut length and estimated time all the time.
 
+## Simulate tab (digital twin)
+
+The **Simulate** tab runs the actual G-code SheetForge writes on a 3D model of your table, like the simulation workspaces in Fusion or SolidCraft. It isn't a guess from the drawing: it reads the program line by line, so you see exactly what the controller will do:
+
+- the gantry and carriage travelling, the **Z axis probing** the plate (IHS), rising to **pierce height**, firing, dropping to **cut height**, and retracting;
+- the floating head being pushed up during the probe and the switch-offset move taking it back, so the torch height shown is the real tip height above the plate;
+- torch on/off (`M3`/`M5`), height control on/off (`H1`/`H0`), the arc, sparks blowing out under the plate, and the kerf burning in behind the torch.
+
+Controls: **Play/Pause** (Space), **Restart** (Home), **Prev/Next cut**, speed (¼× to 100×), and drag the timeline (orange ticks are torch firings). Views: Iso, Top, Front, Side, or **Follow torch** for a close-up. Drag to orbit, Shift- or right-drag to pan, scroll to zoom. Show or hide the machine, the planned cuts, rapids and sparks.
+
+The panel on the right shows the state (Rapid, IHS probe, Piercing, Cutting), X, Y, **torch height**, feed, torch and THC, and the program with the running line highlighted. Click any line to jump there. Multi-sheet jobs have a program picker.
+
+**Twin setup** (or Cut ▸ Machine ▸ *Digital twin*) sets what the twin looks like for each machine profile:
+
+- **Table**: open frame on legs (CrossFire PRO style), benchtop (CrossFire style), full-size (XR / production style) or home-built gantry; frame and gantry colours; slat spacing; water tray.
+- **Torch holder**: floating head with IHS switch, rigid clamp, or magnetic breakaway.
+- **Torch**: Hypertherm Duramax-type, Duramax Lock-type, PrimeWeld CUT60-type, a hand torch in a holder, or Custom with your own length, diameter and tip length.
+
+The shapes are approximate (for watching the program run); the motion and heights come from the program and your machine settings (rapid speed, safe Z, switch offset). If the program would ever drive the torch into the plate, the twin says so.
+
 ## 5. Post and cut
 
 **Cut (CAM) ▸ Save .nc** writes the program for the selected machine. For the Langmuir CrossFire the FireControl post:

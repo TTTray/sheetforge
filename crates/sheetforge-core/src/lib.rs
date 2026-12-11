@@ -14,6 +14,7 @@ pub mod nest;
 pub mod post;
 pub mod raster;
 pub mod script;
+pub mod sim;
 pub mod sketch;
 pub mod text;
 pub mod util;

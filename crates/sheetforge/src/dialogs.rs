@@ -216,10 +216,10 @@ fn adjust_window(app: &mut App, ctx: &egui::Context) {
     let Some(tp) = &app.toolpath else { return };
     let key: Vec<(Id, String)> = tp.adjusted.iter().map(|a| (a.entity, format!("{:?}", a.kind))).collect();
     // Not while sketching: it would pop up on every stroke. It shows once the sketch is finished.
-    if !key.is_empty() && key != app.dialogs.adjust_ack && !app.dialogs.adjust_open && app.show_toolpath && app.sketch_edit.is_none() {
+    if !key.is_empty() && key != app.dialogs.adjust_ack && !app.dialogs.adjust_open && app.show_toolpath && app.sketch_edit.is_none() && app.ribbon != crate::app::Ribbon::Simulate {
         app.dialogs.adjust_open = true;
     }
-    if !app.dialogs.adjust_open {
+    if !app.dialogs.adjust_open || app.ribbon == crate::app::Ribbon::Simulate {
         return;
     }
     let u = app.doc.units;
@@ -1186,6 +1186,64 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
             ui.label("IHS time (est.)");
             ui.add(egui::DragValue::new(&mut m.ihs_time).speed(0.1).suffix(" s"));
             ui.end_row();
+        });
+        ui.add_space(6.0);
+        egui::CollapsingHeader::new(RichText::new("Digital twin (Simulate tab)").strong()).default_open(true).show(ui, |ui| {
+            use sheetforge_core::library::{FrameStyle, TorchHolder, TorchModel};
+            let t = &mut m.twin;
+            egui::Grid::new("twincfg").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+                ui.label("Table");
+                egui::ComboBox::from_id_salt("twframe").width(250.0).selected_text(t.frame.label()).show_ui(ui, |ui| {
+                    for f in FrameStyle::ALL {
+                        ui.selectable_value(&mut t.frame, f, f.label());
+                    }
+                });
+                ui.end_row();
+                ui.label("Colours");
+                ui.horizontal(|ui| {
+                    ui.color_edit_button_srgb(&mut t.frame_color).on_hover_text("Frame");
+                    ui.label(RichText::new("frame").small().color(theme::TEXT_DIM));
+                    ui.color_edit_button_srgb(&mut t.gantry_color).on_hover_text("Gantry");
+                    ui.label(RichText::new("gantry").small().color(theme::TEXT_DIM));
+                });
+                ui.end_row();
+                ui.label("Torch holder");
+                egui::ComboBox::from_id_salt("twholder").width(250.0).selected_text(t.holder.label()).show_ui(ui, |ui| {
+                    for h in TorchHolder::ALL {
+                        ui.selectable_value(&mut t.holder, h, h.label());
+                    }
+                });
+                ui.end_row();
+                ui.label("Torch");
+                let mut pick = t.torch;
+                egui::ComboBox::from_id_salt("twtorch").width(250.0).selected_text(t.torch.label()).show_ui(ui, |ui| {
+                    for tm in TorchModel::ALL {
+                        ui.selectable_value(&mut pick, tm, tm.label());
+                    }
+                });
+                if pick != t.torch {
+                    t.set_torch(pick);
+                }
+                ui.end_row();
+                ui.label("Torch size");
+                ui.horizontal(|ui| {
+                    let before = (t.torch_len, t.torch_dia, t.nozzle_len);
+                    len_edit(ui, "L", &mut t.torch_len, u).on_hover_text("Body length");
+                    len_edit(ui, "Ø", &mut t.torch_dia, u).on_hover_text("Body diameter");
+                    len_edit(ui, "tip", &mut t.nozzle_len, u).on_hover_text("Nozzle and shield length");
+                    if (t.torch_len, t.torch_dia, t.nozzle_len) != before {
+                        t.torch = TorchModel::Custom;
+                    }
+                });
+                ui.end_row();
+                ui.label("Slats");
+                ui.horizontal(|ui| {
+                    len_edit(ui, "every", &mut t.slat_pitch, u);
+                    ui.checkbox(&mut t.water_tray, "Water tray");
+                });
+                ui.end_row();
+            });
+            ui.label(RichText::new("Shapes are approximate, for watching the program run. Sizes come from the cutting area above.").small().color(theme::TEXT_DIM));
         });
         let name = m.name.clone();
         let (mut use_it, mut save) = (false, false);

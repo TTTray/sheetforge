@@ -206,6 +206,26 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             }
             Ok(json!({"editing": app.sketch_edit, "status": app.status_msg.0}))
         }
+        "set_twin" => {
+            // Digital twin of the current machine: frame, holder, torch (labels or enum names).
+            use sheetforge_core::library::{FrameStyle, TorchHolder, TorchModel};
+            let name = app.doc.machine.clone();
+            let Some(m) = app.lib.machines.iter_mut().find(|m| m.name == name) else { return Some(Err("no current machine".into())) };
+            let pick = |key: &str, opts: Vec<(String, String)>| -> Option<usize> {
+                let want = p.get(key)?.as_str()?.to_lowercase();
+                opts.iter().position(|(a, b)| a.to_lowercase().contains(&want) || b.to_lowercase().contains(&want))
+            };
+            if let Some(i) = pick("frame", FrameStyle::ALL.iter().map(|f| (format!("{f:?}"), f.label().to_string())).collect()) {
+                m.twin.frame = FrameStyle::ALL[i];
+            }
+            if let Some(i) = pick("holder", TorchHolder::ALL.iter().map(|f| (format!("{f:?}"), f.label().to_string())).collect()) {
+                m.twin.holder = TorchHolder::ALL[i];
+            }
+            if let Some(i) = pick("torch", TorchModel::ALL.iter().map(|f| (format!("{f:?}"), f.label().to_string())).collect()) {
+                m.twin.set_torch(TorchModel::ALL[i]);
+            }
+            Ok(json!({"frame": m.twin.frame.label(), "holder": m.twin.holder.label(), "torch": m.twin.torch.label()}))
+        }
         "w2s" => {
             // Screen position (logical px) of drawing points in doc units: {"points": [[x, y], …]}.
             let u = app.doc.units;

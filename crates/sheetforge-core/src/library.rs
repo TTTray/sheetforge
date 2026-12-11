@@ -32,6 +32,144 @@ pub struct Machine {
     pub switch_offset: f64,
     #[serde(default)]
     pub notes: String,
+    /// What the 3D simulation (digital twin) looks like: frame, torch holder, torch.
+    #[serde(default)]
+    pub twin: TwinConfig,
+}
+
+/// Frame style of the simulated table.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum FrameStyle {
+    /// Open steel frame on legs with a water tray (CrossFire PRO-style).
+    #[default]
+    OpenFrame,
+    /// Short frame that sits on a bench or cart (original CrossFire-style).
+    Benchtop,
+    /// Heavy full-size table with a tall gantry (XR / production-style).
+    FullTable,
+    /// Home-built: tube frame, gantry on two rails.
+    Diy,
+}
+
+impl FrameStyle {
+    pub const ALL: [FrameStyle; 4] = [FrameStyle::OpenFrame, FrameStyle::Benchtop, FrameStyle::FullTable, FrameStyle::Diy];
+    pub fn label(self) -> &'static str {
+        match self {
+            FrameStyle::OpenFrame => "Open frame on legs (CrossFire PRO style)",
+            FrameStyle::Benchtop => "Benchtop (CrossFire style)",
+            FrameStyle::FullTable => "Full-size table (XR / production style)",
+            FrameStyle::Diy => "Home-built gantry",
+        }
+    }
+}
+
+/// How the torch is held on the Z axis.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TorchHolder {
+    /// Floating head with an IHS touch switch (Langmuir Z-axis style).
+    #[default]
+    FloatingHead,
+    /// Rigid clamp, no float.
+    RigidClamp,
+    /// Magnetic breakaway mount (knocks loose on a collision).
+    Breakaway,
+}
+
+impl TorchHolder {
+    pub const ALL: [TorchHolder; 3] = [TorchHolder::FloatingHead, TorchHolder::RigidClamp, TorchHolder::Breakaway];
+    pub fn label(self) -> &'static str {
+        match self {
+            TorchHolder::FloatingHead => "Floating head with IHS switch",
+            TorchHolder::RigidClamp => "Rigid clamp",
+            TorchHolder::Breakaway => "Magnetic breakaway",
+        }
+    }
+}
+
+/// Machine torch shape presets (sizes in mm). Pick Custom to type your own.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub enum TorchModel {
+    /// Hypertherm Duramax-type straight machine torch.
+    #[default]
+    HyperthermMachine,
+    /// Hypertherm Duramax Lock-type machine torch (shorter, wider body).
+    HyperthermLock,
+    /// PrimeWeld CUT60-type straight machine torch.
+    PrimeWeldMachine,
+    /// A hand torch clamped in a holder.
+    HandTorch,
+    Custom,
+}
+
+impl TorchModel {
+    pub const ALL: [TorchModel; 5] = [TorchModel::HyperthermMachine, TorchModel::HyperthermLock, TorchModel::PrimeWeldMachine, TorchModel::HandTorch, TorchModel::Custom];
+    pub fn label(self) -> &'static str {
+        match self {
+            TorchModel::HyperthermMachine => "Hypertherm Duramax-type machine torch",
+            TorchModel::HyperthermLock => "Hypertherm Duramax Lock-type machine torch",
+            TorchModel::PrimeWeldMachine => "PrimeWeld CUT60-type machine torch",
+            TorchModel::HandTorch => "Hand torch in a holder",
+            TorchModel::Custom => "Custom",
+        }
+    }
+    /// (body length, body diameter, nozzle/shield length) in mm. Approximate shapes for the
+    /// simulation only.
+    pub fn dims(self) -> Option<(f64, f64, f64)> {
+        match self {
+            TorchModel::HyperthermMachine => Some((380.0, 35.0, 30.0)),
+            TorchModel::HyperthermLock => Some((300.0, 44.5, 32.0)),
+            TorchModel::PrimeWeldMachine => Some((330.0, 32.0, 28.0)),
+            TorchModel::HandTorch => Some((230.0, 40.0, 35.0)),
+            TorchModel::Custom => None,
+        }
+    }
+}
+
+/// The simulated table: frame, holder and torch, with editable sizes.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TwinConfig {
+    pub frame: FrameStyle,
+    pub frame_color: [u8; 3],
+    pub gantry_color: [u8; 3],
+    pub holder: TorchHolder,
+    pub torch: TorchModel,
+    /// Torch body length / diameter and nozzle length, mm.
+    pub torch_len: f64,
+    pub torch_dia: f64,
+    pub nozzle_len: f64,
+    /// Slat spacing, mm (0 = no slats drawn).
+    pub slat_pitch: f64,
+    pub water_tray: bool,
+}
+
+impl Default for TwinConfig {
+    fn default() -> Self {
+        let (l, d, n) = TorchModel::HyperthermMachine.dims().unwrap();
+        TwinConfig {
+            frame: FrameStyle::OpenFrame,
+            frame_color: [38, 42, 50],
+            gantry_color: [196, 30, 36],
+            holder: TorchHolder::FloatingHead,
+            torch: TorchModel::HyperthermMachine,
+            torch_len: l,
+            torch_dia: d,
+            nozzle_len: n,
+            slat_pitch: 4.0 * 25.4,
+            water_tray: true,
+        }
+    }
+}
+
+impl TwinConfig {
+    /// Switch torch preset and take its sizes.
+    pub fn set_torch(&mut self, t: TorchModel) {
+        self.torch = t;
+        if let Some((l, d, n)) = t.dims() {
+            self.torch_len = l;
+            self.torch_dia = d;
+            self.nozzle_len = n;
+        }
+    }
 }
 
 impl Machine {
@@ -53,6 +191,7 @@ impl Machine {
             probe_slow_feed: 20.0 * IN,
             switch_offset: 0.02 * IN,
             notes: String::new(),
+            twin: TwinConfig::default(),
         }
     }
 }
@@ -64,8 +203,12 @@ pub fn builtin_machines() -> Vec<Machine> {
         Machine::langmuir("Langmuir CrossFire XR (THC)", 52.0, 100.0, true),
         Machine::langmuir("Langmuir CrossFire + Z/THC", 24.0, 24.0, true),
     ];
+    v[2].twin.frame = FrameStyle::FullTable;
+    v[3].twin.frame = FrameStyle::Benchtop;
     let mut basic = Machine::langmuir("Langmuir CrossFire (no Z)", 24.0, 24.0, false);
     basic.has_z = false;
+    basic.twin.frame = FrameStyle::Benchtop;
+    basic.twin.holder = TorchHolder::RigidClamp;
     basic.notes = "No powered Z: tools should have IHS off (pierce/cut height 0).".into();
     v.push(basic);
     v.push(Machine {
@@ -85,6 +228,7 @@ pub fn builtin_machines() -> Vec<Machine> {
         probe_slow_feed: 500.0,
         switch_offset: 0.5,
         notes: "Probing and THC are handled by QtPlasmaC.".into(),
+        twin: TwinConfig { frame: FrameStyle::FullTable, gantry_color: [70, 110, 160], ..Default::default() },
     });
     v.push(Machine {
         name: "Home-built GRBL table (no Z)".into(),
@@ -103,6 +247,7 @@ pub fn builtin_machines() -> Vec<Machine> {
         probe_slow_feed: 0.0,
         switch_offset: 0.0,
         notes: String::new(),
+        twin: TwinConfig { frame: FrameStyle::Diy, holder: TorchHolder::RigidClamp, gantry_color: [90, 96, 108], ..Default::default() },
     });
     v
 }

@@ -66,6 +66,8 @@ pub enum Ribbon {
     Modify,
     Cam,
     Make,
+    /// 3D digital-twin simulation of the real program.
+    Simulate,
 }
 
 pub struct Library {
@@ -96,6 +98,8 @@ pub struct App {
     tp_source: Option<(Vec<Entity>, Vec<Operation>)>,
     pub tp_gen: u64,
     pub sim: Sim,
+    /// The Simulate workspace (3D twin).
+    pub twin: crate::twin::TwinState,
     pub sim_plan: Option<SimPlan>,
     pub show_toolpath: bool,
     pub show_rapids: bool,
@@ -274,6 +278,7 @@ impl App {
             tp_source: None,
             tp_gen: 0,
             sim: Sim { speed: 4.0, ..Default::default() },
+            twin: Default::default(),
             sim_plan: None,
             show_toolpath: true,
             show_rapids: true,
@@ -1186,6 +1191,11 @@ impl App {
         if ctx.egui_wants_keyboard_input() {
             return;
         }
+        if self.ribbon == Ribbon::Simulate {
+            // The Simulate tab has its own keys (Space, Home) in the 3D view; editing keys like
+            // Delete must not touch shapes you can't see.
+            return;
+        }
         if self.inline_keys(ctx) {
             return;
         }
@@ -1339,10 +1349,23 @@ impl App {
 
     fn ribbon_ui(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            for (r, name) in [(Ribbon::Draw, "Draw"), (Ribbon::Modify, "Modify"), (Ribbon::Cam, "Cut (CAM)"), (Ribbon::Make, "Make")] {
+            for (r, name) in [(Ribbon::Draw, "Draw"), (Ribbon::Modify, "Modify"), (Ribbon::Cam, "Cut (CAM)"), (Ribbon::Make, "Make"), (Ribbon::Simulate, "Simulate")] {
                 let sel = self.ribbon == r;
                 let txt = RichText::new(name).size(12.5).color(if sel { theme::ACCENT } else { theme::TEXT_DIM });
                 if ui.add(egui::Button::new(txt).frame(sel).selected(sel)).clicked() {
+                    if r == Ribbon::Simulate && self.ribbon != Ribbon::Simulate {
+                        // Entering: leave sketches and drawing tools, frame the table.
+                        if self.sketch_edit.is_some() {
+                            self.exit_sketch();
+                        }
+                        self.set_tool(Tool::Select);
+                        self.sim.active = false;
+                        self.twin.track = None;
+                        self.twin.source.clear();
+                        self.twin.t = 0.0;
+                        let v = self.twin.view;
+                        self.twin_set_view(v);
+                    }
                     self.ribbon = r;
                 }
             }
@@ -1368,6 +1391,10 @@ impl App {
                 self.save(false);
             }
             group_sep(ui);
+            if self.ribbon == Ribbon::Simulate {
+                self.twin_ribbon(ui);
+                return;
+            }
             match self.ribbon {
                 Ribbon::Draw => {
                     let tools = [
@@ -1543,6 +1570,7 @@ impl App {
                         self.dialogs.kerf_open = true;
                     }
                 }
+                Ribbon::Simulate => {}
                 Ribbon::Make => {
                     if icons::big_button(ui, Icon::Gcode, "Script", self.dialogs.script_open, "Generative art with a few lines of script (spirals, halftones, rose curves…)").clicked() {
                         self.dialogs.script_open = true;
@@ -1961,6 +1989,23 @@ impl eframe::App for App {
         egui::Panel::top("ribbon").frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(8, 6))).show(ui, |ui| {
             self.ribbon_ui(ui);
         });
+        if self.ribbon == Ribbon::Simulate {
+            // The Simulate workspace: 3D twin, timeline, program listing.
+            egui::Panel::bottom("status").frame(egui::Frame::new().fill(theme::PANEL_LO).inner_margin(egui::Margin::symmetric(8, 3))).show(ui, |ui| {
+                self.status_bar(ui);
+            });
+            egui::Panel::bottom("twintime").frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(10, 6))).show(ui, |ui| {
+                self.twin_timeline(ui);
+            });
+            egui::Panel::right("twinright").resizable(true).default_size(330.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
+                self.twin_side_panel(ui);
+            });
+            egui::CentralPanel::no_frame().show(ui, |ui| {
+                self.twin_view(ui);
+            });
+            crate::dialogs::show(self, &ctx);
+            return;
+        }
         if self.sketch_edit.is_some() {
             if self.sketch_edit.and_then(|id| self.doc.entity(id)).is_none() {
                 self.sketch_edit = None;

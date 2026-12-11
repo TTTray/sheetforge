@@ -48,6 +48,10 @@
 | **Metal preview** | **Simulation** |
 | ![Parts shown as solid steel](docs/images/metal-preview.png) | ![Torch simulation mid-run](docs/images/simulation.png) |
 
+| **Simulate: digital twin** | **Follow the torch** |
+|---|---|
+| ![The 3D table running the real program](docs/images/digital-twin.png) | ![Close-up of the torch cutting, with sparks](docs/images/digital-twin-closeup.png) |
+
 ![FireControl G-code with IHS probing, THC on/off and the program-speed line](docs/images/gcode.png)
 
 ## Features
@@ -81,6 +85,12 @@
 - It tries several part orders and keeps the best, and **interlocks awkward identical parts in pairs** (triangles, L-brackets).
 - Quantities, **fill the sheet**, and **multi-sheet jobs** where overflow goes to sheet 2, 3… and each sheet gets its own program.
 - **Remnant library**: save a sheet's leftover as a clean strip or a stepped outline, then nest the next job inside it.
+
+### Simulate: a digital twin of your table
+- A **Simulate** tab like Fusion's or SolidCraft's: a 3D model of your table runs the **actual G-code**, line by line. IHS probing, pierce and cut heights, retracts, torch and THC on/off, arc and sparks, the kerf burning in.
+- Readouts for X, Y, real torch height, feed and state, the program with the running line highlighted (click to jump), a timeline with every firing, and next/previous cut.
+- **Configurable per machine**: table style (CrossFire PRO / CrossFire / XR-style / home-built), colours, slats, water tray, **torch holder** (floating head, rigid clamp, breakaway) and **torch** (Hypertherm Duramax / Duramax Lock-type, PrimeWeld CUT60-type, hand torch, custom sizes).
+- `twin_check` for agents: dry-run the program and get run time, firings, the pierce/cut heights seen and any problems.
 
 ### Machines and posts
 - **Langmuir FireControl** (CrossFire, PRO, XR): IHS probing, `H0`/`H1` THC control, `(PS…)` program speed, split circles and 4-decimal output, per Langmuir's post guide.
