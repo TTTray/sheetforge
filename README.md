@@ -28,6 +28,15 @@
 - **From any picture.** Turn a photo or drawing into clean cut paths, then fix it with real CAD tools.
 - **Not locked to one table.** Ships with a Langmuir FireControl post that follows Langmuir's guide, and editable templates for LinuxCNC, GRBL or a home-built table.
 
+## Light on resources
+
+Made to run on the old PC next to the table.
+
+- **Idle costs nothing:** the window only redraws when something changes. The inbox is watched by a tiny background thread that wakes the app only when a file arrives.
+- **Animations run at 30 fps**, and the simulation rebuilds its program only when the drawing or machine changes, never per frame.
+- About **100 MB of RAM** (most of it the graphics driver), starts in about **0.2 s**, and the app is a single **19 MB** file with no runtime to install. System fonts are memory-mapped, not loaded.
+- Works anywhere OpenGL 2.0 / GLES 2.0 does: Linux and Windows.
+
 ## How it works
 
 | | Step | What happens |

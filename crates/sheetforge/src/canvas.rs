@@ -530,7 +530,7 @@ impl App {
             theme::TEXT_DIM,
         );
         if self.sim.playing {
-            ui.ctx().request_repaint();
+            ui.ctx().request_repaint_after(crate::app::ANIM_FRAME);
         }
     }
 

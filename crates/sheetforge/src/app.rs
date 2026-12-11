@@ -60,6 +60,9 @@ pub enum LeftTab {
     Parts,
 }
 
+/// Frame interval for animations (simulation playback): 30 fps.
+pub const ANIM_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Ribbon {
     Draw,
@@ -132,6 +135,8 @@ pub struct App {
     pub underlay_tex: Option<(String, egui::TextureHandle, [usize; 2])>,
     inbox_seen: std::collections::HashMap<PathBuf, u64>,
     last_inbox_poll: f64,
+    /// The inbox folder as the background watcher sees it.
+    inbox_watch: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
     pub sketch_edit: Option<Id>,
     last_autosave: f64,
     autosaved_doc: Option<Document>,
@@ -309,6 +314,7 @@ impl App {
             underlay_tex: None,
             inbox_seen: Default::default(),
             last_inbox_poll: 0.0,
+            inbox_watch: Default::default(),
             sketch_edit: None,
             last_autosave: 0.0,
             autosaved_doc: None,
@@ -342,6 +348,33 @@ impl App {
             }
             app.inbox = if st.inbox_off { None } else { Some(st.inbox.map(PathBuf::from).unwrap_or_else(default_inbox)) };
             app.saved_doc = app.doc.clone();
+        }
+        // Inbox watcher: a tiny thread looks at the folder once a second and only wakes the UI
+        // when a file to import is there, so an idle window costs nothing.
+        if let Ok(mut w) = app.inbox_watch.lock() {
+            *w = app.inbox.clone();
+        }
+        {
+            let watch = app.inbox_watch.clone();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                loop {
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                    let dir = watch.lock().ok().and_then(|w| w.clone());
+                    let Some(dir) = dir else { continue };
+                    let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                    let any = rd.flatten().any(|e| {
+                        let p = e.path();
+                        let name = p.file_name().map(|n| n.to_string_lossy().to_lowercase()).unwrap_or_default();
+                        p.is_file()
+                            && !name.starts_with('.')
+                            && [".dxf", ".svg", ".sfg", ".nc", ".tap", ".png", ".jpg", ".jpeg"].iter().any(|x| name.ends_with(x))
+                    });
+                    if any {
+                        ctx.request_repaint();
+                    }
+                }
+            });
         }
         if let Some(p) = open {
             app.open_path(&p);
@@ -1357,6 +1390,7 @@ impl App {
             self.sim.active = false;
             self.twin.track = None;
             self.twin.source.clear();
+            self.twin.built_from = None;
             self.twin.t = 0.0;
             let v = self.twin.view;
             self.twin_set_view(v);
@@ -1969,11 +2003,18 @@ impl eframe::App for App {
                 self.sim.t = total;
                 self.sim.playing = false;
             }
-            ctx.request_repaint();
+            ctx.request_repaint_after(ANIM_FRAME);
         }
         crate::control::pump(self, ctx);
+        // The watcher thread wakes us when a file lands in the inbox; idle, nothing redraws.
+        if let Ok(mut w) = self.inbox_watch.lock()
+            && *w != self.inbox
+        {
+            *w = self.inbox.clone();
+        }
         self.poll_inbox();
-        if self.inbox.is_some() {
+        if self.inbox.is_some() && !self.inbox_seen.is_empty() {
+            // A file is being written: look again in a second to see if it's finished.
             ctx.request_repaint_after(std::time::Duration::from_millis(1100));
         }
     }

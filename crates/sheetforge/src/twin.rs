@@ -184,10 +184,7 @@ fn pro_static(m: &Machine, sheet: (f64, f64, f64)) -> (Mesh, Mesh, Mesh) {
         let y = cy + sy * (ly - 1.0 * IN);
         // 2″ square leg on a levelling foot.
         s.cuboid(v3(x - 1.0 * IN, y - 1.0 * IN, floor + 1.4 * IN), v3(x + 1.0 * IN, y + 1.0 * IN, -4.0 * IN), frame);
-        s.frustum(x, y, floor + 0.9 * IN, floor + 1.4 * IN, 0.35 * IN, 0.35 * IN, 10, alu);
-        s.frustum(x, y, floor, floor + 0.9 * IN, 1.3 * IN, 0.9 * IN, 16, dark);
-        // Corner gussets under the long rails.
-        s.cuboid(v3(x - 0.15 * IN, y - 1.0 * IN, -9.0 * IN), v3(x + 0.15 * IN, y + 1.0 * IN, -4.0 * IN), frame);
+        s.frustum(x, y, floor, floor + 1.4 * IN, 1.2 * IN, 0.9 * IN, 8, dark);
     }
     // Long rails (front / back) on top of the legs.
     for sy in [-1.0, 1.0] {
@@ -199,9 +196,6 @@ fn pro_static(m: &Machine, sheet: (f64, f64, f64)) -> (Mesh, Mesh, Mesh) {
     for sx in [-1.0, 1.0] {
         let x = cx + sx * (lx + 0.5 * IN);
         s.cuboid(v3(x - 1.0 * IN, cy - ey, -3.0 * IN), v3(x + 1.0 * IN, cy + ey, 0.0), frame);
-        // End caps.
-        s.cuboid(v3(x - 1.1 * IN, cy - ey - 0.3 * IN, -3.1 * IN), v3(x + 1.1 * IN, cy - ey, 0.1 * IN), dark);
-        s.cuboid(v3(x - 1.1 * IN, cy + ey, -3.1 * IN), v3(x + 1.1 * IN, cy + ey + 0.3 * IN, 0.1 * IN), dark);
         // Linear rail on top.
         s.cuboid(v3(x - 0.6 * IN, cy - ey + 0.5 * IN, 0.0), v3(x + 0.6 * IN, cy + ey - 0.5 * IN, rail_top), alu);
         // Posts from the end beams down to the long rails.
@@ -216,20 +210,12 @@ fn pro_static(m: &Machine, sheet: (f64, f64, f64)) -> (Mesh, Mesh, Mesh) {
         s.cuboid(v3(px0, py0, -4.5 * IN), v3(px1, py1, -0.9 * IN), Color32::from_rgb(52, 56, 62));
         s.quad(v3(px0 + 8.0, py0 + 8.0, -1.0 * IN), v3(px1 - 8.0, py0 + 8.0, -1.0 * IN), v3(px1 - 8.0, py1 - 8.0, -1.0 * IN), v3(px0 + 8.0, py1 - 8.0, -1.0 * IN), Color32::from_rgb(38, 70, 92));
     }
-    // Electronics box on the front-left leg.
-    let (bx, by) = (cx - lx + 1.0 * IN, cy - ly);
-    s.cuboid(v3(bx - 5.0 * IN, by - 4.6 * IN, -19.0 * IN), v3(bx + 4.0 * IN, by - 0.4 * IN, -5.5 * IN), Color32::from_rgb(58, 60, 66));
-    for k in 0..4 {
-        let z = -9.0 * IN - k as f64 * 2.4 * IN;
-        s.cuboid(v3(bx + 2.2 * IN, by - 4.75 * IN, z), v3(bx + 3.6 * IN, by - 4.6 * IN, z + 1.4 * IN), dark);
-    }
-    s.cuboid(v3(bx - 4.0 * IN, by - 4.7 * IN, -8.6 * IN), v3(bx - 1.5 * IN, by - 4.6 * IN, -6.5 * IN), Color32::from_rgb(200, 204, 210));
     // Torch cable support arm at the back-left corner.
     let base = v3(cx - lx - 0.5 * IN, cy + ey - 2.0 * IN, 0.0);
     let bend = v3(base.x, base.y, 7.0 * IN);
     let tip = v3(cx - 8.0 * IN, cy + ey - 4.0 * IN, 27.0 * IN);
-    s.tube(base, bend, 0.55 * IN, 10, alu);
-    s.tube(bend, tip, 0.55 * IN, 10, alu);
+    s.tube(base, bend, 0.55 * IN, 6, alu);
+    s.tube(bend, tip, 0.55 * IN, 6, alu);
     // Slats: thin plates running front to back, a centre support and slat holders.
     if t.slat_pitch > 1.0 {
         let n = (bw / t.slat_pitch).floor() as usize;
@@ -237,9 +223,6 @@ fn pro_static(m: &Machine, sheet: (f64, f64, f64)) -> (Mesh, Mesh, Mesh) {
         for k in 0..=n {
             let x = k as f64 * t.slat_pitch + (bw - n as f64 * t.slat_pitch) * 0.5;
             sl.cuboid(v3(x - 0.06 * IN, -0.6 * IN, -1.25 * IN), v3(x + 0.06 * IN, bh + 0.6 * IN, 0.0), slat);
-        }
-        for y in [-0.9 * IN, bh + 0.4 * IN] {
-            s.cuboid(v3(cx - lx + 2.0 * IN, y, -1.4 * IN), v3(cx + lx - 2.0 * IN, y + 0.5 * IN, -0.3 * IN), alu);
         }
         s.cuboid(v3(cx - 0.5 * IN, -1.0 * IN, -1.8 * IN), v3(cx + 0.5 * IN, bh + 1.0 * IN, -1.25 * IN), frame);
     }
@@ -272,14 +255,10 @@ fn pro_moving(m: &Machine, tip: V3, torch_on: bool) -> (Mesh, V3) {
         let x = cx + sx * (lx + 0.5 * IN);
         let xo = x + sx * 1.0 * IN;
         s.cuboid(v3(xo.min(xo + sx * 0.5 * IN), yb - 4.0 * IN, 0.2 * IN), v3(xo.max(xo + sx * 0.5 * IN), yb + 4.0 * IN, bz1 + 1.0 * IN), gantry);
-        // Bearing block on the rail.
-        s.cuboid(v3(x - 0.8 * IN, yb - 2.0 * IN, 0.6 * IN), v3(x + 0.8 * IN, yb + 2.0 * IN, 1.4 * IN), alu);
         // NEMA 23 motor sticking out, with its silver end cap.
         let m0 = xo + sx * 0.5 * IN;
         let m1 = m0 + sx * 3.0 * IN;
         s.cuboid(v3(m0.min(m1), yb - 1.15 * IN, 2.0 * IN), v3(m0.max(m1), yb + 1.15 * IN, 4.3 * IN), motor);
-        let m2 = m1 + sx * 0.4 * IN;
-        s.cuboid(v3(m1.min(m2), yb - 1.15 * IN, 2.0 * IN), v3(m1.max(m2), yb + 1.15 * IN, 4.3 * IN), alu);
     }
     // Beam.
     s.cuboid(v3(cx - lx - 1.5 * IN, beam_front, bz0), v3(cx + lx + 1.5 * IN, beam_back, bz1), gantry);
@@ -289,7 +268,6 @@ fn pro_moving(m: &Machine, tip: V3, torch_on: bool) -> (Mesh, V3) {
     let (cz0, cz1) = (bz0 - 2.0 * IN, bz1 + 9.0 * IN);
     s.cuboid(v3(tip.x - 1.3 * IN, col_front + 0.4 * IN, cz0), v3(tip.x + 1.3 * IN, col_back, cz1), alu);
     s.cuboid(v3(tip.x - 1.15 * IN, col_front + 0.4 * IN, cz1), v3(tip.x + 1.15 * IN, col_back - 0.05 * IN, cz1 + 2.6 * IN), motor);
-    s.frustum(tip.x, (col_front + col_back) * 0.5 + 0.2 * IN, cz1 + 2.6 * IN, cz1 + 3.0 * IN, 0.9 * IN, 0.9 * IN, 14, alu);
     // Torch slide (moves with Z) and clamp.
     let body_bot = tip.z + t.nozzle_len;
     let body_top = body_bot + t.torch_len;
@@ -301,17 +279,14 @@ fn pro_moving(m: &Machine, tip: V3, torch_on: bool) -> (Mesh, V3) {
     };
     for zc in [hz + 0.3 * IN, hz + 4.2 * IN] {
         s.cuboid(v3(tip.x - r - 0.25 * IN, tip.y - r - 0.25 * IN, zc), v3(tip.x + r + 0.25 * IN, col_front, zc + 1.0 * IN), clamp);
-        // Clamp knob.
-        s.tube(v3(tip.x + r + 0.25 * IN, tip.y, zc + 0.5 * IN), v3(tip.x + r + 1.2 * IN, tip.y, zc + 0.5 * IN), 0.22 * IN, 8, motor);
-        s.frustum(tip.x + r + 1.45 * IN, tip.y, zc + 0.1 * IN, zc + 0.9 * IN, 0.45 * IN, 0.45 * IN, 10, motor);
     }
     if t.holder == TorchHolder::FloatingHead {
         // Float switch housing.
         s.cuboid(v3(tip.x - 0.6 * IN, col_front - 0.05 * IN, hz + 6.0 * IN), v3(tip.x + 0.6 * IN, col_front + 0.35 * IN, hz + 7.0 * IN), Color32::from_rgb(210, 160, 40));
     }
     // Torch body and consumables.
-    s.frustum(tip.x, tip.y, body_bot, body_top, r, r, 18, Color32::from_rgb(30, 30, 32));
-    s.frustum(tip.x, tip.y, tip.z, body_bot, r * 0.32, r * 0.8, 18, if torch_on { Color32::from_rgb(230, 170, 90) } else { Color32::from_rgb(196, 138, 72) });
+    s.frustum(tip.x, tip.y, body_bot, body_top, r, r, 10, Color32::from_rgb(30, 30, 32));
+    s.frustum(tip.x, tip.y, tip.z, body_bot, r * 0.32, r * 0.8, 10, if torch_on { Color32::from_rgb(230, 170, 90) } else { Color32::from_rgb(196, 138, 72) });
     (s, v3(tip.x, tip.y, body_top))
 }
 
@@ -507,6 +482,11 @@ pub struct TwinState {
     pub error: Option<String>,
     pub last_frame: Option<f64>,
     pub scroll_to_line: bool,
+    /// What the current track was built from: rebuilt only when one of these changes.
+    pub built_from: Option<(sheetforge_core::Document, Machine, Option<sheetforge_core::post::Post>, usize)>,
+    /// Paths cached per track (they never change while the program stays the same).
+    pub planned: Vec<Vec<sheetforge_core::V2>>,
+    pub rapids: Vec<(sheetforge_core::V2, sheetforge_core::V2)>,
 }
 
 impl Default for TwinState {
@@ -528,6 +508,9 @@ impl Default for TwinState {
             error: None,
             last_frame: None,
             scroll_to_line: true,
+            built_from: None,
+            planned: vec![],
+            rapids: vec![],
         }
     }
 }
@@ -535,11 +518,22 @@ impl Default for TwinState {
 impl App {
     /// Post the program (the selected sheet) and run it through the twin when it changed.
     pub fn twin_refresh(&mut self) {
+        // Cheap check first (a few µs): the drawing, the machine, its post and the sheet shown.
+        // Posting and simulating only happen when one of them changed, never every frame.
+        let m = self.machine();
+        let post = self.post_for(&m).cloned();
+        let key_same = self.twin.built_from.as_ref().is_some_and(|(d, mm, pp, k)| *d == self.doc && *mm == m && *pp == post && *k == self.twin.sheet_index);
+        if key_same && (self.twin.track.is_some() || self.twin.error.is_some()) {
+            return;
+        }
+        self.twin.built_from = Some((self.doc.clone(), m.clone(), post, self.twin.sheet_index));
         let progs = match self.post_sheets() {
             Ok(p) => p,
             Err(e) => {
                 self.twin.track = None;
                 self.twin.source.clear();
+                self.twin.planned.clear();
+                self.twin.rapids.clear();
                 self.twin.error = Some(e);
                 return;
             }
@@ -550,13 +544,14 @@ impl App {
         if *g == self.twin.source && self.twin.track.is_some() {
             return;
         }
-        let m = self.machine();
-        let p = TwinParams { rapid_xy: m.rapid.max(100.0), rapid_z: (m.rapid * 0.25).max(600.0), float_travel: m.switch_offset.max(0.0), start_height: if m.has_z { m.safe_z.max(25.4) } else { 1.5 } };
         // (No powered Z: the torch is set by hand at cutting height, ~1.5 mm.)
-        self.twin.track = Some(sim::simulate(g, &p));
+        let p = TwinParams { rapid_xy: m.rapid.max(100.0), rapid_z: (m.rapid * 0.25).max(600.0), float_travel: m.switch_offset.max(0.0), start_height: if m.has_z { m.safe_z.max(25.4) } else { 1.5 } };
+        let tr = sim::simulate(g, &p);
+        self.twin.planned = tr.burnt(tr.total);
+        self.twin.rapids = tr.steps.iter().filter(|s| s.kind == StepKind::Rapid && s.a.xy().dist(s.b.xy()) > 1.0).map(|s| (s.a.xy(), s.b.xy())).collect();
+        self.twin.t = self.twin.t.min(tr.total);
+        self.twin.track = Some(tr);
         self.twin.source = g.clone();
-        let total = self.twin.track.as_ref().map(|t| t.total).unwrap_or(0.0);
-        self.twin.t = self.twin.t.min(total);
     }
 
     pub fn twin_set_view(&mut self, v: ViewPreset) {
@@ -849,7 +844,8 @@ impl App {
                 self.twin.t = total;
                 self.twin.playing = false;
             }
-            ui.ctx().request_repaint();
+            // 30 frames a second is smooth for a moving torch and half the work of 60.
+            ui.ctx().request_repaint_after(crate::app::ANIM_FRAME);
         } else {
             self.twin.last_frame = None;
         }
@@ -872,14 +868,14 @@ impl App {
         let line3 = |pts: &[sheetforge_core::V2]| -> Vec<Pos2> { pts.iter().filter_map(|q| pr.p(v3(q.x, q.y, zs)).map(|x| x.0)).collect() };
         if let Some(tr) = &self.twin.track {
             if self.twin.show_planned {
-                // Everything the torch will cut, faint.
-                for path in tr.burnt(tr.total) {
-                    p.add(Shape::line(line3(&path), Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.45))));
+                // Everything the torch will cut, faint (cached when the program was built).
+                for path in &self.twin.planned {
+                    p.add(Shape::line(line3(path), Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.45))));
                 }
             }
             if self.twin.show_rapids {
-                for s in tr.steps.iter().filter(|s| s.kind == StepKind::Rapid && s.a.xy().dist(s.b.xy()) > 1.0) {
-                    if let (Some(a), Some(b)) = (pr.p(v3(s.a.x, s.a.y, zs)), pr.p(v3(s.b.x, s.b.y, zs))) {
+                for (a, b) in &self.twin.rapids {
+                    if let (Some(a), Some(b)) = (pr.p(v3(a.x, a.y, zs)), pr.p(v3(b.x, b.y, zs))) {
                         p.add(Shape::dashed_line(&[a.0, b.0], Stroke::new(0.8, theme::TEXT_DIM.gamma_multiply(0.5)), 5.0, 5.0));
                     }
                 }

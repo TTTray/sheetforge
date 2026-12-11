@@ -460,3 +460,61 @@ mod tests {
         assert!(burnt > 150.0, "{burnt}");
     }
 }
+
+#[cfg(test)]
+mod perf {
+    use super::*;
+
+    /// `cargo test --release -p sheetforge-core perf_report -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn perf_report() {
+        use std::time::Instant;
+        let mut d = crate::Document::default();
+        d.sheet.w = 48.0 * 25.4;
+        d.sheet.h = 30.0 * 25.4;
+        let l = d.default_layer();
+        let mut ids = vec![];
+        for (k, kind) in ["Mandala", "Gear", "Sprocket", "Flange", "Flange", "Bracket", "Bracket", "Gusset", "Gusset", "Gusset"].iter().enumerate() {
+            let p = crate::generators::defaults(kind);
+            for c in crate::generators::generate(kind, &p, v2(k as f64 * 400.0, 0.0)) {
+                ids.push(d.add_entity(l, vec![c], None));
+            }
+        }
+        crate::nest::nest_sheets(&mut d, &ids, 1.5, &crate::nest::NestOpts::default(), 1);
+        d.operations.push(crate::cam::Operation::default());
+        let m = crate::library::builtin_machines().remove(0);
+        let post = crate::post::builtin_posts().into_iter().find(|p| p.name.contains("FireControl")).unwrap();
+        let time = |name: &str, n: usize, f: &mut dyn FnMut()| {
+            let t = Instant::now();
+            for _ in 0..n {
+                f();
+            }
+            let ms = t.elapsed().as_secs_f64() * 1000.0 / n as f64;
+            eprintln!("{name:40} {ms:8.3} ms");
+            ms
+        };
+        let mut tp = crate::cam::generate(&d);
+        eprintln!("job: {} cuts", tp.cuts.len());
+        time("cam::generate (toolpath)", 10, &mut || tp = crate::cam::generate(&d));
+        let mut g = String::new();
+        time("post.run (G-code text)", 10, &mut || g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" }));
+        eprintln!("program: {} lines", g.lines().count());
+        let mut tr = Track::default();
+        time("sim::simulate", 10, &mut || tr = simulate(&g, &TwinParams::default()));
+        eprintln!("steps: {}", tr.steps.len());
+        time("track.burnt(total)  (planned paths)", 10, &mut || {
+            std::hint::black_box(tr.burnt(tr.total));
+        });
+        time("track.burnt(t/2)    (burnt so far)", 10, &mut || {
+            std::hint::black_box(tr.burnt(tr.total / 2.0));
+        });
+        time("track.pose(t)", 1000, &mut || {
+            std::hint::black_box(tr.pose(tr.total / 3.0));
+        });
+        let d2 = d.clone();
+        time("doc == doc (change check)", 100, &mut || {
+            std::hint::black_box(d2 == d);
+        });
+    }
+}
