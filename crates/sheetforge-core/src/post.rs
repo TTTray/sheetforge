@@ -56,7 +56,9 @@ pub struct Post {
     /// Torch off before a tab gap (no retract). Empty = use cut_end.
     #[serde(default)]
     pub cut_pause: String,
-    /// Torch back on after a tab gap (edge start, no probe/pierce). Empty = use pierce.
+    /// Torch back on after a tab gap. Empty (all built-in posts) = a full pierce: the restart point
+    /// is solid metal past the tab, so it needs pierce height and the pierce delay like any pierce.
+    /// Only fill this in for a controller that handles that itself.
     #[serde(default)]
     pub restart: String,
     /// Mid-cut torch height control off / on (corner lock). Empty = not supported.
@@ -514,10 +516,6 @@ cut_pause = """
 H0
 M5
 """
-restart = """
-M3
-{?thc}H1{/thc}
-"""
 thc_lock = "H0"
 thc_unlock = "H1"
 footer = """
@@ -547,7 +545,6 @@ arc_cw = "G2 X{x} Y{y} I{i} J{j}{F}"
 arc_ccw = "G3 X{x} Y{y} I{i} J{j}{F}"
 cut_end = "M5 $0"
 cut_pause = "M5 $0"
-restart = "M3 $0 S1"
 thc_lock = "M62 P2 (THC off)"
 thc_unlock = "M63 P2 (THC on)"
 footer = """
@@ -581,7 +578,6 @@ M5
 {?end_delay}G4 P{end_delay}{/end_delay}
 """
 cut_pause = "M5"
-restart = "M3 S1000"
 footer = """
 M5
 G0 X0 Y0
@@ -623,7 +619,6 @@ M5
 G0 Z{safe_z}
 """
 cut_pause = "M5"
-restart = "M3"
 footer = """
 G0 Z{safe_z}
 G0 X0 Y0
@@ -730,6 +725,32 @@ mod tests {
             // Exactly the program's own M3s: one per cut.
             let strip = |l: &str| l.trim_start().trim_start_matches(|c: char| c == 'N' || c.is_ascii_digit()).trim_start().to_string();
             assert_eq!(g.lines().filter(|l| { let w = strip(l); let first = w.split_whitespace().next().unwrap_or(""); first == "M3" || first == "M03" }).count(), tp.cuts.len(), "{}:\n{g}", post.name);
+        }
+    }
+    #[test]
+    fn tab_restarts_pierce_properly() {
+        // Past a tab the torch lands on solid metal: it must probe, rise to pierce height and wait
+        // the pierce delay, not just relight at cut height.
+        let mut d = Document::default();
+        let l = d.default_layer();
+        d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0))], None);
+        let mut op = Operation::default();
+        op.tabs = 3;
+        op.tab_width = 2.0;
+        op.tool.pierce_delay = 0.5;
+        d.operations.push(op);
+        let tp = generate(&d);
+        assert_eq!(tp.cuts.len(), 4);
+        let m = crate::library::builtin_machines().remove(0);
+        let post = builtin_posts().into_iter().find(|p| p.name.contains("FireControl")).unwrap();
+        let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "tabs" });
+        assert_eq!(g.matches("G38.2").count(), 4, "{g}");
+        assert_eq!(g.matches("G4 P0.5").count(), 4, "{g}");
+        for post in builtin_posts() {
+            let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "tabs" });
+            if g.contains("G4 P") {
+                assert_eq!(g.matches("G4 P0.5").count(), 4, "{}:\n{g}", post.name);
+            }
         }
     }
 }

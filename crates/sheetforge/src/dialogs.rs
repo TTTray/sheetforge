@@ -1269,8 +1269,7 @@ pub fn design_check(app: &App) -> Vec<(bool, String, Vec<Id>)> {
         out.push((false, format!("{} shape(s) hang off the sheet.", off.len()), off));
     }
     let m = app.machine();
-    let bed = sheetforge_core::geom::BBox::from_pts(V2::ZERO, v2(m.bed_w, m.bed_h));
-    let off_bed: Vec<Id> = app.doc.entities.iter().filter(|e| !bed.contains_box(&e.bbox())).map(|e| e.id).collect();
+    let off_bed = app.doc.off_bed(m.bed_w, m.bed_h);
     if !off_bed.is_empty() {
         out.push((true, format!("{} shape(s) are outside the machine's cutting area!", off_bed.len()), off_bed));
     }

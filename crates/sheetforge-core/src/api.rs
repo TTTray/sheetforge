@@ -1578,8 +1578,7 @@ pub fn design_check(doc: &Document, ctx: &ApiCtx) -> Vec<String> {
         out.push(format!("{small} feature(s) smaller than the material thickness"));
     }
     if let Some(m) = machine_of(doc, ctx) {
-        let bed = BBox::from_pts(V2::ZERO, v2(m.bed_w, m.bed_h));
-        let off = doc.entities.iter().filter(|e| !bed.contains_box(&e.bbox())).count();
+        let off = doc.off_bed(m.bed_w, m.bed_h).len();
         if off > 0 {
             out.push(format!("{off} shape(s) outside the machine's cutting area"));
         }

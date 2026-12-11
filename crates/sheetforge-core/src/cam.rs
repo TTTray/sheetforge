@@ -435,7 +435,8 @@ pub struct Cut {
     /// A spot mark: pierce only, no motion.
     #[serde(default)]
     pub mark: bool,
-    /// Edge restart after a tab: no probing, no pierce delay.
+    /// Second or later piece of a part split by tabs (the torch went off over the tab). Posts
+    /// pierce again here unless they define their own `restart` block.
     #[serde(default)]
     pub restart: bool,
     /// The next cut is a restart of this part (pause the torch, don't retract).

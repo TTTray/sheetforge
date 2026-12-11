@@ -386,6 +386,27 @@ impl Document {
     pub fn sheet_origin(&self, k: usize) -> V2 {
         v2(k as f64 * (self.sheet.w + SHEET_GAP), 0.0)
     }
+    /// Shapes that would run past the machine's bed. Each sheet is written as its own program,
+    /// moved to the machine origin, so a shape is measured from its own sheet's corner (the sheet
+    /// its centre is on, else the last sheet, which is where the program would put it).
+    pub fn off_bed(&self, bed_w: f64, bed_h: f64) -> Vec<Id> {
+        let bed = BBox::from_pts(V2::ZERO, v2(bed_w, bed_h));
+        let n = self.sheet_count.max(1);
+        self.entities
+            .iter()
+            .filter(|e| {
+                let bb = e.bbox();
+                if bb.is_empty() {
+                    return false;
+                }
+                let k = self.sheet_at(bb.center()).unwrap_or(n - 1).min(n - 1);
+                let o = self.sheet_origin(k);
+                let local = BBox { min: bb.min - o, max: bb.max - o };
+                !bed.contains_box(&local)
+            })
+            .map(|e| e.id)
+            .collect()
+    }
     /// Which sheet a point lies on (None between/outside sheets).
     pub fn sheet_at(&self, p: V2) -> Option<usize> {
         if p.y < -SHEET_GAP / 2.0 || p.y > self.sheet.h + SHEET_GAP / 2.0 {
@@ -553,5 +574,27 @@ impl Document {
         {
             self.sheet.outline = None;
         }
+    }
+}
+
+#[cfg(test)]
+mod off_bed_tests {
+    use super::*;
+
+    #[test]
+    fn parts_on_later_sheets_are_on_the_bed() {
+        let mut d = Document::default();
+        d.sheet.w = 600.0;
+        d.sheet.h = 600.0;
+        d.sheet_count = 2;
+        let l = d.default_layer();
+        let o = d.sheet_origin(1);
+        let on2 = d.add_entity(l, vec![Contour::rect(o + v2(10.0, 10.0), o + v2(100.0, 100.0))], None);
+        // Bed is 1219 x 762: sheet 2 starts past 600 mm on the canvas but is cut at the origin.
+        assert!(d.off_bed(1219.0, 762.0).is_empty());
+        // A part too big for the bed is still caught, on any sheet.
+        let big = d.add_entity(l, vec![Contour::rect(o + v2(0.0, 0.0), o + v2(100.0, 800.0))], None);
+        assert_eq!(d.off_bed(1219.0, 762.0), vec![big]);
+        let _ = on2;
     }
 }

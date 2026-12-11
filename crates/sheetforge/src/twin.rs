@@ -200,7 +200,7 @@ fn pro_static(m: &Machine, sheet: (f64, f64, f64)) -> (Mesh, Mesh, Mesh) {
             let x = k as f64 * t.slat_pitch + (bw - n as f64 * t.slat_pitch) * 0.5;
             sl.cuboid(v3(x - 0.06 * IN, -0.6 * IN, -1.25 * IN), v3(x + 0.06 * IN, bh + 0.6 * IN, 0.0), slat);
         }
-        s.cuboid(v3(cx - 0.5 * IN, -1.0 * IN, -1.8 * IN), v3(cx + 0.5 * IN, bh + 1.0 * IN, -1.25 * IN), frame);
+        s.cuboid(v3(cx - 0.5 * IN, -IN, -1.8 * IN), v3(cx + 0.5 * IN, bh + 1.0 * IN, -1.25 * IN), frame);
     }
     let (sw, shh, th) = sheet;
     sh.cuboid(v3(0.0, 0.0, 0.0), v3(sw, shh, th.max(0.5)), Color32::from_rgb(150, 158, 168));
@@ -786,7 +786,7 @@ impl App {
         if resp.dragged_by(egui::PointerButton::Primary) && !ui.input(|i| i.modifiers.shift) {
             let d = resp.drag_delta();
             self.twin.cam.yaw -= d.x as f64 * 0.008;
-            self.twin.cam.pitch = (self.twin.cam.pitch + d.y as f64 * 0.006).clamp(0.05, 1.5707);
+            self.twin.cam.pitch = (self.twin.cam.pitch + d.y as f64 * 0.006).clamp(0.05, std::f64::consts::FRAC_PI_2 - 1e-4);
             self.twin.view = ViewPreset::Iso;
         }
         if resp.dragged_by(egui::PointerButton::Secondary) || resp.dragged_by(egui::PointerButton::Middle) || (resp.dragged_by(egui::PointerButton::Primary) && ui.input(|i| i.modifiers.shift)) {
