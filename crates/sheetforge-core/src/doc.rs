@@ -402,7 +402,6 @@ impl Document {
     /// its centre is on, else the last sheet, which is where the program would put it).
     pub fn off_bed(&self, bed_w: f64, bed_h: f64) -> Vec<Id> {
         let bed = BBox::from_pts(V2::ZERO, v2(bed_w, bed_h));
-        let n = self.sheet_count.max(1);
         self.entities
             .iter()
             .filter(|e| {
@@ -410,13 +409,21 @@ impl Document {
                 if bb.is_empty() {
                     return false;
                 }
-                let k = self.sheet_at(bb.center()).unwrap_or(n - 1).min(n - 1);
+                let k = self.nearest_sheet(bb.center());
                 let o = self.sheet_origin(k);
                 let local = BBox { min: bb.min - o, max: bb.max - o };
                 !bed.contains_box(&local)
             })
             .map(|e| e.id)
             .collect()
+    }
+    /// The sheet a point belongs to for cutting: the one it's on, or else the one whose column
+    /// it's in (clamped to the job's sheets). The same rule everywhere a shape is given a sheet.
+    pub fn nearest_sheet(&self, p: V2) -> usize {
+        let n = self.sheet_count.max(1);
+        let pitch = self.sheet.w + SHEET_GAP;
+        let k = ((p.x + SHEET_GAP / 2.0) / pitch).floor();
+        if k.is_finite() && k > 0.0 { (k as usize).min(n - 1) } else { 0 }
     }
     /// Which sheet a point lies on (None between/outside sheets).
     pub fn sheet_at(&self, p: V2) -> Option<usize> {
@@ -568,7 +575,8 @@ impl Document {
                 .map(|c| {
                     let mut pts: Vec<(i64, i64, i64)> = c.verts.iter().map(|v| (q(v.p.x), q(v.p.y), q(v.b.abs()))).collect();
                     pts.sort_unstable();
-                    let mut out = vec![c.closed as i64, q(c.length())];
+                    // The area tells an arc bulging out from the same arc bulging in.
+                    let mut out = vec![c.closed as i64, q(c.length()), q(c.area().abs())];
                     out.extend(pts.into_iter().flat_map(|(x, y, b)| [x, y, b]));
                     out
                 })

@@ -290,7 +290,7 @@ impl SimPlan {
             steps.push(SimStep { t0: t, dur, seg: None, from: pos, to: cut.pierce, cutting: false, cut: ci });
             t += dur;
             let tool = &app.doc.operations.get(cut.op).map(|o| o.tool.clone()).unwrap_or_default();
-            let pd = if cut.edge_start { 0.05 } else { tool.pierce_delay + if tool.ihs { m.ihs_time } else { 0.0 } };
+            let pd = if cut.edge_start { 0.05 } else { tool.pierce_delay + if tool.ihs { m.touch_off_time() } else { 0.0 } };
             steps.push(SimStep { t0: t, dur: pd, seg: None, from: cut.pierce, to: cut.pierce, cutting: false, cut: ci });
             t += pd;
             for s in cut.segs() {

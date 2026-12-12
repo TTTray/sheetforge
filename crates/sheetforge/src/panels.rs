@@ -645,7 +645,7 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
     let _ = area_mm2;
     if let Some(tp) = &app.toolpath {
         let m = app.machine();
-        let st = tp.stats(&app.doc, m.rapid, m.ihs_time);
+        let st = tp.stats(&app.doc, m.rapid, m.touch_off_time());
         ui.label(format!("{} cuts · {} pierces", tp.cuts.len(), st.pierces));
         ui.label(format!("Cut length {} {} · rapids {} {}", u.fmt(st.cut_length), u.suffix(), u.fmt(st.rapid_length), u.suffix()));
         ui.label(format!("Estimated time {}", sheetforge_core::util::fmt_duration(st.seconds)));
@@ -1191,11 +1191,19 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
     if !op.tool.notes.is_empty() {
         ui.label(RichText::new(&op.tool.notes).small().color(theme::TEXT_DIM));
     }
-    if ui.small_button("Save as new cut chart entry").clicked() {
+    if ui.small_button("Save as new cut chart entry").on_hover_text("Keep these settings in your cut chart library, to pick again for other jobs").clicked() {
         let mut t = op.tool.clone();
-        t.name = format!("{} (custom)", t.name);
-        app.lib.tools.push(t);
-        let _ = app.lib.save();
+        if !t.name.ends_with("(custom)") {
+            t.name = format!("{} (custom)", t.name);
+        }
+        op.tool.name = t.name.clone();
+        app.lib.tools.retain(|x| x.name != t.name);
+        app.lib.tools.push(t.clone());
+        let msg = match app.lib.save() {
+            Ok(_) => format!("Saved \"{}\" to the cut chart", t.name),
+            Err(e) => format!("⚠ Couldn't save the cut chart: {e}"),
+        };
+        app.status(msg);
         return;
     }
     ui.add_space(6.0);

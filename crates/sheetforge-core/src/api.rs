@@ -212,7 +212,7 @@ fn execute_inner(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> R
         "summary" => {
             let tp = cam::generate(doc);
             let m = machine_of(doc, ctx);
-            let st = m.map(|m| tp.stats(doc, m.rapid, m.ihs_time));
+            let st = m.map(|m| tp.stats(doc, m.rapid, m.touch_off_time()));
             Ok(json!({
                 "units": if u == Units::Inch { "inch" } else { "mm" },
                 "sheet": {"w": round(u.from_mm(doc.sheet.w)), "h": round(u.from_mm(doc.sheet.h)), "material": doc.sheet.material, "thickness": round(u.from_mm(doc.sheet.thickness))},
@@ -1378,7 +1378,7 @@ fn execute_inner(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> R
         "toolpath" => {
             let tp = cam::generate(doc);
             let m = machine_of(doc, ctx).ok_or("no machine")?;
-            let st = tp.stats(doc, m.rapid, m.ihs_time);
+            let st = tp.stats(doc, m.rapid, m.touch_off_time());
             Ok(json!({
                 "cuts": tp.cuts.len(),
                 "pierces": st.pierces,
@@ -1643,7 +1643,7 @@ pub fn job_sheet_html(doc: &Document, ctx: &ApiCtx, title: &str) -> String {
     let u = doc.units;
     let tp = cam::generate(doc);
     let m = machine_of(doc, ctx);
-    let st = m.map(|m| tp.stats(doc, m.rapid, m.ihs_time)).unwrap_or_default();
+    let st = m.map(|m| tp.stats(doc, m.rapid, m.touch_off_time())).unwrap_or_default();
     let esc = |t: &str| t.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
     let mut h = String::new();
     let _ = write!(

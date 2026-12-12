@@ -1625,6 +1625,21 @@ fn post_window(app: &mut App, ctx: &egui::Context) {
                     Err(e) => d.post_msg = format!("Error: {e}"),
                 }
             }
+            // A saved copy of a built-in post replaces it: offer the original back.
+            let cur = app.lib.posts.get(d.post_sel).cloned();
+            if let Some(cur) = cur
+                && let Some(orig) = sheetforge_core::post::builtin_posts().into_iter().find(|b| b.name == cur.name)
+                && orig != cur
+                && ui.button("Restore built-in").on_hover_text("Put back the post that comes with SheetForge (your edited copy is removed)").clicked()
+            {
+                let fname: String = cur.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+                let _ = std::fs::remove_file(crate::app::config_dir().join("posts").join(format!("{fname}.toml")));
+                d.post_text = orig.to_toml();
+                if let Some(slot) = app.lib.posts.get_mut(d.post_sel) {
+                    *slot = orig;
+                }
+                d.post_msg = "Built-in post restored".into();
+            }
         });
         ui.label(RichText::new("Templates: {x} {y} {i} {j} {F} {pierce_height} {cut_height} {pierce_delay} {plunge_rate} {safe_z} {program_speed}… · {?ihs}…{/ihs} keeps text when a flag is on · change `name` to save as a new post").small().color(theme::TEXT_DIM));
         if !d.post_msg.is_empty() {
@@ -1641,7 +1656,7 @@ fn tools_window(app: &mut App, ctx: &egui::Context) {
     let mut open = app.dialogs.tools_open;
     let u = app.doc.units;
     egui::Window::new("Cut chart library").open(&mut open).default_size([640.0, 420.0]).show(ctx, |ui| {
-        ui.label(RichText::new("Starter values for 45 A air plasma. Tune them on scrap and save your own.").small().color(theme::TEXT_DIM));
+        ui.label(RichText::new("Starting points for the PrimeWeld CUT60 and generic 45 A cutters. Tune them on scrap, then Save library. Names like \"CUT60 · Mild steel 14 ga\" let SheetForge match the sheet you pick.").small().color(theme::TEXT_DIM));
         let mut remove = None;
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Grid::new("tools").striped(true).num_columns(8).spacing([8.0, 4.0]).show(ui, |ui| {
@@ -1650,7 +1665,7 @@ fn tools_window(app: &mut App, ctx: &egui::Context) {
                 }
                 ui.end_row();
                 for (i, t) in app.lib.tools.iter_mut().enumerate() {
-                    ui.add(egui::TextEdit::singleline(&mut t.name).desired_width(180.0));
+                    ui.add(egui::TextEdit::singleline(&mut t.name).desired_width(240.0)).on_hover_text(t.name.clone());
                     ui.add(egui::DragValue::new(&mut t.amps).suffix("A"));
                     len_edit(ui, "", &mut t.kerf, u);
                     crate::app::feed_edit(ui, &mut t.feed, u);
@@ -1669,11 +1684,26 @@ fn tools_window(app: &mut App, ctx: &egui::Context) {
         }
         ui.horizontal(|ui| {
             if ui.button("Save library").clicked() {
-                let _ = app.lib.save();
-                app.status_msg = ("Cut chart saved".into(), app.time);
+                app.status_msg = (
+                    match app.lib.save() {
+                        Ok(_) => "Cut chart saved".into(),
+                        Err(e) => format!("⚠ Couldn't save the cut chart: {e}"),
+                    },
+                    app.time,
+                );
             }
-            if ui.button("Reset to defaults").clicked() {
-                app.lib.tools = sheetforge_core::library::builtin_tools();
+            // Two clicks: this throws away every entry you've added or tuned.
+            let ask = egui::Id::NULL.with("chart_reset_ask");
+            if ui.ctx().data(|m| m.get_temp::<bool>(ask)).unwrap_or(false) {
+                if ui.button(RichText::new("Really reset? Your own entries are lost").color(theme::WARN)).clicked() {
+                    app.lib.tools = sheetforge_core::library::builtin_tools();
+                    ui.ctx().data_mut(|m| m.remove::<bool>(ask));
+                }
+                if ui.button("Keep mine").clicked() {
+                    ui.ctx().data_mut(|m| m.remove::<bool>(ask));
+                }
+            } else if ui.button("Reset to defaults").clicked() {
+                ui.ctx().data_mut(|m| m.insert_temp(ask, true));
             }
         });
     });

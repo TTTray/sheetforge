@@ -7,7 +7,10 @@ use serde::{Deserialize, Serialize};
 
 const IN: f64 = 25.4;
 
+/// Missing fields (a file from an older version, or hand-edited) take the defaults instead
+/// of the whole list failing to load.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Machine {
     pub name: String,
     /// Usable cutting area, mm.
@@ -194,6 +197,29 @@ impl Machine {
             twin: TwinConfig::default(),
         }
     }
+}
+
+impl Machine {
+    /// Seconds a touch-off takes, for time estimates (none without a powered Z).
+    pub fn touch_off_time(&self) -> f64 {
+        if self.has_z { self.ihs_time } else { 0.0 }
+    }
+}
+
+impl Default for Machine {
+    fn default() -> Self {
+        builtin_machines().remove(0)
+    }
+}
+
+/// Read a list saved as JSON (machines, cut chart), entry by entry: an entry that can't be read
+/// is skipped (and reported) instead of throwing the whole list away.
+pub fn load_list<T: serde::de::DeserializeOwned>(text: &str) -> Result<(Vec<T>, usize), String> {
+    let v: Vec<serde_json::Value> = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let n = v.len();
+    let ok: Vec<T> = v.into_iter().filter_map(|x| serde_json::from_value(x).ok()).collect();
+    let bad = n - ok.len();
+    Ok((ok, bad))
 }
 
 pub fn builtin_machines() -> Vec<Machine> {

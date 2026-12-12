@@ -67,25 +67,49 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
         area: f64,
     }
     let mut loops: Vec<L> = vec![];
-    let mut loose: Vec<(Id, BBox)> = vec![];
+    let mut loose: Vec<(Id, BBox, bool)> = vec![];
     for e in doc.entities.iter().filter(|e| ids.contains(&e.id)) {
+        // Shapes on reference layers (a title-block frame, bend lines) are never parts: they
+        // ride along with the part they sit on instead of swallowing the whole job.
+        let cut_layer = doc.layer(e.layer).is_none_or(|l| l.cut);
         let mut any = false;
         for c in &e.contours {
-            if c.closed && c.area().abs() > 1e-6 {
+            if cut_layer && c.closed && c.area().abs() > 1e-6 {
                 loops.push(L { ent: e.id, c: c.clone(), poly: c.flatten(0.1), bb: c.bbox(), area: c.area().abs() });
                 any = true;
             }
         }
         if !any {
-            loose.push((e.id, e.bbox()));
+            loose.push((e.id, e.bbox(), cut_layer));
         }
     }
     loops.sort_by(|a, b| b.area.total_cmp(&a.area));
     let mut parent: Vec<Option<usize>> = vec![None; loops.len()];
+    // A loop drawn exactly on top of another (stacked DXF copies, paste in place) is the same
+    // part, not a hole in it: it rides along with the one it copies.
+    let mut dup_of: Vec<Option<usize>> = vec![None; loops.len()];
     for i in 0..loops.len() {
-        let probe = loops[i].c.seg(0).at(0.5);
         for j in (0..i).rev() {
-            if loops[j].bb.contains_box(&loops[i].bb) && point_in_poly(&loops[j].poly, probe) {
+            let (a, b) = (&loops[j], &loops[i]);
+            if (a.area - b.area).abs() <= 0.005 * a.area && a.bb.min.near(b.bb.min, 0.05) && a.bb.max.near(b.bb.max, 0.05) {
+                dup_of[i] = Some(dup_of[j].unwrap_or(j));
+                break;
+            }
+        }
+        if dup_of[i].is_some() {
+            continue;
+        }
+        // Probe a point of this loop that's clearly off the candidate's edge (a point on the
+        // edge counts as inside or not by accident).
+        for j in (0..i).rev() {
+            if dup_of[j].is_some() || !loops[j].bb.contains_box(&loops[i].bb) {
+                continue;
+            }
+            let n = loops[i].c.seg_count().max(1);
+            let probe = (0..n.min(8)).map(|k| loops[i].c.seg(k * n / n.min(8)).at(0.5)).find(|p| loops[j].c.distance(*p) > 1e-3);
+            if let Some(probe) = probe
+                && point_in_poly(&loops[j].poly, probe)
+            {
                 parent[i] = Some(j);
                 break;
             }
@@ -100,6 +124,18 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
     let mut parts: Vec<Part> = vec![];
     let mut part_of_root: std::collections::HashMap<usize, usize> = Default::default();
     for i in 0..loops.len() {
+        if let Some(j) = dup_of[i] {
+            // Same part as the loop it copies: just come along.
+            let r = root(j);
+            let pi = *part_of_root.entry(r).or_insert_with(|| {
+                parts.push(Part { entities: vec![], outer: loops[r].c.clone(), holes: vec![], islands: vec![], area: loops[r].area });
+                parts.len() - 1
+            });
+            if !parts[pi].entities.contains(&loops[i].ent) {
+                parts[pi].entities.push(loops[i].ent);
+            }
+            continue;
+        }
         let r = root(i);
         let pi = *part_of_root.entry(r).or_insert_with(|| {
             parts.push(Part { entities: vec![], outer: loops[r].c.clone(), holes: vec![], islands: vec![], area: loops[r].area });
@@ -120,32 +156,55 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
             parts[pi].islands.push((loops[i].c.clone(), depth % 2 == 0));
         }
     }
-    // Entities that are a single loop but also belong to the same entity as a root (multi-contour
-    // text etc.) are merged: an entity can only be in one part.
-    let mut merged: Vec<Part> = vec![];
-    for p in parts {
-        if let Some(m) = merged.iter_mut().find(|m| m.entities.iter().any(|e| p.entities.contains(e))) {
-            for e in p.entities {
-                if !m.entities.contains(&e) {
-                    m.entities.push(e);
+    // Parts that share an entity (multi-contour text etc.) are one part: an entity can only be
+    // moved once. Merged until nothing shares (A–AB–B chains included).
+    let mut merged: Vec<Part> = parts;
+    loop {
+        let mut pair = None;
+        'find: for i in 0..merged.len() {
+            for j in i + 1..merged.len() {
+                if merged[i].entities.iter().any(|e| merged[j].entities.contains(e)) {
+                    pair = Some((i, j));
+                    break 'find;
                 }
             }
-            // Two separate solid pieces of one shape (e.g. letters of one text): block their
-            // combined box. Recording the second piece as a hole would let other parts be
-            // nested on top of it.
-            m.area += p.area;
-            let bb = m.outer.bbox().union(&p.outer.bbox());
-            m.holes.clear();
-            m.islands.clear();
-            m.outer = Contour::rect(bb.min, bb.max);
-        } else {
-            merged.push(p);
         }
+        let Some((i, j)) = pair else { break };
+        let p = merged.remove(j);
+        let m = &mut merged[i];
+        for e in p.entities {
+            if !m.entities.contains(&e) {
+                m.entities.push(e);
+            }
+        }
+        // Two separate solid pieces of one shape (e.g. letters of one text): block their
+        // combined box. Recording the second piece as a hole would let other parts be nested
+        // on top of it.
+        m.area += p.area;
+        let bb = m.outer.bbox().union(&p.outer.bbox());
+        m.holes.clear();
+        m.islands.clear();
+        m.outer = Contour::rect(bb.min, bb.max);
     }
-    // Loose open paths inside a part go with it.
-    for (id, bb) in loose {
-        if let Some(p) = merged.iter_mut().find(|p| p.outer.bbox().contains_box(&bb)) {
-            p.entities.push(id);
+    // Loose open paths (and reference shapes) go with the smallest part they sit inside; one
+    // that's inside no part is a part of its own (its box), so it's moved and avoided too.
+    for (id, bb, cut_layer) in loose {
+        if bb.is_empty() {
+            continue;
+        }
+        let c = bb.center();
+        let host = merged
+            .iter_mut()
+            .filter(|p| p.outer.bbox().contains_box(&bb) && p.outer.contains(c))
+            .min_by(|a, b| a.area.total_cmp(&b.area));
+        match host {
+            Some(p) => p.entities.push(id),
+            // A reference shape on its own (a title frame) isn't cut: leave it where it is.
+            None if !cut_layer => {}
+            None => {
+                let r = Contour::rect(bb.min, v2(bb.max.x.max(bb.min.x + 0.5), bb.max.y.max(bb.min.y + 0.5)));
+                merged.push(Part { entities: vec![id], area: r.area().abs(), outer: r, holes: vec![], islands: vec![] });
+            }
         }
     }
     merged
@@ -746,16 +805,17 @@ pub fn park_unplaced(doc: &mut Document, groups: &[Vec<Id>]) {
     if groups.is_empty() {
         return;
     }
-    let last = doc.sheet_origin(doc.sheet_count.max(1) - 1);
-    let x0 = last.x + doc.sheet.w + crate::doc::SHEET_GAP;
-    let mut y = last.y;
+    // Below the sheets, in a row: never where another sheet would go (they'd become parts of
+    // it), and plainly off every sheet, so the job check stops them being cut by accident.
+    let top = -crate::doc::SHEET_GAP;
+    let mut x = 0.0;
     for g in groups {
         let bb = doc.bbox_of(g);
         if bb.is_empty() {
             continue;
         }
-        doc.transform_entities(g, &Xform::translate(v2(x0 - bb.min.x, y - bb.min.y)), None);
-        y += bb.h() + 0.5 * 25.4;
+        doc.transform_entities(g, &Xform::translate(v2(x - bb.min.x, top - bb.max.y)), None);
+        x += bb.w() + 0.5 * 25.4;
     }
 }
 
@@ -893,6 +953,9 @@ pub fn nest_copies(doc: &mut Document, ids: &[Id], kerf: f64, opts: &NestOpts, c
     for (ents, xf) in &r.placed {
         doc.transform_entities(ents, xf, None);
     }
+    // What didn't fit (an original too big for the sheet) waits off the sheet, never under the
+    // parts that were just placed.
+    park_unplaced(doc, &r.unplaced);
     (r, all)
 }
 
@@ -1122,6 +1185,53 @@ mod tests {
             })
         };
         probe(a, b) || probe(b, a)
+    }
+
+    #[test]
+    fn stacked_copies_loose_lines_and_title_frames_nest_safely() {
+        let mut d = Document::default();
+        d.sheet.w = 600.0;
+        d.sheet.h = 400.0;
+        let l = d.default_layer();
+        // The same plate twice, stacked (a common DXF mistake), plus a small square.
+        let a = d.add_entity(l, vec![Contour::rect(v2(700.0, 0.0), v2(1000.0, 250.0))], None);
+        let b = d.add_entity(l, vec![Contour::rect(v2(700.0, 0.0), v2(1000.0, 250.0))], None);
+        let sq = d.add_entity(l, vec![Contour::rect(v2(1100.0, 0.0), v2(1140.0, 40.0))], None);
+        // A lone etched line, inside no part.
+        let line = d.add_entity(l, vec![Contour::polyline(&[v2(1200.0, 0.0), v2(1200.0, 60.0)], false)], None);
+        // A title frame on a reference layer around everything.
+        let refl = d.layer_named("TITLE");
+        let frame = d.add_entity(refl, vec![Contour::rect(v2(650.0, -50.0), v2(1300.0, 300.0))], None);
+        let ids = vec![a, b, sq, line, frame];
+        let parts = find_parts(&d, &ids);
+        // The stacked copy rides with its twin (no hole), the frame doesn't swallow the job.
+        let plate = parts.iter().find(|p| p.entities.contains(&a)).unwrap();
+        assert!(plate.entities.contains(&b) && plate.holes.is_empty(), "{:?}", plate.entities);
+        assert!(parts.iter().any(|p| p.entities == vec![line]), "the loose line is a part of its own");
+        let r = nest(&d, &ids, 1.5, &NestOpts { spacing: 3.0, margin: 5.0, rotation_step: 90.0, ..Default::default() });
+        assert!(r.unplaced.is_empty(), "{:?}", r.unplaced);
+        let boxes: Vec<BBox> = r.placed.iter().map(|(ents, xf)| ents.iter().filter(|e| **e != frame).flat_map(|e| d.entity(*e).unwrap().contours.iter().map(|c| c.transformed(xf).bbox())).fold(BBox::EMPTY, |bb, b| bb.union(&b))).collect();
+        for i in 0..boxes.len() {
+            for j in i + 1..boxes.len() {
+                assert!(!boxes[i].expand(-0.5).intersects(&boxes[j].expand(-0.5)), "parts {i} and {j} overlap: {:?} {:?}", boxes[i], boxes[j]);
+            }
+        }
+    }
+
+    #[test]
+    fn copies_that_dont_fit_never_sit_under_placed_parts() {
+        let mut d = Document::default();
+        d.sheet.w = 200.0;
+        d.sheet.h = 200.0;
+        let l = d.default_layer();
+        let big = d.add_entity(l, vec![Contour::rect(v2(10.0, 10.0), v2(260.0, 60.0))], None);
+        let small = d.add_entity(l, vec![Contour::rect(v2(10.0, 100.0), v2(40.0, 130.0))], None);
+        let (_r, all) = nest_copies(&mut d, &[big, small], 1.5, &NestOpts { spacing: 3.0, margin: 5.0, ..Default::default() }, 4, false);
+        let bb_big = d.entity(big).unwrap().bbox();
+        assert!(d.sheet_at(bb_big.center()).is_none(), "the original that can't fit is parked off the sheet: {bb_big:?}");
+        for id in all.iter().filter(|i| **i != big) {
+            assert!(!d.entity(*id).unwrap().bbox().intersects(&bb_big));
+        }
     }
 
     #[test]

@@ -226,7 +226,9 @@ impl Post {
     pub fn run(&self, input: &PostInput) -> String {
         let units = input.machine.units;
         let sc = 1.0 / units.scale();
-        let d = self.decimals;
+        // Inch programs need 4 decimals: at 3, arc centres can be off by 0.0005" and controllers
+        // like GRBL reject the arc (error 33) in the middle of a cut.
+        let d = if units == Units::Inch { self.decimals.max(4) } else { self.decimals };
         let m = input.machine;
         let mut em = Emitter { lines: vec![], line_numbers: self.line_numbers, n: 0 };
         let fd = self.force_decimal;
@@ -241,6 +243,7 @@ impl Post {
         base.insert("date", Val::Str(crate::util::now_string()));
         base.insert("machine", Val::Str(m.name.clone()));
         base.insert("safe_z", Val::Num(m.safe_z * sc));
+        base.insert("has_z", Val::Bool(m.has_z));
         base.insert("probe_fast_dist", Val::Num(-m.probe_fast_dist.abs() * sc));
         base.insert("probe_fast_feed", Val::Num(m.probe_fast_feed * sc));
         base.insert("probe_slow_dist", Val::Num(m.probe_slow_dist * sc));
@@ -321,12 +324,18 @@ impl Post {
             v.insert("feed", Val::Num(cut.feed * sc));
             // A machine without a powered Z can't probe or change height, and one without THC
             // must never get THC commands, whatever the tool's cut chart says.
-            let ihs = m.has_z && t.ihs && t.pierce_height > 0.0 && t.cut_height > 0.0;
+            // `heights`: the torch goes to pierce and cut height (Z machine, heights set);
+            // `ihs`: it finds the plate first by touching off. With IHS off the heights are
+            // still used, from the Z zero you set by hand, never firing up at safe Z.
+            let heights = m.has_z && t.pierce_height > 0.0 && t.cut_height > 0.0;
+            let ihs = heights && t.ihs;
             let thc = m.has_thc && cut.thc && !cut.mark;
+            v.insert("has_z", Val::Bool(m.has_z));
+            v.insert("heights", Val::Bool(heights));
             v.insert("ihs", Val::Bool(ihs));
             // Drop to cut height after the pierce: not for a drill mark (the torch is still lit
             // and about to go out; lowering it would only widen the mark).
-            v.insert("plunge", Val::Bool(ihs && !cut.mark));
+            v.insert("plunge", Val::Bool(heights && !cut.mark));
             v.insert("thc", Val::Bool(thc));
             v.insert("small_hole", Val::Bool(cut.small_hole));
 
@@ -402,8 +411,14 @@ impl Post {
                             }
                             v.insert("x", Val::Num(to.x * sc));
                             v.insert("y", Val::Num(to.y * sc));
-                            v.insert("i", Val::Num((c.x - p.x) * sc));
-                            v.insert("j", Val::Num((c.y - p.y) * sc));
+                            // I/J from the positions as written (rounded), so the controller's
+                            // centre matches the radius to both ends.
+                            let rd = |x: f64| {
+                                let k = 10f64.powi(d as i32);
+                                (x * k).round() / k
+                            };
+                            v.insert("i", Val::Num(rd(c.x * sc) - rd(p.x * sc)));
+                            v.insert("j", Val::Num(rd(c.y * sc) - rd(p.y * sc)));
                             v.insert("cx", Val::Num(c.x * sc));
                             v.insert("cy", Val::Num(c.y * sc));
                             v.insert("r", Val::Num((p - c).len() * sc));
@@ -554,7 +569,7 @@ G38.4 Z{probe_slow_dist} F{probe_slow_feed}
 G92 Z0.
 G0 Z{switch_offset}
 G92 Z0.
-G0 Z{pierce_height}{/ihs}
+G0 Z{pierce_height}{/ihs}{?heights}{!ihs}G0 Z{pierce_height}{/ihs}{/heights}
 M3
 {?pierce_delay}G4 P{pierce_delay}{/pierce_delay}
 {?plunge}G1 Z{cut_height} F{plunge_rate}{/plunge}
@@ -567,7 +582,7 @@ cut_end = """
 H0
 M5
 {?end_delay}G4 P{end_delay}{/end_delay}
-{?ihs}G0 Z{safe_z}{/ihs}
+{?heights}G0 Z{safe_z}{/heights}
 """
 cut_pause = """
 H0
@@ -596,12 +611,16 @@ G64 P{blend_tol}
 op_start = "{op_comment}"
 rapid = "G0 X{x} Y{y}"
 pierce = """
-M3 $0 S1
+{?mark}M3 $2 S1 (spotting){/mark}{!mark}M3 $0 S1{/mark}
+{!mark}{!thc}M62 P2 (THC off: small hole){/thc}{/mark}
 """
 line = "G1 X{x} Y{y}{F}"
 arc_cw = "G2 X{x} Y{y} I{i} J{j}{F}"
 arc_ccw = "G3 X{x} Y{y} I{i} J{j}{F}"
-cut_end = "M5 $0"
+cut_end = """
+{?mark}M5 $2{/mark}{!mark}M5 $0{/mark}
+{!mark}{!thc}M63 P2 (THC on){/thc}{/mark}
+"""
 cut_pause = "M5 $0"
 thc_lock = "M62 P2 (THC off)"
 thc_unlock = "M63 P2 (THC on)"
@@ -657,7 +676,7 @@ G90 G94 G17 G40 G49
 """
 op_start = "{op_comment}"
 rapid = """
-G0 Z{safe_z}
+{?has_z}G0 Z{safe_z}{/has_z}
 G0 X{x} Y{y}
 """
 pierce = """
@@ -665,7 +684,7 @@ pierce = """
 G92 Z0
 G0 Z{switch_offset}
 G92 Z0
-G0 Z{pierce_height}{/ihs}
+G0 Z{pierce_height}{/ihs}{?heights}{!ihs}G0 Z{pierce_height}{/ihs}{/heights}
 M3
 {?pierce_delay}G4 P{pierce_delay}{/pierce_delay}
 {?plunge}G1 Z{cut_height} F{plunge_rate}{/plunge}
@@ -676,11 +695,11 @@ arc_ccw = "G3 X{x} Y{y} I{i} J{j}{F}"
 cut_end = """
 M5
 {?end_delay}G4 P{end_delay}{/end_delay}
-G0 Z{safe_z}
+{?has_z}G0 Z{safe_z}{/has_z}
 """
 cut_pause = "M5"
 footer = """
-G0 Z{safe_z}
+{?has_z}G0 Z{safe_z}{/has_z}
 G0 X0 Y0
 M30
 """
@@ -690,6 +709,45 @@ M30
 mod tests {
     use super::*;
     use crate::cam::{Operation, generate};
+
+    #[test]
+    fn heights_without_touch_off_and_qtplasmac_small_holes() {
+        // A Z machine with IHS turned off still pierces at pierce height and retracts; it never
+        // fires up at safe Z.
+        let mut d = crate::doc::Document::default();
+        let l = d.default_layer();
+        d.add_entity(l, vec![crate::geom::Contour::rect(crate::geom::v2(10.0, 10.0), crate::geom::v2(110.0, 60.0)), crate::geom::Contour::circle(crate::geom::v2(30.0, 30.0), 3.0)], None);
+        let mut op = Operation::default();
+        op.tool.ihs = false;
+        d.operations.push(op);
+        let tp = generate(&d);
+        let machines = crate::library::builtin_machines();
+        for (post_src, mname) in [(FIRECONTROL, "Langmuir CrossFire PRO 48x30 (THC)"), (GENERIC_Z, "")] {
+            let post = Post::from_toml(post_src).unwrap();
+            let mut m = machines.iter().find(|m| m.name == mname).or(machines.iter().find(|m| m.has_z)).unwrap().clone();
+            m.has_z = true;
+            let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" });
+            let lines: Vec<&str> = g.lines().collect();
+            for (i, l) in lines.iter().enumerate() {
+                if l.trim() == "M3" {
+                    let before: Vec<&&str> = lines[..i].iter().rev().take_while(|l| !l.starts_with("G0 X") && !l.starts_with("G1 X") && !l.starts_with("G2") && !l.starts_with("G3")).collect();
+                    assert!(before.iter().any(|l| l.starts_with("G0 Z0.15") || l.starts_with("G0 Z3.81") || l.starts_with("G0 Z0.1500")), "{}: no pierce height before M3:\n{g}", post.name);
+                    assert!(!before.iter().any(|l| l.starts_with("G38") || l.starts_with("G31")), "{}: probed with IHS off", post.name);
+                }
+            }
+            assert!(lines.iter().filter(|l| l.starts_with("G0 Z")).count() >= 4, "{}: no retracts:\n{g}", post.name);
+        }
+        // QtPlasmaC: a small hole (THC off in its group) turns THC off and back on.
+        let mut d2 = d.clone();
+        d2.operations[0].tool.ihs = true;
+        let tp = generate(&d2);
+        let post = Post::from_toml(LINUXCNC_PLASMAC).unwrap();
+        let m = machines.iter().find(|m| m.has_thc).unwrap();
+        let g = post.run(&PostInput { doc: &d2, toolpath: &tp, machine: m, filename: "t" });
+        if tp.cuts.iter().any(|c| !c.thc) {
+            assert!(g.contains("M62 P2") && g.contains("M63 P2"), "{g}");
+        }
+    }
     use crate::geom::{Contour, Seg, V2, v2};
 
     #[test]

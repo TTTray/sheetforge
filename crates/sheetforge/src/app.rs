@@ -244,16 +244,26 @@ impl Library {
                 }
             }
         }
-        let machines = std::fs::read_to_string(dir.join("machines.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<Machine>>(&s).ok())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(library::builtin_machines);
-        let tools = std::fs::read_to_string(dir.join("tools.json"))
-            .ok()
-            .and_then(|s| serde_json::from_str::<Vec<cam::Tool>>(&s).ok())
-            .filter(|v| !v.is_empty())
-            .unwrap_or_else(library::builtin_tools);
+        // A file that can't be read is kept as a backup before anything could overwrite it.
+        fn read_list<T: serde::de::DeserializeOwned>(path: &Path, builtin: fn() -> Vec<T>) -> Vec<T> {
+            let Ok(text) = std::fs::read_to_string(path) else { return builtin() };
+            match library::load_list::<T>(&text) {
+                Ok((v, bad)) if !v.is_empty() => {
+                    if bad > 0 {
+                        let _ = std::fs::copy(path, path.with_extension("json.bak"));
+                        eprintln!("{}: {bad} entries couldn't be read (the original is in .json.bak)", path.display());
+                    }
+                    v
+                }
+                _ => {
+                    let _ = std::fs::copy(path, path.with_extension("json.bak"));
+                    eprintln!("{} couldn't be read: using the built-in list (the original is in .json.bak)", path.display());
+                    builtin()
+                }
+            }
+        }
+        let machines: Vec<Machine> = read_list(&dir.join("machines.json"), library::builtin_machines);
+        let tools: Vec<cam::Tool> = read_list(&dir.join("tools.json"), library::builtin_tools);
         let parts = library::load_parts(&dir);
         let remnants = library::load_remnants(&dir);
         Library { parts, remnants, machines, posts, tools }
@@ -261,8 +271,8 @@ impl Library {
     pub fn save(&self) -> Result<(), String> {
         let dir = config_dir();
         std::fs::create_dir_all(dir.join("posts")).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("machines.json"), serde_json::to_string_pretty(&self.machines).unwrap()).map_err(|e| e.to_string())?;
-        std::fs::write(dir.join("tools.json"), serde_json::to_string_pretty(&self.tools).unwrap()).map_err(|e| e.to_string())?;
+        sheetforge_core::util::write_atomic(&dir.join("machines.json"), serde_json::to_string_pretty(&self.machines).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
+        sheetforge_core::util::write_atomic(&dir.join("tools.json"), serde_json::to_string_pretty(&self.tools).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
         Ok(())
     }
     pub fn save_post(&self, p: &Post) -> Result<PathBuf, String> {
@@ -2167,7 +2177,7 @@ impl App {
             ui.separator();
             if let Some(tp) = &self.toolpath {
                 let m = self.machine();
-                let st = tp.stats(&self.doc, m.rapid, m.ihs_time);
+                let st = tp.stats(&self.doc, m.rapid, m.touch_off_time());
                 ui.label(RichText::new(format!(
                     "{} pierces · cut {} {} · ≈ {}",
                     st.pierces,

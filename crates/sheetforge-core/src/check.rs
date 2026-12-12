@@ -139,7 +139,7 @@ pub fn job_check(doc: &Document, tp: &Toolpath, machine: Option<&Machine>, tools
         if !off.is_empty() {
             out.push(Finding::new(
                 Level::Block,
-                format!("{} shape(s) are outside the table's cutting area ({} × {}): the torch would run into the end of its travel. Move them onto the sheet or use Nest.", off.len(), len(m.bed_w), len(m.bed_h)),
+                format!("{} shape(s) are outside the table's cutting area ({} × {}): the torch would run into the end of its travel. Move them onto the sheet or use Nest (parts Nest couldn't fit wait below the sheet: delete them or add a sheet).", off.len(), len(m.bed_w), len(m.bed_h)),
                 off,
             ));
         }

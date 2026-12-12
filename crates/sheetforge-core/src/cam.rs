@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 /// Cut parameters for one process (amperage, consumables, material thickness). Lengths in mm,
 /// feeds in mm/min, times in seconds.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Tool {
     pub name: String,
     pub amps: f64,
@@ -562,7 +563,7 @@ impl Toolpath {
     /// Which sheet a cut belongs to (by its shape's centre).
     pub fn sheet_of(doc: &Document, c: &Cut) -> usize {
         let centre = doc.entity(c.entity).map(|e| e.bbox().center()).unwrap_or(c.pierce);
-        doc.sheet_at(centre).unwrap_or(0).min(doc.sheet_count.max(1) - 1)
+        doc.nearest_sheet(centre)
     }
 
     /// Keep all cuts of one sheet together (sheet 1 first), without changing the order within a
@@ -591,7 +592,7 @@ impl Toolpath {
             out[k].cuts.push(c);
         }
         for a in &self.adjusted {
-            let k = doc.sheet_at(a.at).unwrap_or(0).min(n - 1);
+            let k = doc.nearest_sheet(a.at);
             let d = -doc.sheet_origin(k);
             let mut a = a.clone();
             a.at = a.at + d;
@@ -614,7 +615,8 @@ impl Toolpath {
             // Tab restarts pierce again in full (touch-off, pierce delay), so they count too.
             if let Some(op) = doc.operations.get(c.op) {
                 s.seconds += if c.mark { op.hole.mark_delay } else if c.edge_start { 0.0 } else { op.tool.pierce_delay } + op.tool.end_delay;
-                if op.tool.ihs {
+                // A common-line piece starts in an existing kerf: no touch-off there.
+                if op.tool.ihs && !c.edge_start {
                     s.seconds += ihs_seconds;
                 }
             }
@@ -981,7 +983,9 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
                 c.verts.pop();
                 c.closed = true;
             }
-            if !c.closed || op.side == CutSide::OnLine {
+            // Closed shapes cut on the line still go through the inside/outside tree, so holes
+            // are cut before the part around them falls free; only the kerf offset is zero.
+            if !c.closed {
                 opens.push((e.id, c));
                 continue;
             }
@@ -1041,6 +1045,46 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
         items[i].depth = parent.map(|p| items[p].depth + 1).unwrap_or(0);
         if let Some(p) = parent {
             items[p].children.push(i);
+        }
+    }
+
+    // Parts cut by another operation (holes given their own layer and speed, say): a hole is
+    // still a hole of the part around it, wherever that part is cut.
+    {
+        let mut around_loops: Vec<(usize, Vec<V2>, BBox, f64)> = vec![];
+        for e in &doc.entities {
+            let ops = crate::check::ops_cutting(doc, e.layer);
+            if ops.contains(&oi) {
+                continue;
+            }
+            for &oj in &ops {
+                if doc.operations[oj].side == CutSide::OnLine {
+                    continue; // etched lines aren't parts
+                }
+                for c in e.contours.iter().filter(|c| c.closed && c.verts.len() >= 2) {
+                    let a = c.area().abs();
+                    if a > 1e-6 {
+                        around_loops.push((oj, c.flatten(0.1), c.bbox(), a));
+                    }
+                }
+            }
+        }
+        if !around_loops.is_empty() {
+            let mut late = 0;
+            for it in items.iter_mut() {
+                let probe = it.contour.seg(0).at(0.5);
+                let around: Vec<usize> = around_loops.iter().filter(|(_, poly, bb, a)| *a > it.area && bb.contains_box(&it.bbox) && point_in_poly(poly, probe)).map(|x| x.0).collect();
+                it.depth += around.len();
+                if around.len() % 2 == 1 && around.iter().any(|&oj| oj < oi) {
+                    late += 1;
+                }
+            }
+            if late > 0 {
+                tp.warnings.push(format!(
+                    "{late} hole(s) in operation \"{}\" are in parts an earlier operation cuts free first: move \"{}\" above it in the Operations list so the holes are cut while the part is still held.",
+                    op.name, op.name
+                ));
+            }
         }
     }
 
@@ -1170,10 +1214,17 @@ fn order_roots(items: &[Item], mut roots: Vec<usize>, start: V2, order: CutOrder
     }
 }
 
-/// Cut a closed outer profile into pieces separated by `tabs` uncut micro-joints.
-fn split_tabs(cut: Cut, tabs: u32, width: f64) -> Vec<Cut> {
+/// Cut a closed outer profile into pieces separated by `tabs` uncut micro-joints. Every piece
+/// after the first starts with a short straight lead-in from the scrap side (`lead` long), so
+/// its pierce crater isn't on the part's edge.
+fn split_tabs(cut: Cut, tabs: u32, width: f64, lead: f64) -> Vec<Cut> {
     let segs = cut.segs();
     let profile: Vec<Seg> = segs[cut.profile_start..cut.profile_end].to_vec();
+    // The whole outline, to tell the part side from the scrap side.
+    let ring: Vec<V2> = profile.iter().flat_map(|s| {
+        let n = if matches!(s, Seg::Arc { .. }) { 16 } else { 1 };
+        (0..n).map(move |k| s.at(k as f64 / n as f64))
+    }).collect();
     let total: f64 = profile.iter().map(|s| s.length()).sum();
     let n = tabs as f64;
     if total < width * n * 4.0 || width <= 0.0 {
@@ -1203,7 +1254,17 @@ fn split_tabs(cut: Cut, tabs: u32, width: f64) -> Vec<Cut> {
             moves.extend_from_slice(&cut.moves[..cut.profile_start]);
             (cut.pierce, cut.profile_start)
         } else {
-            (piece[0].start(), 0)
+            let s0 = piece[0].start();
+            let t = piece[0].tangent(0.0);
+            // Square off the outline, on whichever side isn't the part.
+            let n = t.perp();
+            let out = if point_in_poly(&ring, s0 + n * lead.max(0.5) * 0.5) { -n } else { n };
+            if lead > 1e-6 && !point_in_poly(&ring, s0 + out * lead) {
+                moves.push(Move::Line { to: s0 });
+                (s0 + out * lead, 1)
+            } else {
+                (s0, 0)
+            }
         };
         moves.extend(piece.iter().map(seg_move));
         let profile_end = moves.len();
@@ -1307,8 +1368,7 @@ impl Ctx<'_> {
         match self.op.side {
             CutSide::Outside => CutKind::Outer,
             CutSide::Inside => CutKind::Hole,
-            CutSide::OnLine => CutKind::Open,
-            CutSide::Auto => {
+            CutSide::OnLine | CutSide::Auto => {
                 if depth % 2 == 0 {
                     CutKind::Outer
                 } else {
@@ -1334,7 +1394,8 @@ impl Ctx<'_> {
     /// The size group (if any) for a hole of this size.
     fn treat_for(&self, kind: CutKind, size: f64, round: bool) -> Treat {
         let op = self.op;
-        if kind != CutKind::Hole {
+        // Etching on the line never turns a marked circle into a pilot hole or a drill mark.
+        if kind != CutKind::Hole || op.side == CutSide::OnLine {
             return Treat::normal();
         }
         if !op.hole_rules.is_empty() {
@@ -1372,7 +1433,8 @@ impl Ctx<'_> {
 
     fn closed_cut(&self, item: &Item, kind: CutKind, cursor: &mut V2, tp: &mut Toolpath) {
         let op = self.op;
-        let half = op.tool.kerf * 0.5;
+        // On the line: no kerf offset (etching, or a drawing that already allows for the kerf).
+        let half = if op.side == CutSide::OnLine { 0.0 } else { op.tool.kerf * 0.5 };
         let size = item.bbox.w().max(item.bbox.h());
         let circle = if kind == CutKind::Hole { circle_of(&item.contour) } else { None };
         let mut treat = self.treat_for(kind, size, circle.is_some());
@@ -1529,7 +1591,7 @@ impl Ctx<'_> {
             }
             let cut = self.build_closed(item.entity, kind, path, item, &treat, centre_ok);
             let small_enough = op.tab_max_size <= 0.0 || item.bbox.w().max(item.bbox.h()) <= op.tab_max_size;
-            let pieces = if kind == CutKind::Outer && op.tabs > 0 && small_enough { split_tabs(cut, op.tabs, op.tab_width) } else { vec![cut] };
+            let pieces = if kind == CutKind::Outer && op.tabs > 0 && small_enough { split_tabs(cut, op.tabs, op.tab_width, (op.tool.kerf * 1.5).max(1.5)) } else { vec![cut] };
             for cut in pieces {
                 *cursor = cut.end();
                 tp.cuts.push(cut);
@@ -1597,8 +1659,38 @@ impl Ctx<'_> {
         }
     }
 
+    /// Is `p` within `margin` of another part's outline (not this one's own holes, nor, for a
+    /// hole, the part it's in)? A lead or pierce that close would cut into the neighbour.
+    fn near_other(&self, me: &Item, p: V2, margin: f64, kind: CutKind) -> bool {
+        let me_idx = self.items.iter().position(|it| std::ptr::eq(it, me));
+        let descends = |mut j: usize| -> bool {
+            for _ in 0..64 {
+                match self.items[j].parent {
+                    Some(q) if Some(q) == me_idx => return true,
+                    Some(q) => j = q,
+                    None => return false,
+                }
+            }
+            false
+        };
+        for (j, it) in self.items.iter().enumerate() {
+            if Some(j) == me_idx || !it.bbox.expand(margin).contains(p) {
+                continue;
+            }
+            if descends(j) || (kind == CutKind::Hole && Some(j) == me.parent) {
+                continue;
+            }
+            if it.contour.distance(p) < margin {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Does a lead move stay in scrap? Samples it (excluding the end that touches the profile).
     fn lead_clear(&self, seg: &Seg, kind: CutKind, item: &Item) -> bool {
+        // The lead's own kerf must stay off neighbouring parts.
+        let half_kerf = self.op.tool.kerf * 0.5;
         for k in 1..16 {
             let t = k as f64 / 16.0;
             let q = seg.at(t);
@@ -1611,7 +1703,7 @@ impl Ctx<'_> {
                 CutKind::Outer => (!point_in_poly(&item.poly, q) || near_edge) && !self.inside_other(item, q),
                 CutKind::Open => true,
             };
-            if !ok {
+            if !ok || (kind != CutKind::Open && self.near_other(item, q, half_kerf, kind)) {
                 return false;
             }
         }
@@ -1695,7 +1787,12 @@ impl Ctx<'_> {
         let lead_in = item.lead.unwrap_or(op.lead_in);
         let centre = item.contour.centroid();
         let mut done = false;
-        if kind == CutKind::Hole && centre_ok && centre.dist(s) > 1e-6 {
+        // The pierce blows a crater about a kerf across: it stays that far from other parts.
+        let kerf = op.tool.kerf.max(0.1);
+        // A straight line from the centre of a hole to its edge, if it stays inside the hole (a C
+        // or L shaped hole can have metal in the way).
+        let centre_line_ok = |c: V2| kind == CutKind::Hole && point_in_poly(&item.poly, c) && !self.on_child(item, c) && self.lead_clear(&Seg::new(c, s, 0.0), kind, item);
+        if kind == CutKind::Hole && centre_ok && centre.dist(s) > 1e-6 && centre_line_ok(centre) {
             pierce = centre;
             moves.push(Move::Line { to: s });
             done = true;
@@ -1703,12 +1800,16 @@ impl Ctx<'_> {
         if !done && lead_in.kind != LeadKind::None && lead_in.length > 1e-6 {
             let mut len = lead_in.length;
             for _ in 0..6 {
+                // Shorter than about a kerf isn't a lead any more: the pierce would be on the line.
+                if len < kerf.min(lead_in.length) * 0.99 {
+                    break;
+                }
                 let (p, m) = lead_in_geom(lead_in.kind, len, lead_in.angle, s, t_in, self.side());
                 let lead_clear = self.lead_clear(&m.seg(p), kind, item);
                 let ok = lead_clear
                     && match kind {
-                        CutKind::Hole => point_in_poly(&item.poly, p) && !self.on_child(item, p) && path.distance(p) > len * 0.3,
-                        CutKind::Outer => !point_in_poly(&item.poly, p) && !self.inside_other(item, p),
+                        CutKind::Hole => point_in_poly(&item.poly, p) && !self.on_child(item, p) && path.distance(p) > len * 0.3 && !self.near_other(item, p, kerf, kind),
+                        CutKind::Outer => !point_in_poly(&item.poly, p) && !self.inside_other(item, p) && !self.near_other(item, p, kerf, kind),
                         CutKind::Open => true,
                     };
                 if ok {
@@ -1719,7 +1820,7 @@ impl Ctx<'_> {
                 }
                 len *= 0.5;
             }
-            if !done && kind == CutKind::Hole && point_in_poly(&item.poly, centre) && !self.on_child(item, centre) {
+            if !done && centre.dist(s) > 1e-6 && centre_line_ok(centre) {
                 pierce = centre;
                 moves.push(Move::Line { to: s });
                 done = true;
@@ -1991,6 +2092,12 @@ mod tests {
         assert_eq!(tp.cuts.len(), 4);
         assert!(!tp.cuts[0].restart && tp.cuts[0].pause_after);
         assert!(tp.cuts[3].restart && !tp.cuts[3].pause_after);
+        // Restarts pierce in the scrap, off the outline, and run in with a short lead.
+        let part = Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0));
+        for c in &tp.cuts[1..] {
+            assert_eq!(c.profile_start, 1);
+            assert!(!part.contains(c.pierce) && part.distance(c.pierce) > d.operations[0].tool.kerf, "restart pierce {:?}", c.pierce);
+        }
         let cut: f64 = tp.cuts.iter().map(|c| c.segs()[c.profile_start..c.profile_end].iter().map(|s| s.length()).sum::<f64>()).sum();
         let k = d.operations[0].tool.kerf;
         // Outward offset rounds the corners: 4 sides + a full circle of radius k/2.
@@ -2068,6 +2175,64 @@ mod tests {
         let b = Contour::rect(v2(53.0, 0.0), v2(103.0, 50.0));
         for c in &tp.cuts {
             assert!(!a.contains(c.pierce) && !b.contains(c.pierce), "pierce {:?}", c.pierce);
+            // And the crater stays a kerf clear of the other plate, not just outside it.
+            let other = if a.distance(c.pierce) < b.distance(c.pierce) { &b } else { &a };
+            let kerf = d.operations[0].tool.kerf;
+            assert!(other.distance(c.pierce) >= kerf * 0.99, "pierce {:?} only {:.2} mm from the neighbour", c.pierce, other.distance(c.pierce));
+        }
+    }
+
+    #[test]
+    fn holes_on_their_own_layer_are_still_holes() {
+        // Outline on one layer, holes on another with their own operation (slower).
+        let mut d = Document::default();
+        let outer_l = d.default_layer();
+        let holes_l = d.layer_named("Holes");
+        d.add_entity(outer_l, vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0))], None);
+        d.add_entity(holes_l, vec![Contour::circle(v2(50.0, 50.0), 15.0)], None);
+        let mut holes_op = Operation { name: "Holes".into(), layers: vec![holes_l], ..Default::default() };
+        holes_op.tool.feed *= 0.6;
+        let outer_op = Operation { name: "Outline".into(), layers: vec![outer_l], ..Default::default() };
+        d.operations = vec![holes_op, outer_op];
+        let tp = generate(&d);
+        let hole = tp.cuts.iter().find(|c| c.op == 0).unwrap();
+        assert_eq!(hole.kind, CutKind::Hole, "cut as a hole (inside the line), not a part");
+        let r = hole.segs()[hole.profile_start..hole.profile_end].iter().map(|s| s.start().dist(v2(50.0, 50.0))).fold(0.0, f64::max);
+        assert!(r < 15.0, "kerf inside the hole, path radius {r}");
+        assert!(tp.warnings.iter().all(|w| !w.contains("cuts free first")), "{:?}", tp.warnings);
+        // The other order: warned.
+        d.operations.reverse();
+        let tp = generate(&d);
+        assert!(tp.warnings.iter().any(|w| w.contains("cuts free first")), "{:?}", tp.warnings);
+    }
+
+    #[test]
+    fn on_the_line_cuts_holes_first_without_offset() {
+        let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)), Contour::circle(v2(50.0, 50.0), 15.0)]);
+        d.operations[0].side = CutSide::OnLine;
+        let tp = generate(&d);
+        let kinds: Vec<CutKind> = tp.cuts.iter().map(|c| c.kind).collect();
+        assert_eq!(kinds, vec![CutKind::Hole, CutKind::Outer]);
+        let hole = &tp.cuts[0];
+        let r = hole.segs()[hole.profile_start..hole.profile_end].iter().map(|s| s.start().dist(v2(50.0, 50.0))).fold(0.0, f64::max);
+        assert!((r - 15.0).abs() < 1e-6, "on the drawn line: {r}");
+    }
+
+    #[test]
+    fn c_shaped_hole_never_gets_a_straight_lead_through_metal() {
+        // A small C-shaped hole: the centroid sits in the metal tongue, so a centre pierce with a
+        // straight run to the edge would cut through it.
+        let c = Contour::polyline(&[v2(40.0, 40.0), v2(52.0, 40.0), v2(52.0, 43.0), v2(43.0, 43.0), v2(43.0, 49.0), v2(52.0, 49.0), v2(52.0, 52.0), v2(40.0, 52.0)], true);
+        let d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)), c.clone()]);
+        let tp = generate(&d);
+        let hole = tp.cuts.iter().find(|x| x.kind == CutKind::Hole).expect("hole cut");
+        let poly = c.flatten(0.05);
+        for m in &hole.moves[..hole.profile_start] {
+            let seg = m.seg(hole.pierce);
+            for k in 0..=10 {
+                let q = seg.at(k as f64 / 10.0);
+                assert!(point_in_poly(&poly, q) || c.distance(q) < 0.1, "lead leaves the hole at {q:?}");
+            }
         }
     }
 
