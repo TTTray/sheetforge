@@ -99,7 +99,7 @@ pub fn commands() -> Vec<CommandInfo> {
             description: "Move/rotate/scale/mirror shapes. ids (omit = all). translate [dx,dy], rotate degrees CCW about the selection centre, scale factor, mirror 'x' or 'y', move_to [x,y] puts the bounding-box corner there.",
             schema: || obj(json!({"ids": {"type": "array", "items": {"type": "integer"}}, "translate": {"type": "array"}, "rotate": {"type": "number"}, "scale": {"type": "number"}, "mirror": {"type": "string"}, "move_to": {"type": "array"}}), &[]),
         },
-        CommandInfo { name: "delete", description: "Delete shapes by id (ids omitted = everything).", schema: || obj(json!({"ids": {"type": "array", "items": {"type": "integer"}}}), &[]) },
+        CommandInfo { name: "delete", description: "Delete shapes by id. To delete every shape, pass all: true instead of ids.", schema: || obj(json!({"ids": {"type": "array", "items": {"type": "integer"}}, "all": {"type": "boolean"}}), &[]) },
         CommandInfo { name: "join", description: "Join open paths whose ends touch (within tolerance, doc units) into longer paths / closed loops. ids omitted = all.", schema: || obj(json!({"ids": {"type": "array"}, "tolerance": {"type": "number"}}), &[]) },
         CommandInfo { name: "trim", description: "Trim at a point: removes the piece of the nearest line/arc around x,y back to where other shapes cross it (like CAD trim). Coordinates in doc units.", schema: || obj(json!({"x": {"type": "number"}, "y": {"type": "number"}}), &["x", "y"]) },
         CommandInfo { name: "remove_duplicates", description: "Delete shapes stacked exactly on top of others (common in downloaded DXFs; they'd be cut twice). ids omitted = all.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
@@ -165,10 +165,15 @@ fn pt(p: &Value, k: &str) -> Option<V2> {
     let ok = |x: f64| (x.is_finite() && x.abs() < 1e9).then_some(x);
     Some(v2(ok(a.first()?.as_f64()?)?, ok(a.get(1)?.as_f64()?)?))
 }
+/// The shapes a command works on: `ids` omitted = every shape. A single number is one shape;
+/// anything else that isn't a list of ids means none (never "everything" by accident).
 fn ids(doc: &Document, p: &Value) -> Vec<Id> {
-    match p.get("ids").and_then(|v| v.as_array()) {
-        Some(a) => a.iter().filter_map(|x| x.as_u64()).collect(),
+    let id = |x: &Value| x.as_u64().or_else(|| x.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f < 9e15).map(|f| f as u64));
+    match p.get("ids") {
         None => doc.entities.iter().map(|e| e.id).collect(),
+        Some(Value::Array(a)) => a.iter().filter_map(id).collect(),
+        Some(x @ Value::Number(_)) => id(x).into_iter().collect(),
+        Some(_) => vec![],
     }
 }
 fn bbox_json(u: Units, b: &BBox) -> Value {
@@ -185,7 +190,22 @@ pub fn machine_of<'a>(doc: &Document, ctx: &'a ApiCtx) -> Option<&'a Machine> {
     ctx.machines.iter().find(|m| m.name == doc.machine).or(ctx.machines.first())
 }
 
+/// Run one API command. All or nothing: a command that fails leaves the drawing exactly as it
+/// was (no half-made operation, no stray layer).
 pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Result<Value, String> {
+    const READ_ONLY: [&str; 12] = ["summary", "list_shapes", "list_operations", "list_library", "list_parts", "list_remnants", "design_check", "preview_svg", "sketch_info", "post_gcode", "toolpath", "job_sheet"];
+    if READ_ONLY.contains(&method) {
+        return execute_inner(doc, ctx, method, p);
+    }
+    let before = doc.clone();
+    let r = execute_inner(doc, ctx, method, p);
+    if r.is_err() {
+        *doc = before;
+    }
+    r
+}
+
+fn execute_inner(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Result<Value, String> {
     let u = doc.units;
     let mm = |v: f64| u.to_mm(v);
     match method {
@@ -497,7 +517,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 doc.entity_mut(id).unwrap().group = Some(g);
                 ids.push(id);
             }
-            Ok(json!({"ids": ids, "bbox": bbox_json(u, &doc.bbox_of(&ids))}))
+            Ok(json!({"ids": ids, "bbox": bbox_json(u, &doc.bbox_of(&ids)), "notes": crate::generators::param_notes(name, &params)}))
         }
         "transform" => {
             let ids = ids(doc, p);
@@ -528,7 +548,11 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             Ok(json!({"bbox": bbox_json(u, &doc.bbox_of(&ids))}))
         }
         "delete" => {
-            let ids = ids(doc, p);
+            // Deleting everything has to be asked for in so many words.
+            if p.get("ids").is_none() && !p.get("all").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Err("say which shapes: ids [..], or all: true to delete every shape".into());
+            }
+            let ids: Vec<Id> = ids(doc, p).into_iter().filter(|id| doc.entity(*id).is_some()).collect();
             doc.remove_entities(&ids);
             Ok(json!({"deleted": ids.len()}))
         }
@@ -773,6 +797,9 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             }
             let cols = p.get("cols").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 500) as usize;
             let rows = p.get("rows").and_then(|v| v.as_u64()).unwrap_or(1).clamp(1, 500) as usize;
+            if (cols * rows).saturating_mul(ids.len().max(1)) > 100_000 {
+                return Err(format!("{cols} × {rows} copies of {} shapes is too many (over 100,000 shapes): copy fewer shapes or make a smaller array", ids.len()));
+            }
             let cl = p.get("common_line").and_then(|v| v.as_bool()).unwrap_or(false);
             let kerf = doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
             let gap = if cl { kerf } else { num(p, "gap").map(mm).unwrap_or(0.25 * 25.4) };

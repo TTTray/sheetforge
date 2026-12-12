@@ -110,13 +110,25 @@ for i in 0..8 {
 const MAX_SHAPES: usize = 200_000;
 const MAX_TEXTS: usize = 2_000;
 
-/// Add a drawn shape: skipped past the limit, or if it has impossible coordinates.
+/// Most points all of a script's shapes may have together (memory stays bounded).
+const MAX_POINTS: usize = 5_000_000;
+
+/// Add a drawn shape: skipped past the limit, or if it has impossible coordinates (every point
+/// is checked: a bounding box quietly skips NaN).
 fn keep(out: &mut Vec<Contour>, c: Contour) {
-    let b = c.bbox();
-    let finite = [b.min.x, b.min.y, b.max.x, b.max.y].iter().all(|v| v.is_finite() && v.abs() < 1e9);
-    if out.len() < MAX_SHAPES && finite {
+    if out.len() < MAX_SHAPES && crate::doc::contour_ok(&c) {
         out.push(c);
     }
+}
+
+/// Count `n` more points against the script's budget; past it the script stops with a message.
+fn spend(points: &std::cell::Cell<usize>, n: usize) -> Result<(), Box<EvalAltResult>> {
+    let total = points.get().saturating_add(n);
+    if total > MAX_POINTS {
+        return Err(format!("the script made too many points (over {MAX_POINTS}): fewer or simpler shapes").into());
+    }
+    points.set(total);
+    Ok(())
 }
 
 /// Run a script. `fonts` enables text().
@@ -176,13 +188,31 @@ pub fn run(src: &str, units: Units, fonts: Option<&FontLib>) -> Result<ScriptOut
             }
         });
     }
+    {
+        // debug() too: Rhai's default prints to stdout, which is the MCP server's message channel.
+        let log = log.clone();
+        engine.on_debug(move |t, _src, _pos| {
+            let mut l = log.borrow_mut();
+            if l.len() < 1000 {
+                l.push(t.chars().take(500).collect());
+            } else if l.len() == 1000 {
+                l.push("… (more output not shown)".into());
+            }
+        });
+    }
 
+    let points: Rc<std::cell::Cell<usize>> = Rc::new(std::cell::Cell::new(0));
     macro_rules! reg {
         ($name:expr, |$($a:ident),*| $body:expr) => {{
             let out = out.clone();
-            engine.register_fn($name, move |$($a: Dynamic),*| {
+            let points = points.clone();
+            engine.register_fn($name, move |$($a: Dynamic),*| -> Result<(), Box<EvalAltResult>> {
+                // Checked before building, so a loop of huge polygons stops instead of grinding.
+                spend(&points, 0)?;
                 let c: Contour = $body;
+                spend(&points, c.verts.len())?;
                 keep(&mut out.borrow_mut(), c);
+                Ok(())
             });
         }};
     }
@@ -197,7 +227,9 @@ pub fn run(src: &str, units: Units, fonts: Option<&FontLib>) -> Result<ScriptOut
     reg!("arc", |x, y, r, a0, sweep| Contour::arc(p(&x, &y), f(&r) * s, f(&a0).to_radians(), f(&sweep).to_radians()));
     {
         let out = out.clone();
-        engine.register_fn("poly", move |pts: Array, closed: bool| {
+        let points = points.clone();
+        engine.register_fn("poly", move |pts: Array, closed: bool| -> Result<(), Box<EvalAltResult>> {
+            spend(&points, pts.len())?;
             let v: Vec<V2> = pts
                 .iter()
                 .filter_map(|q| {
@@ -208,6 +240,7 @@ pub fn run(src: &str, units: Units, fonts: Option<&FontLib>) -> Result<ScriptOut
             if v.len() >= 2 {
                 keep(&mut out.borrow_mut(), crate::curves::fit_arcs(&v, closed, 0.01));
             }
+            Ok(())
         });
     }
     // Text needs fonts; collect requests and lay them out after the script runs.
@@ -290,6 +323,15 @@ mod tests {
         // Printing forever is capped.
         let r = run("for i in 0..5000 { print(i); }", Units::Inch, None).unwrap();
         assert!(r.log.len() <= 1001);
+        // debug() goes to the log too, never to stdout (the MCP channel).
+        let r = run("debug(42);", Units::Inch, None).unwrap();
+        assert_eq!(r.log.len(), 1);
+        // Too many points stops the script with a message instead of eating all the memory.
+        let Err(e) = run("for i in 0..2000 { polygon(0, 0, 1, 10000); }", Units::Inch, None) else { panic!("should stop") };
+        assert!(e.contains("too many points"), "{e}");
+        // NaN points are dropped, not stored.
+        let r = run("line(0, 0, sqrt(-1.0), 0);", Units::Inch, None).unwrap();
+        assert!(r.contours.is_empty());
     }
 
 }

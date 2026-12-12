@@ -655,11 +655,16 @@ impl Default for HalftoneOpts {
 pub fn halftone(img: &image::RgbaImage, o: &HalftoneOpts) -> Imported {
     let (w, h) = img.dimensions();
     let mut out = Imported::default();
-    if w == 0 || h == 0 || o.pitch <= 0.0 {
+    if w == 0 || h == 0 || !(o.pitch > 0.0) || !(o.width_mm > 0.0) || !o.width_mm.is_finite() {
         return out;
     }
     let scale = o.width_mm / w as f64; // mm per pixel
     let height_mm = h as f64 * scale;
+    // At most ~1500 dots across the long side: a tiny pitch would mean billions of holes (and a
+    // step too small to move x at all).
+    let mut oc = *o;
+    oc.pitch = o.pitch.max(o.width_mm.max(height_mm) / 1500.0).max(0.05);
+    let o = &oc;
     let row_h = if o.stagger { o.pitch * 3f64.sqrt() / 2.0 } else { o.pitch };
     // Average brightness in a pitch-sized window around (x,y) mm (y up).
     let lum = |xm: f64, ym: f64| -> f64 {

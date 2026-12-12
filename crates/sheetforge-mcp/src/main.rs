@@ -135,20 +135,39 @@ impl Live {
         ok
     }
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
+        self.call_raw(method, params).map_err(|e| match e {
+            LiveErr::Gone(e) | LiveErr::App(e) => e,
+        })
+    }
+    /// One request; tells a lost connection apart from the app saying no.
+    fn call_raw(&mut self, method: &str, params: &Value) -> Result<Value, LiveErr> {
         self.next += 1;
         let msg = json!({"id": self.next, "method": method, "params": params, "token": self.token});
-        writeln!(self.w, "{msg}").map_err(|e| e.to_string())?;
-        let mut line = String::new();
-        self.r.read_line(&mut line).map_err(|e| e.to_string())?;
-        if line.is_empty() {
-            return Err("app closed the connection".into());
+        writeln!(self.w, "{msg}").map_err(|e| LiveErr::Gone(e.to_string()))?;
+        loop {
+            let mut line = String::new();
+            self.r.read_line(&mut line).map_err(|e| LiveErr::Gone(e.to_string()))?;
+            if line.is_empty() {
+                return Err(LiveErr::Gone("the app closed the connection".into()));
+            }
+            let v: Value = serde_json::from_str(&line).map_err(|e| LiveErr::Gone(e.to_string()))?;
+            // A reply to an earlier request that timed out on our side: not ours, skip it.
+            if v.get("id").and_then(|i| i.as_u64()).is_some_and(|i| i != self.next) {
+                continue;
+            }
+            if let Some(e) = v.get("error") {
+                return Err(LiveErr::App(e.as_str().map(|s| s.to_string()).unwrap_or_else(|| e.to_string())));
+            }
+            return Ok(v.get("result").cloned().unwrap_or(Value::Null));
         }
-        let v: Value = serde_json::from_str(&line).map_err(|e| e.to_string())?;
-        if let Some(e) = v.get("error") {
-            return Err(e.as_str().map(|s| s.to_string()).unwrap_or_else(|| e.to_string()));
-        }
-        Ok(v.get("result").cloned().unwrap_or(Value::Null))
     }
+}
+
+enum LiveErr {
+    /// The connection is gone (the app was closed or crashed).
+    Gone(String),
+    /// The app answered with an error.
+    App(String),
 }
 
 struct Server {
@@ -224,18 +243,33 @@ impl Server {
                 }
                 cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).stderr(std::process::Stdio::null());
                 cmd.spawn().map_err(|e| format!("could not start {}: {e}", app.display()))?;
+                let opened = args.get("open").and_then(|v| v.as_str()).is_some();
                 for _ in 0..50 {
                     std::thread::sleep(Duration::from_millis(200));
                     if self.live().is_some() {
-                        // Hand the headless document over so nothing is lost.
-                        if !self.headless.doc.entities.is_empty() {
+                        // Hand the headless document over so nothing is lost (not when a file was
+                        // opened: that's what the user asked to see).
+                        let mut note = Value::Null;
+                        if !opened && !self.headless.doc.entities.is_empty() {
                             let json_doc = self.headless.doc.save_json();
                             if let Some(l) = self.live() {
-                                let _ = l.call("open_project", &json!({"json": json_doc}));
-                                let _ = l.call("zoom_fit", &json!({}));
+                                match l.call("open_project", &json!({"json": json_doc})) {
+                                    Ok(_) => {
+                                        let _ = l.call("zoom_fit", &json!({}));
+                                        note = json!("the drawing made so far was moved into the app");
+                                    }
+                                    Err(e) => note = json!(format!("couldn't move the drawing made so far into the app: {e}")),
+                                }
                             }
                         }
-                        return Ok(text(json!({"ok": true})));
+                        // From now on the app holds the drawing; the headless copy would only go stale.
+                        let mut fresh = sheetforge_core::Document::default();
+                        fresh.units = self.headless.doc.units;
+                        fresh.machine = self.headless.doc.machine.clone();
+                        fresh.sheet = self.headless.doc.sheet.clone();
+                        fresh.operations = self.headless.doc.operations.clone();
+                        self.headless.doc = fresh;
+                        return Ok(text(json!({"ok": true, "note": note})));
                     }
                 }
                 Err("the app started but its control port didn't answer".into())
@@ -272,12 +306,14 @@ impl Server {
             },
             n => {
                 if let Some(l) = self.live() {
-                    match l.call(n, args) {
+                    match l.call_raw(n, args) {
                         Ok(v) => return Ok(text(v)),
-                        Err(e) if e.contains("closed") || e.contains("Broken pipe") => {
+                        Err(LiveErr::App(e)) => return Err(e),
+                        Err(LiveErr::Gone(e)) => {
+                            // Never quietly redo it on another drawing: say what happened.
                             self.live = None;
+                            return Err(format!("the SheetForge app went away during {n} ({e}); nothing was done. Call launch_app to reopen it, or call again to work without the app (on a new drawing)."));
                         }
-                        Err(e) => return Err(e),
                     }
                 }
                 self.headless.exec(n, args).map(text)
@@ -290,8 +326,16 @@ fn main() {
     let mut server = Server { headless: Headless::new(), live: None };
     let stdin = std::io::stdin();
     let mut out = std::io::stdout();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
+    let mut input = stdin.lock();
+    let mut raw = Vec::new();
+    loop {
+        raw.clear();
+        match input.read_until(b'\n', &mut raw) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        // A line that isn't valid UTF-8 is a bad message, not the end of the session.
+        let line = String::from_utf8_lossy(&raw).to_string();
         if line.trim().is_empty() {
             continue;
         }

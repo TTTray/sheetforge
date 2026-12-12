@@ -23,6 +23,9 @@ pub struct ControlServer {
 
 /// Longest request line accepted (a whole drawing as JSON fits easily).
 const MAX_LINE: u64 = 64 * 1024 * 1024;
+/// Longest line before the client has shown the token: nobody gets to make the app read and
+/// parse 64 MB without it.
+const MAX_LINE_PRE_AUTH: u64 = 1024 * 1024;
 /// Connections at once (the MCP server and a CAD add-in need one each).
 const MAX_CONNECTIONS: usize = 16;
 
@@ -75,28 +78,38 @@ fn serve(stream: std::net::TcpStream, tx: &Sender<Request>, ctx: &egui::Context,
     let mut buf = Vec::new();
     loop {
         buf.clear();
-        match (&mut reader).take(MAX_LINE + 1).read_until(b'\n', &mut buf) {
+        let limit = if deadline.get().is_some() { MAX_LINE_PRE_AUTH } else { MAX_LINE };
+        match (&mut reader).take(limit + 1).read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => return,
             Ok(_) => {}
         }
-        if buf.len() as u64 > MAX_LINE {
-            let _ = writeln!(w, "{}", json!({"id": null, "error": "request too long"}));
+        if buf.len() as u64 > limit {
+            let _ = writeln!(w, "{}", json!({"id": null, "error": if limit == MAX_LINE { "request too long" } else { "request too long for a first request: send a small one (like app_status) first" }}));
             return;
         }
         let Ok(line) = std::str::from_utf8(&buf) else { return };
         if line.trim().is_empty() {
             continue;
         }
+        // Check the token before building the whole request in memory.
+        #[derive(serde::Deserialize)]
+        struct Tok<'a> {
+            #[serde(borrow, default)]
+            token: Option<std::borrow::Cow<'a, str>>,
+        }
+        let Ok(t) = serde_json::from_str::<Tok>(line) else {
+            let _ = writeln!(w, "{}", json!({"id": null, "error": "bad request"}));
+            return;
+        };
+        if !sheetforge_core::control_auth::same(t.token.as_deref().unwrap_or(""), token) {
+            let _ = writeln!(w, "{}", json!({"id": null, "error": "unauthorized: send the token from the control-token file in the SheetForge config folder"}));
+            return;
+        }
         let Ok(v) = serde_json::from_str::<Value>(line) else {
             let _ = writeln!(w, "{}", json!({"id": null, "error": "bad request"}));
             return;
         };
         let id = v.get("id").cloned().unwrap_or(Value::Null);
-        let given = v.get("token").and_then(|t| t.as_str()).unwrap_or("");
-        if !sheetforge_core::control_auth::same(given, token) {
-            let _ = writeln!(w, "{}", json!({"id": id, "error": "unauthorized: send the token from the control-token file in the SheetForge config folder"}));
-            return;
-        }
         // Authorised: from now on the client may stay connected and idle (the MCP server keeps
         // one connection open).
         if deadline.get().is_some() {
@@ -108,7 +121,7 @@ fn serve(stream: std::net::TcpStream, tx: &Sender<Request>, ctx: &egui::Context,
         let (rtx, rrx) = channel();
         let _ = tx.send(Request { method, params, reply: rtx });
         ctx.request_repaint();
-        let r = rrx.recv_timeout(Duration::from_secs(120)).unwrap_or_else(|_| Err("timed out waiting for the app".into()));
+        let r = rrx.recv_timeout(Duration::from_secs(120)).unwrap_or_else(|_| Err("still running: the app is busy with this request and will finish it, so don't send it again; check the result with summary or a screenshot".into()));
         let out = match r {
             Ok(r) => json!({"id": id, "result": r}),
             Err(e) => json!({"id": id, "error": e}),

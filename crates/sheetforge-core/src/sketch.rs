@@ -132,6 +132,25 @@ pub struct SolveReport {
 }
 
 impl Sketch {
+    /// Every curve, constraint and construction mark points at things that exist (a damaged
+    /// file can say otherwise, and the solver would index past the end).
+    pub fn indices_ok(&self) -> bool {
+        let np = self.points.len();
+        let nc = self.curves.len();
+        let pt = |i: usize| i < np;
+        let cv = |i: usize| i < nc;
+        self.curves.iter().all(|c| c.points().iter().all(|&i| pt(i)))
+            && self.construction.iter().all(|&i| cv(i))
+            && self.points.iter().all(|p| p.p.x.is_finite() && p.p.y.is_finite())
+            && self.constraints.iter().all(|k| match *k {
+                Constraint::Coincident(a, b) | Constraint::Distance(a, b, _) | Constraint::HDistance(a, b, _) | Constraint::VDistance(a, b, _) => pt(a) && pt(b),
+                Constraint::Horizontal(c) | Constraint::Vertical(c) | Constraint::Length(c, _) | Constraint::Radius(c, _) => cv(c),
+                Constraint::Parallel(a, b) | Constraint::Perpendicular(a, b) | Constraint::Equal(a, b) | Constraint::Tangent(a, b) | Constraint::Angle(a, b, _) => cv(a) && cv(b),
+                Constraint::PointOnCurve(p, c) | Constraint::Midpoint(p, c) => pt(p) && cv(c),
+                Constraint::Symmetric(a, b, c) => pt(a) && pt(b) && cv(c),
+            })
+    }
+
     pub fn add_point(&mut self, p: V2) -> usize {
         self.points.push(SPoint { p, fixed: false });
         self.points.len() - 1

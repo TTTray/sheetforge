@@ -95,6 +95,8 @@ pub enum ArrayKind {
 }
 
 pub struct Dialogs {
+    /// Part generator preview: (kind, values, shapes, notes) last built.
+    pub gen_cache: Option<(String, generators::Params, Vec<Contour>, Vec<String>)>,
     pub gcode_open: bool,
     pub gcode_text: String,
     pub gcode_external: bool,
@@ -234,6 +236,7 @@ impl Default for Dialogs {
             script_replace: true,
             script_last_group: None,
             machine_notice: None,
+            gen_cache: None,
             adjust_open: false,
             adjust_ack: vec![],
         }
@@ -1861,11 +1864,24 @@ fn generator_window(app: &mut App, ctx: &egui::Context) {
     let mut open = app.dialogs.generator_open;
     let u = app.doc.units;
     let mut place = false;
-    egui::Window::new("Part generator").open(&mut open).default_width(320.0).show(ctx, |ui| {
+    egui::Window::new("Make a part").open(&mut open).default_width(320.0).show(ctx, |ui| {
+        let cache = &mut app.dialogs.gen_cache;
         let g = &mut app.dialogs.generator;
         ui.horizontal_wrapped(|ui| {
             for k in generators::generator_names() {
-                if ui.selectable_label(g.kind == *k, *k).clicked() {
+                let (label, tip) = match *k {
+                    "Flange" => ("Flange", "Round plate with a bore and a ring of bolt holes"),
+                    "Gusset" => ("Gusset", "Triangle brace for a corner, with mounting holes"),
+                    "Bracket" => ("Plate + holes", "Rectangle with a hole (or slot) in each corner"),
+                    "Gear" => ("Gear", "Spur gear (module, teeth, pressure angle)"),
+                    "Sprocket" => ("Sprocket", "Roller-chain sprocket"),
+                    "Sign" => ("Sign blank", "Rounded sign plate with a border band and mounting holes"),
+                    "Mandala" => ("Mandala", "Decorative round pattern"),
+                    "Bolt circle" => ("Bolt circle", "Just a ring of holes, to add to another part"),
+                    "Kerf test" => ("Kerf test", "Square with a hole to measure your real kerf"),
+                    k => (k, ""),
+                };
+                if ui.selectable_label(g.kind == *k, label).on_hover_text(tip).clicked() {
                     g.kind = k.to_string();
                 }
             }
@@ -1876,17 +1892,41 @@ fn generator_window(app: &mut App, ctx: &egui::Context) {
         ui.separator();
         egui::Grid::new("gen").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             for (name, val) in g.params.0.iter_mut() {
-                ui.label(name.as_str());
+                let mut label = name.clone();
+                if let Some(f) = label.get_mut(0..1) {
+                    f.make_ascii_uppercase();
+                }
+                ui.label(label);
                 if generators::is_length(name) {
                     len_edit(ui, "", val, u);
                 } else {
-                    ui.add(egui::DragValue::new(val).speed(0.1));
+                    // Counts are whole numbers in a sane range; angles and module are decimals.
+                    let (lo, hi, whole, suffix) = match name.as_str() {
+                        "holes" => (0.0, 360.0, true, ""),
+                        "teeth" => (3.0, 500.0, true, ""),
+                        "petals" => (3.0, 120.0, true, ""),
+                        "rings" => (1.0, 40.0, true, ""),
+                        "count" | "rows" | "cols" => (1.0, 100.0, true, ""),
+                        "symmetry" => (1.0, 64.0, true, ""),
+                        "pressure angle" => (10.0, 35.0, false, "°"),
+                        "start angle" => (-360.0, 360.0, false, "°"),
+                        _ => (0.1, 100.0, false, ""),
+                    };
+                    let dv = egui::DragValue::new(val).range(lo..=hi).suffix(suffix);
+                    ui.add(if whole { dv.speed(0.1).fixed_decimals(0) } else { dv.speed(0.1) });
                 }
                 ui.end_row();
             }
         });
-        // Live preview.
-        let cs = generators::generate(&g.kind, &g.params, V2::ZERO);
+        // Live preview (rebuilt only when a value changes).
+        if cache.as_ref().is_none_or(|c| c.0 != g.kind || c.1 != g.params) {
+            *cache = Some((g.kind.clone(), g.params.clone(), generators::generate(&g.kind, &g.params, V2::ZERO), generators::param_notes(&g.kind, &g.params)));
+        }
+        let Some((_, _, cs, notes)) = cache.as_ref() else { return };
+        let cs = cs.clone();
+        for n in notes {
+            ui.label(RichText::new(format!("⚠ {n}")).small().color(theme::WARN));
+        }
         let (rect, _) = ui.allocate_exact_size(egui::vec2(280.0, 200.0), egui::Sense::hover());
         ui.painter().rect_filled(rect, 4.0, theme::CANVAS);
         let bb = cs.iter().fold(sheetforge_core::geom::BBox::EMPTY, |b, c| b.union(&c.bbox()));

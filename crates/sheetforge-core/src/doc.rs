@@ -428,9 +428,37 @@ impl Document {
         if k < 0.0 { None } else { Some(k as usize) }
     }
 
+    /// Give every entity, layer and group a fresh small id (keeping what refers to what).
+    fn renumber(&mut self) {
+        let mut map: std::collections::HashMap<Id, Id> = Default::default();
+        let mut n: Id = 1;
+        let mut fresh = |old: Id, map: &mut std::collections::HashMap<Id, Id>| {
+            let id = n;
+            n += 1;
+            map.insert(old, id);
+            id
+        };
+        for l in &mut self.layers {
+            l.id = fresh(l.id, &mut map);
+        }
+        for g in &mut self.groups {
+            g.id = fresh(g.id, &mut map);
+        }
+        let layer_map = map.clone();
+        for e in &mut self.entities {
+            e.id = fresh(e.id, &mut map);
+            e.layer = layer_map.get(&e.layer).copied().unwrap_or(e.layer);
+            e.group = e.group.and_then(|g| layer_map.get(&g).copied());
+        }
+        for op in &mut self.operations {
+            op.layers = op.layers.iter().filter_map(|l| layer_map.get(l).copied()).collect();
+        }
+        self.next_id = n;
+    }
+
     pub fn new_id(&mut self) -> Id {
         let id = self.next_id;
-        self.next_id += 1;
+        self.next_id = self.next_id.saturating_add(1);
         id
     }
     pub fn add_layer(&mut self, name: &str) -> Id {
@@ -460,7 +488,10 @@ impl Document {
         }
         self.layers[0].id
     }
-    pub fn add_entity(&mut self, layer: Id, contours: Vec<Contour>, prim: Option<Prim>) -> Id {
+    pub fn add_entity(&mut self, layer: Id, mut contours: Vec<Contour>, prim: Option<Prim>) -> Id {
+        // Never store a point that isn't a real number: it would end up as Xnan in the G-code and
+        // as null in the project file, which then can't be opened again.
+        contours.retain(contour_ok);
         let id = self.new_id();
         self.entities.push(Entity { id, layer, group: None, contours, prim, start_hints: vec![], lead_in: None });
         id
@@ -557,10 +588,26 @@ impl Document {
     }
 
     pub fn save_json(&self) -> String {
+        // A bad number anywhere (NaN, infinity) would be written as null and the file could never
+        // be opened again: save a cleaned copy instead.
+        if self.entities.iter().any(|e| !e.contours.iter().all(contour_ok)) || self.sheet.outline.as_ref().is_some_and(|o| !contour_ok(o)) {
+            let mut d = self.clone();
+            d.sanitize();
+            return serde_json::to_string_pretty(&d).unwrap_or_default();
+        }
         serde_json::to_string_pretty(self).unwrap_or_default()
     }
     pub fn load_json(s: &str) -> Result<Document, String> {
-        let mut d: Document = serde_json::from_str(s).map_err(|e| e.to_string())?;
+        let mut d: Document = match serde_json::from_str(s) {
+            Ok(d) => d,
+            Err(e) => {
+                // A file damaged by an older version (bad numbers saved as null): drop the shapes
+                // that can't be read and keep the rest.
+                let mut v: serde_json::Value = serde_json::from_str(s).map_err(|_| e.to_string())?;
+                scrub_nulls(&mut v);
+                serde_json::from_value(v).map_err(|_| e.to_string())?
+            }
+        };
         d.upgrade();
         Ok(d)
     }
@@ -576,6 +623,15 @@ impl Document {
     /// damaged one) must not hang the app, crash it, or post nonsense G-code.
     pub fn sanitize(&mut self) {
         let fin = |x: f64, lo: f64, hi: f64, default: f64| if x.is_finite() { x.clamp(lo, hi) } else { default };
+        // Sketches whose curves or constraints point at points that aren't there (a damaged or
+        // hand-made file) would crash the solver: keep the shape, drop the sketch.
+        for e in &mut self.entities {
+            if let Some(Prim::Sketch(sk)) = &e.prim
+                && !sk.indices_ok()
+            {
+                e.prim = None;
+            }
+        }
         self.sheet_count = self.sheet_count.clamp(1, 100);
         self.sheet.w = fin(self.sheet.w, 1.0, 100_000.0, 48.0 * 25.4);
         self.sheet.h = fin(self.sheet.h, 1.0, 100_000.0, 30.0 * 25.4);
@@ -584,19 +640,74 @@ impl Document {
             crate::cam::sanitize_operation(op);
         }
         // Shapes with impossible coordinates (NaN, infinity, light-years away) are dropped.
-        let ok = |c: &Contour| c.verts.iter().all(|v| v.p.x.is_finite() && v.p.y.is_finite() && v.b.is_finite() && v.p.x.abs() < 1e7 && v.p.y.abs() < 1e7);
+        let ok = contour_ok;
         for e in &mut self.entities {
             e.contours.retain(|c| ok(c));
         }
         self.entities.retain(|e| !e.contours.is_empty() || e.prim.is_some());
         // New ids must not collide with ones already in the file (a hand-edited or damaged file
         // can have next_id behind them).
+        // Ids beyond 2^53 can't round-trip through JSON numbers everywhere, and u64::MAX would wrap
+        // around to collide with real ids: renumber anything that big.
+        const BIG: Id = 1 << 52;
+        if self.entities.iter().any(|e| e.id >= BIG) || self.layers.iter().any(|l| l.id >= BIG) || self.groups.iter().any(|g| g.id >= BIG) {
+            self.renumber();
+        }
         let max_id = self.entities.iter().map(|e| e.id).chain(self.layers.iter().map(|l| l.id)).chain(self.groups.iter().map(|g| g.id)).max().unwrap_or(0);
-        self.next_id = self.next_id.max(max_id.saturating_add(1));
+        self.next_id = self.next_id.max(max_id + 1).min(BIG);
         if let Some(o) = &self.sheet.outline
             && !ok(o)
         {
             self.sheet.outline = None;
+        }
+    }
+}
+
+/// Every point a real number within reach (not NaN, infinity or light-years away).
+pub fn contour_ok(c: &Contour) -> bool {
+    c.verts.iter().all(|v| v.p.x.is_finite() && v.p.y.is_finite() && v.b.is_finite() && v.p.x.abs() < 1e7 && v.p.y.abs() < 1e7)
+}
+
+/// Drop what a damaged project file stored as null where a number belongs: contours with a null
+/// coordinate, sketches with one; sheet numbers fall back to defaults in `sanitize`.
+fn scrub_nulls(v: &mut serde_json::Value) {
+    use serde_json::Value;
+    fn has_null(v: &Value) -> bool {
+        match v {
+            Value::Null => true,
+            Value::Array(a) => a.iter().any(has_null),
+            Value::Object(o) => o.values().any(has_null),
+            _ => false,
+        }
+    }
+    if let Some(ents) = v.get_mut("entities").and_then(|e| e.as_array_mut()) {
+        for e in ents.iter_mut() {
+            if let Some(cs) = e.get_mut("contours").and_then(|c| c.as_array_mut()) {
+                cs.retain(|c| !c.get("verts").is_some_and(has_null));
+            }
+            if let Some(p) = e.get_mut("prim")
+                && has_null(p)
+            {
+                *p = Value::Null;
+            }
+            for k in ["start_hints", "lead_in"] {
+                if let Some(x) = e.get_mut(k)
+                    && has_null(x)
+                    && !x.is_null()
+                {
+                    *x = if k == "start_hints" { Value::Array(vec![]) } else { Value::Null };
+                }
+            }
+        }
+    }
+    if let Some(sheet) = v.get_mut("sheet").and_then(|s| s.as_object_mut()) {
+        for (k, default) in [("w", 48.0 * 25.4), ("h", 30.0 * 25.4), ("thickness", 1.5)] {
+            if sheet.get(k).is_some_and(|x| x.is_null()) {
+                sheet.insert(k.into(), Value::from(default));
+            }
+        }
+        if sheet.get("outline").is_some_and(has_null) {
+            sheet.insert("outline".into(), Value::Null);
         }
     }
 }
@@ -614,6 +725,40 @@ mod off_bed_tests {
     }
 
     use super::*;
+
+    #[test]
+    fn bad_numbers_never_make_a_file_unopenable() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        let good = d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(10.0, 10.0))], None);
+        // Added directly: NaN contours are refused.
+        let bad = d.add_entity(l, vec![Contour::polyline(&[v2(0.0, 0.0), v2(f64::NAN, 1.0)], false)], None);
+        assert!(d.entity(bad).unwrap().contours.is_empty());
+        // Smuggled in afterwards: the saved file still opens, without the bad shape.
+        d.entity_mut(good).unwrap().contours.push(Contour::polyline(&[v2(0.0, 0.0), v2(f64::INFINITY, 1.0)], false));
+        let back = Document::load_json(&d.save_json()).expect("opens");
+        assert_eq!(back.entity(good).unwrap().contours.len(), 1);
+        // A file an older version already wrote with null coordinates opens too.
+        let mut v: serde_json::Value = serde_json::from_str(&Document::default().save_json()).unwrap();
+        v["entities"] = serde_json::json!([{"id": 5, "layer": 1, "group": null, "contours": [{"verts": [{"p": {"x": null, "y": 0.0}, "b": 0.0}], "closed": false}], "prim": null}]);
+        v["sheet"]["thickness"] = serde_json::Value::Null;
+        let d = Document::load_json(&v.to_string()).expect("damaged file opens");
+        assert!((d.sheet.thickness - 1.5).abs() < 1e-9);
+        // Ids at the very top of the range are renumbered instead of wrapping around.
+        let mut d = Document::default();
+        let l = d.default_layer();
+        let a = d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(1.0, 1.0))], None);
+        d.entity_mut(a).unwrap().id = u64::MAX;
+        d.next_id = u64::MAX;
+        d.sanitize();
+        let b = d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(1.0, 1.0))], None);
+        let ids: Vec<Id> = d.entities.iter().map(|e| e.id).collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1]);
+        assert!(ids.iter().all(|&i| i < 1 << 52), "{ids:?} {b}");
+        let dl = d.default_layer();
+        assert_eq!(d.entities[0].layer, dl);
+    }
 
     #[test]
     fn parts_on_later_sheets_are_on_the_bed() {
