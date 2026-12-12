@@ -518,18 +518,22 @@ impl Document {
         self.entities.iter().fold(BBox::EMPTY, |b, e| b.union(&e.bbox()))
     }
     pub fn bbox_of(&self, ids: &[Id]) -> BBox {
-        self.entities.iter().filter(|e| ids.contains(&e.id)).fold(BBox::EMPTY, |b, e| b.union(&e.bbox()))
+        let set = IdSet::new(ids);
+        self.entities.iter().filter(|e| set.has(e.id)).fold(BBox::EMPTY, |b, e| b.union(&e.bbox()))
     }
     pub fn remove_entities(&mut self, ids: &[Id]) {
-        self.entities.retain(|e| !ids.contains(&e.id));
+        let set = IdSet::new(ids);
+        self.entities.retain(|e| !set.has(e.id));
     }
     pub fn transform_entities(&mut self, ids: &[Id], xf: &Xform, fonts: Option<&crate::text::FontLib>) {
-        for e in self.entities.iter_mut().filter(|e| ids.contains(&e.id)) {
+        let set = IdSet::new(ids);
+        for e in self.entities.iter_mut().filter(|e| set.has(e.id)) {
             e.transform(xf, fonts);
         }
     }
     pub fn duplicate(&mut self, ids: &[Id], offset: V2) -> Vec<Id> {
-        let src: Vec<Entity> = self.entities.iter().filter(|e| ids.contains(&e.id)).cloned().collect();
+        let set = IdSet::new(ids);
+        let src: Vec<Entity> = self.entities.iter().filter(|e| set.has(e.id)).cloned().collect();
         let mut out = vec![];
         let mut group_map: Vec<(Id, Id)> = vec![];
         for mut e in src {
@@ -667,6 +671,25 @@ impl Document {
             && !ok(o)
         {
             self.sheet.outline = None;
+        }
+    }
+}
+
+/// Fast "is this id in the list": a plain scan for a few ids, a hash set for many (a selection
+/// of thousands of halftone dots made every frame crawl).
+pub struct IdSet<'a> {
+    few: &'a [Id],
+    many: Option<std::collections::HashSet<Id>>,
+}
+
+impl<'a> IdSet<'a> {
+    pub fn new(ids: &'a [Id]) -> IdSet<'a> {
+        IdSet { few: ids, many: (ids.len() > 16).then(|| ids.iter().copied().collect()) }
+    }
+    pub fn has(&self, id: Id) -> bool {
+        match &self.many {
+            Some(m) => m.contains(&id),
+            None => self.few.contains(&id),
         }
     }
 }

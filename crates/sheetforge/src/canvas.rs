@@ -875,12 +875,13 @@ impl App {
         let problems = self.show_problems;
         let mut shapes: Vec<Shape> = Vec::with_capacity(self.doc.entities.len());
         let mut sel_shapes: Vec<Shape> = vec![];
+        let sel = sheetforge_core::doc::IdSet::new(&self.sel);
         for e in &self.doc.entities {
             let Some(layer) = self.doc.layer(e.layer) else { continue };
             if !layer.visible {
                 continue;
             }
-            let selected = self.sel.contains(&e.id);
+            let selected = sel.has(e.id);
             let bb = e.bbox();
             let xf = if selected { moving } else { None };
             if xf.is_none() && !bb.intersects(&vis) {

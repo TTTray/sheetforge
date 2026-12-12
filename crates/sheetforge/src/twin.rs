@@ -581,9 +581,13 @@ impl App {
         if icons::big_button(ui, if playing { Icon::Pause } else { Icon::Play }, if playing { "Pause" } else { "Play" }, playing, "Play / pause (Space)").clicked() {
             self.twin_toggle_play();
         }
-        if icons::big_button(ui, Icon::Undo, "Restart", false, "Back to the start (Home)").clicked() {
+        if icons::big_button(ui, Icon::Rotate, "Restart", false, "Back to the start (Home)").clicked() {
             self.twin.t = 0.0;
             self.twin.scroll_to_line = true;
+        }
+        // Watched it run and it looks right: save from here.
+        if icons::primary_button(ui, Icon::Save, "Save .nc", "Check the job and write the G-code file for your table").clicked() {
+            self.save_gcode_dialog();
         }
         ui.vertical(|ui| {
             ui.horizontal(|ui| {

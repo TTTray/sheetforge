@@ -442,7 +442,10 @@ impl PanelSnap {
             groups: app.doc.groups.clone(),
             underlay: app.doc.underlay.clone(),
             sheet_count: app.doc.sheet_count,
-            selected: app.doc.entities.iter().filter(|e| app.sel.contains(&e.id)).cloned().collect(),
+            selected: {
+                let sel = sheetforge_core::doc::IdSet::new(&app.sel);
+                app.doc.entities.iter().filter(|e| sel.has(e.id)).cloned().collect()
+            },
         }
     }
     fn changed(&self, app: &App) -> bool {
@@ -454,8 +457,12 @@ impl PanelSnap {
             || self.groups != app.doc.groups
             || self.underlay != app.doc.underlay
             || self.sheet_count != app.doc.sheet_count
-            || self.selected.iter().any(|e| app.doc.entity(e.id) != Some(e))
-            || app.doc.entities.iter().filter(|e| app.sel.contains(&e.id)).count() != self.selected.len()
+            || {
+                // Same selected shapes, unchanged: one pass with an id index, not one search each.
+                let sel = sheetforge_core::doc::IdSet::new(&app.sel);
+                let now: Vec<&sheetforge_core::doc::Entity> = app.doc.entities.iter().filter(|e| sel.has(e.id)).collect();
+                now.len() != self.selected.len() || now.iter().zip(&self.selected).any(|(a, b)| *a != b)
+            }
     }
     /// Rebuild the document as it was before this frame's edits.
     fn restore_into(self, mut doc: sheetforge_core::Document) -> sheetforge_core::Document {
@@ -665,7 +672,7 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.add_space(8.0);
     section_label(ui, "Getting started");
-    ui.label(RichText::new("1. Import a DXF/SVG/image or draw shapes\n2. Check the Operations tab (kerf, speed, leads)\n3. Cut (CAM) ▸ Simulate, then Save .nc\n4. Load the .nc in FireControl").color(theme::TEXT_DIM));
+    ui.label(RichText::new("1. Import a DXF/SVG/image, draw, or Make a part\n2. Pick the material and thickness above (it picks the cut chart)\n3. Cut (CAM) ▸ Nest, Check, Preview cut\n4. Save .nc and load it in FireControl\n5. Set the amps it says on your cutter; test on scrap").color(theme::TEXT_DIM));
 }
 
 /// Switch every cutting operation still on a stock cut-chart entry to the entry for the
@@ -1296,6 +1303,9 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
     });
     ui.add_space(6.0);
     section_label(ui, "Hole size groups");
+    if std::mem::take(&mut app.dialogs.scroll_to_groups) {
+        ui.scroll_to_cursor(Some(egui::Align::TOP));
+    }
     ui.label(RichText::new("Each hole uses the first group it fits (smallest limit first). Nothing is skipped silently: holes too small for full kerf comp are cut best-effort and listed.").small().color(theme::TEXT_DIM));
     {
         use sheetforge_core::cam::{HoleAction, HoleRule, SizeUnit};

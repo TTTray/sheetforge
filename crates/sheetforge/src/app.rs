@@ -191,6 +191,11 @@ struct Settings {
     show_rapids: Option<bool>,
     show_order: bool,
     last_op: Option<Operation>,
+    /// The sheet last worked on (so the remembered cut chart and the sheet agree next time).
+    #[serde(default)]
+    sheet_material: Option<String>,
+    #[serde(default)]
+    sheet_thickness: Option<f64>,
     #[serde(default)]
     inbox: Option<String>,
     #[serde(default)]
@@ -403,6 +408,12 @@ impl App {
             app.show_order = st.show_order;
             if let Some(op) = st.last_op {
                 app.doc.operations = vec![op];
+            }
+            if let Some(m) = st.sheet_material {
+                app.doc.sheet.material = m;
+            }
+            if let Some(t) = st.sheet_thickness.filter(|t| t.is_finite() && *t > 0.0 && *t < 500.0) {
+                app.doc.sheet.thickness = t;
             }
             app.inbox = if st.inbox_off { None } else { Some(st.inbox.map(PathBuf::from).unwrap_or_else(default_inbox)) };
             app.saved_doc = app.doc.clone();
@@ -883,7 +894,9 @@ impl App {
             Ok(imp) => {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let n = self.add_imported(imp, &name, true);
-                self.status(format!("Imported {n} shapes from {}", p.display()));
+                let bb = self.doc.bbox_of(&self.sel);
+                let u = self.doc.units;
+                self.status(format!("Imported {n} shapes from {} · {} × {} {}", p.display(), u.fmt(bb.w()), u.fmt(bb.h()), u.suffix()));
                 self.push_recent(p);
             }
             Err(e) => self.error(e),
@@ -892,6 +905,8 @@ impl App {
 
     /// Add imported contours as one group; returns the number of entities added.
     pub fn add_imported(&mut self, mut imp: Imported, name: &str, place: bool) -> usize {
+        // Traced pictures were sized in the trace window; drawings get the size check.
+        let traced = imp.image_mm.is_some();
         if imp.count() == 0 {
             self.error("Nothing to import (no geometry found)".into());
             return 0;
@@ -922,8 +937,37 @@ impl App {
         if bb.w() > self.doc.sheet.w || bb.h() > self.doc.sheet.h {
             self.dialogs.log.push(format!("{name}: {:.2} × {:.2} {} is bigger than the sheet", self.doc.units.from_mm(bb.w()), self.doc.units.from_mm(bb.h()), self.doc.units.suffix()));
         }
+        // A size that looks like the wrong units (no units in the file, bigger than the sheet,
+        // or smaller than a washer): ask, with a one-click fix.
+        let tiny = bb.w().max(bb.h()) < 0.25 * 25.4;
+        let huge = bb.w() > self.doc.sheet.w || bb.h() > self.doc.sheet.h;
+        if !bb.is_empty() && (imp.units_guessed || tiny || huge) && !traced {
+            self.dialogs.import_check = Some((self.sel.clone(), name.to_string(), imp.units_guessed));
+        }
         self.zoom_extents();
         n
+    }
+
+    /// Scale the shapes just imported by `k` (a units fix) and put them back on the sheet.
+    pub fn rescale_import(&mut self, ids: &[Id], k: f64) {
+        let bb = self.doc.bbox_of(ids);
+        if bb.is_empty() {
+            return;
+        }
+        self.checkpoint();
+        let xf = Xform::translate(-bb.min).then(&Xform::scale(k, k)).then(&Xform::translate(bb.min));
+        self.doc.transform_entities(ids, &xf, self.fonts.as_deref());
+        let nb = self.doc.bbox_of(ids);
+        // A free spot among the other shapes (not beside where these were a moment ago).
+        let mut others = self.doc.clone();
+        others.remove_entities(ids);
+        let at = sheetforge_core::api::placement_for(&others, nb.size());
+        self.doc.transform_entities(ids, &Xform::translate(at - nb.min), self.fonts.as_deref());
+        self.sel = ids.to_vec();
+        let nb = self.doc.bbox_of(ids);
+        let u = self.doc.units;
+        self.status(format!("Rescaled: now {} × {} {}", u.fmt(nb.w()), u.fmt(nb.h()), u.suffix()));
+        self.zoom_extents();
     }
 
     pub fn save(&mut self, save_as: bool) {
@@ -994,8 +1038,10 @@ impl App {
                     self.dialogs.generator_open = true;
                     self.ribbon = Ribbon::Make;
                 }
-                if icons::big_button(ui, Icon::Text, "Text / sign", false, "Click to place text").clicked() {
-                    self.set_tool(Tool::Text);
+                if icons::big_button(ui, Icon::Text, "Sign / name", false, "Make a name sign: text, border, bridges and mounting holes").clicked() {
+                    self.ensure_fonts();
+                    self.makers.sign_open = true;
+                    self.ribbon = Ribbon::Make;
                 }
                 if icons::big_button(ui, Icon::Open, "Open project", false, "Open a .sfg project").clicked() {
                     self.open_dialog();
@@ -1160,7 +1206,7 @@ impl App {
 
     /// Keep the leftover of sheet `k` in the remnant library.
     pub fn save_leftover(&mut self, k: usize, strip: bool) {
-        let kerf = self.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+        let kerf = self.main_cut_op().map(|o| o.tool.kerf).unwrap_or(1.5);
         let clearance = kerf + self.dialogs.nest_opts.spacing.max(0.125 * 25.4);
         match sheetforge_core::nest::leftover(&self.doc, k, clearance, strip) {
             Some((c, area)) => {
@@ -1873,6 +1919,16 @@ impl App {
             if icons::big_button(ui, Icon::Save, "Save", false, "Save project (Ctrl+S)").clicked() {
                 self.save(false);
             }
+            if !self.narrow(ui.ctx()) {
+                // The phone layout has these on its bottom bar.
+                let (nu, nr) = (self.undo.len(), self.redo.len());
+                if ui.add_enabled_ui(nu > 0, |ui| icons::big_button(ui, Icon::Undo, "Undo", false, &format!("Undo (Ctrl+Z) · {nu} step(s) back"))).inner.clicked() {
+                    self.do_undo();
+                }
+                if ui.add_enabled_ui(nr > 0, |ui| icons::big_button(ui, Icon::Redo, "Redo", false, "Redo (Ctrl+Y)")).inner.clicked() {
+                    self.do_redo();
+                }
+            }
             group_sep(ui);
             if self.ribbon == Ribbon::Simulate {
                 self.twin_ribbon(ui);
@@ -1987,14 +2043,24 @@ impl App {
                     });
                 }
                 Ribbon::Cam => {
-                    if icons::big_button(ui, Icon::Toolpath, "Toolpath", self.show_toolpath, "Show the cut paths").clicked() {
-                        self.show_toolpath = !self.show_toolpath;
+                    // In the order a job goes: settings, nest, check, watch it, save the file.
+                    if icons::big_button(ui, Icon::Sliders, "Cut settings", self.left_tab == LeftTab::Operations && self.show_left, "This job's cut settings: cut chart (amps, speed, kerf), leads, hole sizes").clicked() {
+                        self.left_tab = LeftTab::Operations;
+                        self.show_left = true;
+                        if self.selected_op.is_none_or(|i| i >= self.doc.operations.len()) {
+                            self.selected_op = if self.doc.operations.is_empty() { None } else { Some(0) };
+                        }
                     }
-                    if icons::big_button(ui, Icon::Fit, "Metal", self.show_metal, "Preview the finished part as solid metal").clicked() {
-                        self.show_metal = !self.show_metal;
+                    if icons::big_button(ui, Icon::Nest, "Nest", self.dialogs.nest_open, "Fit the parts (and copies) onto the sheet").clicked() {
+                        self.dialogs.nest_open = true;
+                    }
+                    if icons::big_button(ui, Icon::Check, "Check", self.dialogs.check_open, "Look for problems: parts off the sheet, wrong cut chart, open paths, duplicates…").clicked() {
+                        self.dialogs.check_open = true;
+                        self.dialogs.check_results = crate::dialogs::design_check(self);
+                        self.dialogs.check_gen = self.tp_gen;
                     }
                     let playing = self.sim.active && self.sim.playing;
-                    if icons::big_button(ui, if playing { Icon::Pause } else { Icon::Play }, "Simulate", self.sim.active, "Simulate the cut (Space)").clicked() {
+                    if icons::big_button(ui, if playing { Icon::Pause } else { Icon::Play }, "Preview cut", self.sim.active, "Watch the torch run the job on the drawing (Space). The 3D machine is on the Simulate tab.").clicked() {
                         if !self.sim.active {
                             self.sim.active = true;
                             self.sim.t = 0.0;
@@ -2004,18 +2070,16 @@ impl App {
                             self.sim.playing = !self.sim.playing;
                         }
                     }
-                    if icons::big_button(ui, Icon::Gcode, "G-code", self.dialogs.gcode_open, "Post-process and preview G-code (Ctrl+G)").clicked() {
-                        match self.post_gcode() {
-                            Ok(g) => {
-                                self.dialogs.gcode_text = g;
-                                self.dialogs.gcode_open = true;
-                                self.dialogs.gcode_external = false;
-                            }
-                            Err(e) => self.error(e),
-                        }
-                    }
-                    if icons::big_button(ui, Icon::Save, "Save .nc", false, "Write the G-code file for your table").clicked() {
+                    // The one that makes the file: stands out.
+                    if icons::primary_button(ui, Icon::Save, "Save .nc", "Check the job and write the G-code file for your table").clicked() {
                         self.save_gcode_dialog();
+                    }
+                    group_sep(ui);
+                    if icons::big_button(ui, Icon::Toolpath, "Show path", self.show_toolpath, "Show the cut paths, leads and pierces").clicked() {
+                        self.show_toolpath = !self.show_toolpath;
+                    }
+                    if icons::big_button(ui, Icon::Fit, "Metal", self.show_metal, "Preview the finished part as solid metal").clicked() {
+                        self.show_metal = !self.show_metal;
                     }
                     if icons::big_button(ui, Icon::Circle, "Holes", self.show_holes, "Hole preview: rings every small hole with its size and how it will be cut (pilot, mark, slow cut…)").clicked() {
                         self.show_holes = !self.show_holes;
@@ -2029,23 +2093,24 @@ impl App {
                         self.set_tool(if self.tool == Tool::StartPoint { Tool::Select } else { Tool::StartPoint });
                         self.show_toolpath = true;
                     }
-                    group_sep(ui);
-                    if icons::big_button(ui, Icon::Nest, "Nest", self.dialogs.nest_open, "Nest parts on the sheet").clicked() {
-                        self.dialogs.nest_open = true;
+                    if icons::big_button(ui, Icon::Gcode, "G-code", self.dialogs.gcode_open, "Show the G-code program (Ctrl+G)").clicked() {
+                        match self.post_gcode() {
+                            Ok(g) => {
+                                self.dialogs.gcode_text = g;
+                                self.dialogs.gcode_open = true;
+                                self.dialogs.gcode_external = false;
+                            }
+                            Err(e) => self.error(e),
+                        }
                     }
-                    if icons::big_button(ui, Icon::Check, "Check", self.dialogs.check_open, "Design check: open paths, tiny holes, duplicates").clicked() {
-                        self.dialogs.check_open = true;
-                        self.dialogs.check_results = crate::dialogs::design_check(self);
-                        self.dialogs.check_gen = self.tp_gen;
-                    }
                     group_sep(ui);
-                    if icons::big_button(ui, Icon::Machine, "Machine", self.dialogs.machine_open, "Machine profiles").clicked() {
+                    if icons::big_button(ui, Icon::Machine, "Machine", self.dialogs.machine_open, "Your table: size, Z/THC, post, probing").clicked() {
                         self.dialogs.machine_open = true;
                     }
-                    if icons::big_button(ui, Icon::Gcode, "Posts", self.dialogs.post_open, "Edit post-processors").clicked() {
+                    if icons::big_button(ui, Icon::Gcode, "Posts", self.dialogs.post_open, "Edit post-processors (advanced)").clicked() {
                         self.dialogs.post_open = true;
                     }
-                    if icons::big_button(ui, Icon::Gear, "Cut chart", self.dialogs.tools_open, "Tool / cut chart library").clicked() {
+                    if icons::big_button(ui, Icon::Gear, "Cut charts", self.dialogs.tools_open, "Your library of cut chart entries (amps, speed, kerf per material and thickness)").clicked() {
                         self.dialogs.tools_open = true;
                     }
                     if icons::big_button(ui, Icon::Measure, "Kerf wizard", self.dialogs.kerf_open, "Measure a test cut and dial in your real kerf").clicked() {
@@ -2062,16 +2127,16 @@ impl App {
                     }
                     group_sep(ui);
                     if icons::big_button(ui, Icon::Text, "Sign", self.makers.sign_open, "Sign maker: one or two lines of text, cut out of a plate or as connected letters, with a border and mounting holes").clicked() {
-                        self.makers.sign_open = true;
+                        self.makers.one_open(|m| &mut m.sign_open);
                     }
                     if icons::big_button(ui, Icon::Circle, "Monogram", self.makers.mono_open, "Monogram maker: a big initial in a ring with a name banner").clicked() {
-                        self.makers.mono_open = true;
+                        self.makers.one_open(|m| &mut m.mono_open);
                     }
                     if icons::big_button(ui, Icon::Offset, "Stack", self.makers.stack_open, "Stacked layers: turn the selected art into 2-3 layers that bolt together with spacers").clicked() {
-                        self.makers.stack_open = true;
+                        self.makers.one_open(|m| &mut m.stack_open);
                     }
                     if icons::big_button(ui, Icon::Arc, "Text on curve", self.makers.path_open, "Put text along the selected line, arc, circle or outline").clicked() {
-                        self.makers.path_open = true;
+                        self.makers.one_open(|m| &mut m.path_open);
                     }
                     group_sep(ui);
                     let gens = [
@@ -2188,7 +2253,20 @@ impl App {
                 if !tp.warnings.is_empty() {
                     ui.label(RichText::new(format!("⚠ {}", tp.warnings.len())).color(theme::WARN)).on_hover_text(tp.warnings.join("\n"));
                 }
-                if !tp.adjusted.is_empty() && ui.add(egui::Button::new(RichText::new(format!("⚑ {} adjusted", tp.adjusted.len())).color(theme::WARN)).small()).on_hover_text("Details too small for a normal cut — click for the list").clicked() {
+                // Say what kind of change it is when there's only one kind.
+                let chip = {
+                    use sheetforge_core::cam::AdjustKind as K;
+                    let n = tp.adjusted.len();
+                    let one = |k: fn(&K) -> bool| tp.adjusted.iter().all(|a| k(&a.kind));
+                    if one(|k| matches!(k, K::Undersize)) {
+                        format!("⚑ {n} pilot hole{}", if n == 1 { "" } else { "s" })
+                    } else if one(|k| matches!(k, K::Marked)) {
+                        format!("⚑ {n} drill mark{}", if n == 1 { "" } else { "s" })
+                    } else {
+                        format!("⚑ {n} small detail{} adjusted", if n == 1 { "" } else { "s" })
+                    }
+                };
+                if !tp.adjusted.is_empty() && ui.add(egui::Button::new(RichText::new(chip).color(theme::WARN)).small()).on_hover_text("Details too small for a normal cut — click for the list").clicked() {
                     self.dialogs.adjust_open = true;
                 }
             }
@@ -2490,8 +2568,19 @@ pub fn len_edit(ui: &mut egui::Ui, label: &str, mm: &mut f64, u: Units) -> egui:
     }
     let mut v = u.from_mm(*mm);
     let speed = if u == Units::Inch { 0.005 } else { 0.1 };
-    let r = ui.add(egui::DragValue::new(&mut v).speed(speed).max_decimals(u.decimals()).suffix(format!(" {}", u.suffix())));
-    if r.changed() {
+    // Typed values can be fractions or carry their own units: 3/8, 1-1/2", 6mm, 0.25in.
+    let scale = u.scale();
+    let r = ui.add(
+        egui::DragValue::new(&mut v)
+            .speed(speed)
+            .max_decimals(u.decimals())
+            .suffix(format!(" {}", u.suffix()))
+            .custom_parser(move |t| {
+                let t = t.trim().trim_end_matches(" in").trim_end_matches(" mm");
+                sheetforge_core::sketch::parse_length(t, scale).map(|mm| mm / scale)
+            }),
+    );
+    if r.changed() && v.is_finite() {
         *mm = u.to_mm(v);
     }
     r
@@ -2537,6 +2626,8 @@ impl eframe::App for App {
             show_rapids: Some(self.show_rapids),
             show_order: self.show_order,
             last_op: self.main_cut_op(),
+            sheet_material: Some(self.doc.sheet.material.clone()),
+            sheet_thickness: Some(self.doc.sheet.thickness),
             inbox: self.inbox.as_ref().map(|p| p.display().to_string()),
             inbox_off: self.inbox.is_none(),
         };
@@ -2626,7 +2717,9 @@ impl eframe::App for App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title()));
         self.shortcuts(&ctx);
         self.handle_drops(&ctx);
-        if self.show_toolpath || self.sim.active {
+        // The toolpath also feeds the status bar, the job summary and the hole preview: keep it
+        // current even when it isn't drawn (not mid-drag, where it would rebuild every frame).
+        if self.show_toolpath || self.sim.active || self.show_holes || !ctx.input(|i| i.pointer.any_down()) {
             self.refresh_toolpath();
         }
 

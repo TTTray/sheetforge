@@ -152,6 +152,8 @@ pub struct Dialogs {
     pub kerf_meas_hole: f64,
     pub kerf_used: f64,
     pub gcode_gen: u64,
+    /// What the shown program was posted from: (toolpath generation, machine, post).
+    pub gcode_key: Option<(u64, sheetforge_core::library::Machine, Option<sheetforge_core::post::Post>)>,
     pub plate_open: bool,
     pub plate_dist: f64,
     pub plate_layer: bool,
@@ -162,6 +164,10 @@ pub struct Dialogs {
     pub script_msg: String,
     pub script_replace: bool,
     pub script_last_group: Option<Id>,
+    /// Just imported: (shapes, file name, units were guessed) — "is this the right size?".
+    pub import_check: Option<(Vec<Id>, String, bool)>,
+    /// "Edit hole groups" was pressed: scroll the operation editor to them once.
+    pub scroll_to_groups: bool,
     /// An opened project uses a different machine than the one that was selected (that one).
     pub machine_notice: Option<String>,
     pub adjust_open: bool,
@@ -225,6 +231,7 @@ impl Default for Dialogs {
             kerf_meas_hole: 12.7,
             kerf_used: 0.0,
             gcode_gen: 0,
+            gcode_key: None,
             plate_open: false,
             plate_dist: 0.375 * 25.4,
             plate_layer: true,
@@ -236,6 +243,8 @@ impl Default for Dialogs {
             script_replace: true,
             script_last_group: None,
             machine_notice: None,
+            import_check: None,
+            scroll_to_groups: false,
             gen_cache: None,
             adjust_open: false,
             adjust_ack: vec![],
@@ -283,10 +292,14 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
 /// "Some cuts were adjusted" popup: lists every detail that couldn't get a normal cut.
 fn adjust_window(app: &mut App, ctx: &egui::Context) {
     let Some(tp) = &app.toolpath else { return };
-    let key: Vec<(Id, String)> = tp.adjusted.iter().map(|a| (a.entity, format!("{:?}", a.kind))).collect();
-    // Not while sketching: it would pop up on every stroke. It shows once the sketch is finished.
-    // On a small screen the list doesn't pop up by itself (the ⚑ badge in the status bar opens it).
-    if !key.is_empty() && key != app.dialogs.adjust_ack && !app.dialogs.adjust_open && app.show_toolpath && app.sketch_edit.is_none() && app.ribbon != crate::app::Ribbon::Simulate && !app.narrow(ctx) {
+    // What kinds of change happened (not how many): drawing one more hole of a kind that was
+    // already explained doesn't pop the list up again.
+    let mut key: Vec<(Id, String)> = tp.adjusted.iter().map(|a| (0, format!("{:?}|{}", a.kind, a.group))).collect();
+    key.sort();
+    key.dedup();
+    // It opens by itself only on the Cut (CAM) tab, where cutting is being set up; everywhere
+    // else the ⚑ button in the status bar opens it. Never while sketching or on a small screen.
+    if !key.is_empty() && key != app.dialogs.adjust_ack && !app.dialogs.adjust_open && app.ribbon == crate::app::Ribbon::Cam && app.sketch_edit.is_none() && !app.narrow(ctx) {
         app.dialogs.adjust_open = true;
     }
     if !app.dialogs.adjust_open || app.ribbon == crate::app::Ribbon::Simulate {
@@ -295,58 +308,89 @@ fn adjust_window(app: &mut App, ctx: &egui::Context) {
     let u = app.doc.units;
     let adjusted = tp.adjusted.clone();
     let groups = tp.groups.clone();
+    let holes = tp.holes.clone();
     let mut select: Option<Vec<Id>> = None;
+    let mut full_size: Option<String> = None;
+    let mut edit_groups = false;
     let mut close = false;
-    egui::Window::new("Some cuts were adjusted").collapsible(false).default_width(420.0).anchor(egui::Align2::RIGHT_TOP, [-310.0, 140.0]).show(ctx, |ui| {
+    let left = if app.show_left && !app.narrow(ctx) { 290.0 } else { 10.0 };
+    egui::Window::new("Some cuts were adjusted").collapsible(true).default_width(440.0).anchor(egui::Align2::LEFT_BOTTOM, [left, -40.0]).show(ctx, |ui| {
         if adjusted.is_empty() {
             ui.label("Every hole now gets a normal cut.");
         } else {
-            ui.label(RichText::new(format!("{} detail(s) were too small for a normal cut. They're ringed in pink on the drawing.", adjusted.len())).strong());
+            ui.label(RichText::new(format!("{} small detail(s) can't get a normal cut. They're boxed in pink on the drawing.", adjusted.len())).strong());
         }
         // Group by what happened.
-        let mut kinds: Vec<(String, Vec<Id>, f64, f64)> = vec![];
+        let mut kinds: Vec<(String, String, Vec<Id>, f64, f64, Option<f64>)> = vec![];
         for a in &adjusted {
-            let k = format!("{}{}", a.kind.describe(), if a.group.is_empty() { String::new() } else { format!(" · {}", a.group) });
-            match kinds.iter_mut().find(|x| x.0 == k) {
+            let what = match a.kind {
+                sheetforge_core::cam::AdjustKind::Undersize => "cut as a smaller pilot hole: drill or ream to size".to_string(),
+                _ => a.kind.describe(),
+            };
+            let cut_d = holes.iter().find(|h| h.entity == a.entity).and_then(|h| h.cut_d);
+            match kinds.iter_mut().find(|x| x.0 == what && x.1 == a.group) {
                 Some(x) => {
-                    x.1.push(a.entity);
-                    x.2 = x.2.min(a.size);
-                    x.3 = x.3.max(a.size);
+                    x.2.push(a.entity);
+                    x.3 = x.3.min(a.size);
+                    x.4 = x.4.max(a.size);
                 }
-                None => kinds.push((k, vec![a.entity], a.size, a.size)),
+                None => kinds.push((what, a.group.clone(), vec![a.entity], a.size, a.size, cut_d)),
             }
         }
-        for (k, ids, lo, hi) in &kinds {
+        for (what, group, ids, lo, hi, cut_d) in &kinds {
             ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(format!("{} ×", ids.len())).strong().color(theme::WARN));
-                ui.label(k);
-                ui.label(RichText::new(format!("({}–{} {})", u.fmt(*lo), u.fmt(*hi), u.suffix())).small().color(theme::TEXT_DIM));
-                if ui.small_button("Select").clicked() {
+                let size = if (hi - lo).abs() < 1e-6 { format!("Ø{} {}", u.fmt(*lo), u.suffix()) } else { format!("{}–{} {}", u.fmt(*lo), u.fmt(*hi), u.suffix()) };
+                ui.label(RichText::new(format!("{} × {size}", ids.len())).strong().color(theme::WARN));
+                ui.label(match cut_d {
+                    Some(d) => format!("→ Ø{} {} pilot, drill or ream to size", u.fmt(*d), u.suffix()),
+                    None => format!("→ {what}"),
+                });
+                if ui.small_button("Show").on_hover_text("Select them on the drawing").clicked() {
                     select = Some(ids.clone());
+                }
+                if !group.is_empty() && ui.small_button("Cut full size instead").on_hover_text(format!("Turn off the \"{group}\" group: these get a normal cut (plasma holes that small may come out rough or undersize)")).clicked() {
+                    full_size = Some(group.clone());
                 }
             });
         }
         if !groups.is_empty() {
-            ui.separator();
-            ui.label(RichText::new("HOLE GROUPS USED").small().strong().color(theme::TEXT_DIM));
-            for (name, action, feed, n) in &groups {
-                ui.label(format!("{name}: {n} hole(s) — {}{}", action.label(), if matches!(action, sheetforge_core::cam::HoleAction::Mark | sheetforge_core::cam::HoleAction::Skip) { String::new() } else { format!(", {feed:.0}% feed") }));
-            }
+            egui::CollapsingHeader::new(RichText::new("Hole size groups used").small()).show(ui, |ui| {
+                for (name, action, feed, n) in &groups {
+                    ui.label(RichText::new(format!("{name}: {n} hole(s) — {}{}", action.label(), if matches!(action, sheetforge_core::cam::HoleAction::Mark | sheetforge_core::cam::HoleAction::Skip) { String::new() } else { format!(", {feed:.0}% feed") })).small());
+                }
+            });
         }
-        ui.label(RichText::new("Change how each size is handled in Operations ▸ Hole size groups.").small().color(theme::TEXT_DIM));
         ui.horizontal(|ui| {
             if ui.button("OK").clicked() {
                 close = true;
             }
-            if ui.button("Edit groups").clicked() {
-                app.left_tab = crate::app::LeftTab::Operations;
-                app.selected_op = Some(0);
+            if ui.button("Edit hole groups").on_hover_text("Choose how each size of hole is cut (Operations tab)").clicked() {
+                edit_groups = true;
                 close = true;
             }
         });
     });
     if let Some(ids) = select {
         app.sel = ids;
+    }
+    if let Some(g) = full_size {
+        app.checkpoint();
+        let mut n = 0;
+        for op in &mut app.doc.operations {
+            for r in op.hole_rules.iter_mut().filter(|r| r.name == g) {
+                r.enabled = false;
+                n += 1;
+            }
+        }
+        if n > 0 {
+            app.status(format!("\"{g}\" turned off: those holes get a normal cut (Undo to bring it back)"));
+        }
+    }
+    if edit_groups {
+        app.left_tab = crate::app::LeftTab::Operations;
+        app.show_left = true;
+        app.selected_op = adjusted.first().map(|a| a.op).or(Some(0));
+        app.dialogs.scroll_to_groups = true;
     }
     if close {
         app.dialogs.adjust_open = false;
@@ -464,6 +508,9 @@ fn script_window(app: &mut App, ctx: &egui::Context) {
 fn pattern_window(app: &mut App, ctx: &egui::Context) {
     use generators::PatternKind;
     let mut open = app.dialogs.pattern_open;
+    if !open {
+        return;
+    }
     let u = app.doc.units;
     // The boundary: largest closed loop in the selection; holes: other loops inside it.
     let boundary = app
@@ -657,11 +704,19 @@ fn kerf_window(app: &mut App, ctx: &egui::Context) {
 }
 
 fn gcode_window(app: &mut App, ctx: &egui::Context) {
-    // Keep the posted program in sync with the drawing.
-    if app.dialogs.gcode_open && !app.dialogs.gcode_external && app.dialogs.gcode_gen != app.tp_gen {
-        app.dialogs.gcode_gen = app.tp_gen;
-        if let Ok(g) = app.post_gcode() {
-            app.dialogs.gcode_text = g;
+    // Keep the posted program in sync with the drawing, the machine and its post (safe Z,
+    // probing, an edited template all change the program without changing the toolpath).
+    if app.dialogs.gcode_open && !app.dialogs.gcode_external {
+        app.refresh_toolpath();
+        let m = app.machine();
+        let key = (app.tp_gen, m.clone(), app.post_for(&m).cloned());
+        if app.dialogs.gcode_key.as_ref() != Some(&key) || app.dialogs.gcode_gen == 0 {
+            app.dialogs.gcode_gen = app.tp_gen.max(1);
+            app.dialogs.gcode_text = match app.post_gcode() {
+                Ok(g) => g,
+                Err(e) => format!("(no program: {e})"),
+            };
+            app.dialogs.gcode_key = Some(key);
         }
     }
     let mut open = app.dialogs.gcode_open;
@@ -1099,9 +1154,25 @@ fn nest_window(app: &mut App, ctx: &egui::Context) {
     let mut open = app.dialogs.nest_open;
     let u = app.doc.units;
     egui::Window::new("Nest parts").open(&mut open).default_width(300.0).show(ctx, |ui| {
+        // What to nest and how many, first.
+        let what = if app.sel.is_empty() { "everything on the drawing".to_string() } else { format!("the {} selected shape(s)", app.sel.len()) };
+        ui.label(RichText::new(format!("Nests {what}. Each outline and everything inside it moves as one part.")).small().color(theme::TEXT_DIM));
+        egui::Grid::new("nestqty").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            ui.label("How many").on_hover_text("Total copies of the selection, including the one you drew");
+            ui.horizontal(|ui| {
+                ui.add_enabled(!app.dialogs.nest_fill, egui::DragValue::new(&mut app.dialogs.nest_copies).range(1..=500).suffix(" in total"));
+                ui.checkbox(&mut app.dialogs.nest_fill, "As many as fit");
+            });
+            ui.end_row();
+            ui.label("Sheets");
+            ui.add_enabled(!app.dialogs.nest_fill, egui::DragValue::new(&mut app.dialogs.nest_sheets).range(1..=50).prefix("up to ")).on_hover_text("What doesn't fit goes onto the next sheet. Each sheet gets its own G-code file.");
+            ui.end_row();
+        });
+        ui.add_space(4.0);
         let o = &mut app.dialogs.nest_opts;
+        egui::CollapsingHeader::new("Spacing, rotation, accuracy").default_open(false).show(ui, |ui| {
         egui::Grid::new("nest").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
-            ui.label("Part spacing");
+            ui.label("Part spacing").on_hover_text("Metal left between parts (on top of the kerf)");
             len_edit(ui, "", &mut o.spacing, u);
             ui.end_row();
             ui.label("Sheet margin");
@@ -1138,20 +1209,19 @@ fn nest_window(app: &mut App, ctx: &egui::Context) {
             ui.label("Effort");
             ui.checkbox(&mut o.thorough, "Try several part orders, keep the best");
             ui.end_row();
-            ui.label("Quantity");
-            ui.horizontal(|ui| {
-                ui.add_enabled(!app.dialogs.nest_fill, egui::DragValue::new(&mut app.dialogs.nest_copies).range(1..=500).suffix(" ×"));
-                ui.checkbox(&mut app.dialogs.nest_fill, "Fill the sheet");
-            });
-            ui.end_row();
-            ui.label("Sheets");
-            ui.add_enabled(!app.dialogs.nest_fill, egui::DragValue::new(&mut app.dialogs.nest_sheets).range(1..=50).prefix("up to ")).on_hover_text("What doesn't fit goes onto the next sheet. Each sheet gets its own G-code file.");
-            ui.end_row();
         });
-        ui.label(RichText::new("Nests the selection (or everything if nothing is selected). Each outer outline plus everything inside it moves as one part. Shapes you didn't select stay put and are nested around.").small().color(theme::TEXT_DIM));
-        if ui.add(egui::Button::new(RichText::new("Nest now").strong())).clicked() {
+        ui.label(RichText::new("Shapes you didn't select stay put and are nested around.").small().color(theme::TEXT_DIM));
+        });
+        let label = if app.dialogs.nest_fill {
+            "Fill the sheet".to_string()
+        } else if app.dialogs.nest_copies > 1 {
+            format!("Nest {} copies", app.dialogs.nest_copies)
+        } else {
+            "Nest now".to_string()
+        };
+        if ui.add(egui::Button::new(RichText::new(label).strong())).clicked() {
             let ids: Vec<Id> = if app.sel.is_empty() { app.doc.entities.iter().map(|e| e.id).collect() } else { app.sel.clone() };
-            let kerf = app.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+            let kerf = app.main_cut_op().map(|o| o.tool.kerf).unwrap_or(1.5);
             let t = web_time::Instant::now();
             app.checkpoint();
             let opts = app.dialogs.nest_opts;
@@ -1172,23 +1242,29 @@ fn nest_window(app: &mut App, ctx: &egui::Context) {
                     (r, ids.clone())
                 };
                 app.sel = all;
-                app.dialogs.nest_report = format!(
-                    "Placed {} part(s), {} didn't fit · {:.0}% of sheet used · {:.2}s",
-                    res.placed.len(),
-                    res.unplaced.len(),
-                    res.utilisation * 100.0,
-                    t.elapsed().as_secs_f64()
-                );
+                app.dialogs.nest_report = if res.unplaced.is_empty() {
+                    format!("Placed {} part(s) · {:.0}% of the sheet used · {:.2}s", res.placed.len(), res.utilisation * 100.0, t.elapsed().as_secs_f64())
+                } else {
+                    format!(
+                        "Placed {} part(s) · {:.0}% of the sheet used. {} didn't fit: they're below the sheet and selected. Delete them, or add a sheet and nest again (they can't be cut where they are).",
+                        res.placed.len(),
+                        res.utilisation * 100.0,
+                        res.unplaced.len()
+                    )
+                };
                 if !res.unplaced.is_empty() {
                     app.sel = res.unplaced.concat();
                 }
             }
+            // The copies exist now: pressing Nest again re-nests them, it doesn't multiply them.
+            app.dialogs.nest_copies = 1;
+            app.dialogs.nest_fill = false;
             let s = app.dialogs.nest_report.clone();
             app.status(s);
             app.zoom_extents();
         }
         if !app.dialogs.nest_report.is_empty() {
-            ui.label(&app.dialogs.nest_report);
+            ui.add(egui::Label::new(&app.dialogs.nest_report).wrap());
         }
         ui.separator();
         ui.label(RichText::new("Keep leftover").strong());
@@ -1711,6 +1787,7 @@ fn tools_window(app: &mut App, ctx: &egui::Context) {
 }
 
 fn array_window(app: &mut App, ctx: &egui::Context) {
+    let main_kerf = app.main_cut_op().map(|o| o.tool.kerf).unwrap_or(1.5);
     let mut open = app.dialogs.array_open;
     let u = app.doc.units;
     let mut apply = false;
@@ -1755,7 +1832,7 @@ fn array_window(app: &mut App, ctx: &egui::Context) {
             }
         });
         if d.array_kind == ArrayKind::Grid {
-            let kerf = app.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+            let kerf = main_kerf;
             if ui
                 .small_button("Common-line (gap = kerf)")
                 .on_hover_text("Butt the parts together one kerf apart and turn on common-line cutting, so each shared edge is cut once")
@@ -2049,6 +2126,53 @@ fn misc_windows(app: &mut App, ctx: &egui::Context) {
         ui.label(RichText::new("Always test new programs on scrap first.").color(theme::WARN));
     });
     app.dialogs.about_open = open;
+
+    // Just imported something whose size looks off: one click fixes the units.
+    if let Some((ids, name, guessed)) = app.dialogs.import_check.clone() {
+        let u = app.doc.units;
+        let bb = app.doc.bbox_of(&ids);
+        let mut close = bb.is_empty();
+        let mut scale: Option<f64> = None;
+        egui::Window::new("Is this the right size?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 120.0]).show(ctx, |ui| {
+            ui.label(RichText::new(format!("{name} came in at {} × {} {}.", u.fmt(bb.w()), u.fmt(bb.h()), u.suffix())).strong());
+            if guessed {
+                ui.label("The file doesn't say what units it was drawn in, so this is a guess.");
+            } else if bb.w() > app.doc.sheet.w || bb.h() > app.doc.sheet.h {
+                ui.label("That's bigger than your sheet.");
+            } else {
+                ui.label("That's very small.");
+            }
+            ui.add_space(4.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui.button(RichText::new("Size is right").strong()).clicked() {
+                    close = true;
+                }
+                // Only the fix that changes something: a guess was made in the drawing's units,
+                // so offer the other one; otherwise shrink what's huge, grow what's tiny.
+                let huge = bb.w() > app.doc.sheet.w || bb.h() > app.doc.sheet.h;
+                let shrink = if guessed { u == Units::Inch } else { huge };
+                if shrink {
+                    let mm = bb.size() * (1.0 / 25.4);
+                    if ui.button(format!("It was drawn in mm: make it {} × {} {}", u.fmt(mm.x), u.fmt(mm.y), u.suffix())).clicked() {
+                        scale = Some(1.0 / 25.4);
+                    }
+                } else {
+                    let inch = bb.size() * 25.4;
+                    if ui.button(format!("It was drawn in inches: make it {} × {} {}", u.fmt(inch.x), u.fmt(inch.y), u.suffix())).clicked() {
+                        scale = Some(25.4);
+                    }
+                }
+            });
+            ui.label(RichText::new("Not sure? Measure one hole or edge you know with Measure (Draw tab).").small().color(theme::TEXT_DIM));
+        });
+        if let Some(k) = scale {
+            app.rescale_import(&ids, k);
+            close = true;
+        }
+        if close {
+            app.dialogs.import_check = None;
+        }
+    }
 
     // An opened project was set up for another machine: say so, offer to switch back.
     if let Some(mine) = app.dialogs.machine_notice.clone() {

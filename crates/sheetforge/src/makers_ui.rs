@@ -31,6 +31,38 @@ pub struct MakersState {
     stack_preview: Option<Result<makers::Stack, String>>,
 }
 
+impl MakersState {
+    /// Open one maker window and close the others: they're big and would pile up.
+    pub fn one_open(&mut self, which: impl FnOnce(&mut MakersState) -> &mut bool) {
+        self.sign_open = false;
+        self.mono_open = false;
+        self.stack_open = false;
+        self.path_open = false;
+        *which(self) = true;
+    }
+}
+
+/// "18.00 × 6.00 in — fits your 48 × 30 sheet": the finished size in plain words.
+pub fn fit_line(ui: &mut egui::Ui, cs: &[Contour], sheet_w: f64, sheet_h: f64, u: sheetforge_core::Units) {
+    let bb = cs.iter().fold(BBox::EMPTY, |a, c| a.union(&c.bbox()));
+    if bb.is_empty() {
+        return;
+    }
+    let (w, h) = (bb.w(), bb.h());
+    let fits = (w <= sheet_w && h <= sheet_h) || (h <= sheet_w && w <= sheet_h);
+    let size = format!("{} × {} {}", u.fmt(w), u.fmt(h), u.suffix());
+    let short = |v: f64| {
+        let t = u.fmt(v);
+        if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.').to_string() } else { t }
+    };
+    let sheet = format!("{} × {}", short(sheet_w), short(sheet_h));
+    if fits {
+        ui.label(RichText::new(format!("{size} — fits your {sheet} sheet ✓")).color(theme::OK));
+    } else {
+        ui.label(RichText::new(format!("{size} — bigger than your {sheet} sheet: make it smaller or use a bigger sheet")).color(theme::WARN));
+    }
+}
+
 /// A good default font: a real bold sans if the system has one.
 fn default_family(app: &App) -> String {
     let Some(f) = &app.fonts else { return "Sans".into() };
@@ -134,9 +166,7 @@ fn draw_metal_preview(p: &egui::Painter, rect: Rect, layers: &[(&[Contour], Colo
             }
         }
     }
-    // Size label.
-    let u = sheetforge_core::Units::Inch;
-    p.text(rect.right_bottom() + vec2(-8.0, -6.0), egui::Align2::RIGHT_BOTTOM, format!("{} × {} in", u.fmt(bb.w()), u.fmt(bb.h())), egui::FontId::proportional(11.0), Color32::from_rgb(90, 96, 106));
+    let _ = bb;
 }
 
 impl App {
@@ -168,6 +198,7 @@ impl App {
         let u = self.doc.units;
         let mut open = true;
         let mut place = false;
+        let (sheet_w, sheet_h) = (self.doc.sheet.w, self.doc.sheet.h);
         let fonts = self.fonts.clone();
         egui::Window::new("Sign maker").open(&mut open).default_width(640.0).show(ctx, |ui| {
             let o = self.makers.sign.as_mut().unwrap();
@@ -197,8 +228,8 @@ impl App {
                         ui.end_row();
                         ui.label("Style");
                         ui.horizontal(|ui| {
-                            ui.selectable_value(&mut o.style, SignStyle::CutOut, "Cut out").on_hover_text("Letters cut out of a plate (letter centres held by bridges)");
-                            ui.selectable_value(&mut o.style, SignStyle::Connected, "Letters").on_hover_text("The letters are the sign, joined by rails");
+                            ui.selectable_value(&mut o.style, SignStyle::CutOut, "Cut out of a plate").on_hover_text("Letters cut out of a plate (letter centres held by bridges)");
+                            ui.selectable_value(&mut o.style, SignStyle::Connected, "Letters only").on_hover_text("The letters are the sign, joined by rails");
                         });
                         ui.end_row();
                         ui.label("Border");
@@ -211,7 +242,7 @@ impl App {
                         ui.label("Margin");
                         len_edit(ui, "", &mut o.margin, u);
                         ui.end_row();
-                        ui.label("Rails / bridges");
+                        ui.label("Bridge width").on_hover_text("Width of the bridges that hold letter centres (and the rails that join letters)");
                         len_edit(ui, "", &mut o.web, u);
                         ui.end_row();
                         if o.style == SignStyle::Connected {
@@ -245,6 +276,7 @@ impl App {
                     match &self.makers.sign_preview {
                         Some(Ok(m)) => {
                             draw_metal_preview(ui.painter(), rect, &[(&m.contours, Color32::from_rgb(52, 56, 64), V2::ZERO)]);
+                            fit_line(ui, &m.contours, sheet_w, sheet_h, u);
                             for n in &m.notes {
                                 ui.label(RichText::new(format!("• {n}")).small().color(theme::TEXT_DIM));
                             }
@@ -261,7 +293,7 @@ impl App {
         place |= std::mem::take(&mut self.makers.press);
         if place && let Some(Ok(m)) = self.makers.sign_preview.clone() {
             let n = self.place_made(m.contours, "Sign");
-            self.status(format!("Sign placed ({n} cut paths) — one piece, ready to cut"));
+            self.status(format!("Sign placed ({n} cut paths), all one piece"));
         }
         self.makers.sign_open = open;
     }
@@ -277,6 +309,7 @@ impl App {
         let u = self.doc.units;
         let mut open = true;
         let mut place = false;
+        let (sheet_w, sheet_h) = (self.doc.sheet.w, self.doc.sheet.h);
         let fonts = self.fonts.clone();
         egui::Window::new("Monogram maker").open(&mut open).default_width(640.0).show(ctx, |ui| {
             let o = self.makers.mono.as_mut().unwrap();
@@ -349,6 +382,7 @@ impl App {
                     match &self.makers.mono_preview {
                         Some(Ok(m)) => {
                             draw_metal_preview(ui.painter(), rect, &[(&m.contours, Color32::from_rgb(52, 56, 64), V2::ZERO)]);
+                            fit_line(ui, &m.contours, sheet_w, sheet_h, u);
                             for n in &m.notes {
                                 ui.label(RichText::new(format!("• {n}")).small().color(theme::TEXT_DIM));
                             }
@@ -414,7 +448,20 @@ impl App {
                     make = ui.add_enabled(!art.is_empty(), egui::Button::new(RichText::new("Make the layers").strong())).clicked();
                 });
                 ui.vertical(|ui| {
-                    let key = format!("{o:?}{:?}", self.sel);
+                    // The art itself is part of the key: moving or scaling it must rebuild the
+                    // layers (an old preview would put the art back where it was).
+                    let shape_hash = {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        for c in &art {
+                            c.closed.hash(&mut h);
+                            for v in &c.verts {
+                                (v.p.x.to_bits(), v.p.y.to_bits(), v.b.to_bits()).hash(&mut h);
+                            }
+                        }
+                        h.finish()
+                    };
+                    let key = format!("{o:?}{:?}{shape_hash}", self.sel);
                     if key != self.makers.stack_key {
                         self.makers.stack_preview = if art.is_empty() { None } else { Some(makers::make_stack(&art, o)) };
                         self.makers.stack_key = key;

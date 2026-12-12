@@ -50,6 +50,8 @@ pub enum Icon {
     PanelLeft,
     PanelRight,
     BoxSelect,
+    /// Three sliders: settings.
+    Sliders,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
@@ -293,6 +295,13 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             }
             p.rect_stroke(Rect::from_min_max(at(0.32, 0.32), at(0.68, 0.68)), 0.0, thin, egui::StrokeKind::Middle);
         }
+        Icon::Sliders => {
+            for (k, x) in [0.3f32, 0.7, 0.5].iter().enumerate() {
+                let y = 0.2 + k as f32 * 0.3;
+                p.line_segment([at(0.05, y), at(0.95, y)], s);
+                p.circle_filled(at(*x, y), w * 0.09, c);
+            }
+        }
         Icon::Machine => {
             p.rect_stroke(Rect::from_min_max(at(0.0, 0.55), at(1.0, 0.75)), 0.0, s, egui::StrokeKind::Middle);
             p.line_segment([at(0.1, 0.75), at(0.1, 1.0)], s);
@@ -321,6 +330,22 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
 }
 
 /// Icon + label button for the ribbon.
+/// The main action of a toolbar (Save .nc): a green outline so it stands out without looking
+/// like a switch that's on.
+pub fn primary_button(ui: &mut egui::Ui, icon: Icon, label: &str, tip: &str) -> egui::Response {
+    let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(11.0), crate::theme::TEXT);
+    let w = galley.size().x.max(30.0) + 14.0;
+    let (rect, resp) = ui.allocate_exact_size(vec2(w, 50.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    let ok = crate::theme::OK;
+    ui.painter().rect_filled(rect, 5.0, if hovered { ok.gamma_multiply(0.35) } else { ok.gamma_multiply(0.15) });
+    ui.painter().rect_stroke(rect.shrink(0.5), 5.0, Stroke::new(1.2, ok), egui::StrokeKind::Inside);
+    let ir = Rect::from_center_size(pos2(rect.center().x, rect.min.y + 17.0), vec2(26.0, 26.0));
+    paint(ui.painter(), ir, icon, if hovered { Color32::WHITE } else { ok });
+    ui.painter().text(pos2(rect.center().x, rect.max.y - 9.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.0), if hovered { Color32::WHITE } else { ok });
+    resp.on_hover_text(tip)
+}
+
 pub fn big_button(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool, tip: &str) -> egui::Response {
     let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(11.0), crate::theme::TEXT);
     let w = galley.size().x.max(30.0) + 10.0;

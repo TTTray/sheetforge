@@ -12,6 +12,8 @@ pub struct Imported {
     /// For traced pictures: the whole picture's size in the output units (mm), so a preview can
     /// lay the paths over the image.
     pub image_mm: Option<V2>,
+    /// The file didn't say what units it's in (a guess was made): worth asking the user.
+    pub units_guessed: bool,
 }
 
 impl Imported {
@@ -211,7 +213,12 @@ fn dxf_scale(u: dxf::enums::Units, fallback: f64) -> f64 {
 }
 
 fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Imported, String> {
-    let scale = dxf_scale(drawing.header.default_drawing_units, opts.unitless_scale);
+    use dxf::enums::Units as U;
+    let du = drawing.header.default_drawing_units;
+    let known = matches!(du, U::Inches | U::Feet | U::Millimeters | U::Centimeters | U::Meters | U::Mils | U::Microns | U::Yards | U::Decimeters);
+    // No $INSUNITS: a drawing marked metric ($MEASUREMENT, common in R12/R14 exports) is mm.
+    let metric = du == U::Unitless && drawing.header.drawing_units == dxf::enums::DrawingUnits::Metric;
+    let scale = if metric { 1.0 } else { dxf_scale(du, opts.unitless_scale) };
     let blocks: HashMap<String, &dxf::Block> = drawing.blocks().map(|b| (b.name.clone(), b)).collect();
     let mut loose: HashMap<String, Vec<Contour>> = HashMap::new();
     let mut out = Imported::default();
@@ -223,14 +230,15 @@ fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Impor
     DXF_BUDGET.with(|b| b.set(DXF_MAX_ENTITIES));
     DXF_HIDDEN.with(|h| *h.borrow_mut() = hidden.clone());
     for e in drawing.entities() {
-        if hidden.contains(&e.common.layer) || e.common.is_visible == false {
+        // Paper space (layouts: title blocks, viewports, notes) isn't the part.
+        if hidden.contains(&e.common.layer) || !e.common.is_visible || e.common.is_in_paper_space {
             hidden_count += 1;
             continue;
         }
         dxf_entity(e, &root, &blocks, &mut loose, &mut out, &mut skipped, opts, 0, None);
     }
     if hidden_count > 0 {
-        out.warnings.push(format!("Skipped {hidden_count} entities on hidden/Defpoints layers"));
+        out.warnings.push(format!("Skipped {hidden_count} entities on hidden/Defpoints layers or in paper space"));
     }
     if DXF_BUDGET.with(|b| b.get()) == 0 {
         out.warnings.push(format!("Stopped after {DXF_MAX_ENTITIES} shapes: the file repeats blocks far too many times (a broken or hostile DXF)"));
@@ -246,8 +254,15 @@ fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Impor
     for (k, n) in skipped {
         out.warnings.push(format!("Skipped {n} {k} entit{}", if n == 1 { "y" } else { "ies" }));
     }
-    if drawing.header.default_drawing_units == dxf::enums::Units::Unitless {
-        out.warnings.push(format!("DXF has no units set; assumed 1 unit = {} mm", opts.unitless_scale));
+    if metric {
+        out.warnings.push("DXF has no units set but is marked metric: read as millimetres".into());
+    } else if !known {
+        out.units_guessed = true;
+        if du == U::Unitless {
+            out.warnings.push(format!("DXF has no units set; assumed 1 unit = {} mm", opts.unitless_scale));
+        } else {
+            out.warnings.push(format!("DXF units {du:?} aren't supported; assumed 1 unit = {} mm", opts.unitless_scale));
+        }
     }
     Ok(out)
 }
