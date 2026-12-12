@@ -236,12 +236,14 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
             let pz = z.map(|v| if abs { v * scale } else { pos.z + z_off + v * scale }).map(|zz| zz - z_off).unwrap_or(pos.z);
             v3(px - xy_off.x, py - xy_off.y, pz)
         };
-        if gs.contains(&382) || gs.contains(&384) {
+        // G38.2 (LinuxCNC, FireControl) and G31 (Mach and others) both probe toward the plate.
+        let probe_down = gs.contains(&382) || gs.contains(&310);
+        if probe_down || gs.contains(&384) {
             // Probing on Z. Down: the tip stops on the plate and the carriage keeps going until the
             // float switch trips (−float travel). Up: the switch lets go straight away.
             let goal = target(pos);
-            let b = if gs.contains(&382) { v3(pos.x, pos.y, goal.z.max(-p.float_travel)) } else { pos };
-            if gs.contains(&384) {
+            let b = if probe_down { v3(pos.x, pos.y, goal.z.max(-p.float_travel)) } else { pos };
+            if !probe_down {
                 push(&mut tr, &mut t, pos, pos, None, StepKind::Dwell, 1.0, 0.1, torch, thc, ln, cut, feed);
                 continue;
             }
@@ -249,7 +251,9 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
             pos = b;
             continue;
         }
-        if x.is_none() && y.is_none() && z.is_none() {
+        // An arc with only I/J (no end point) is a full circle back to where it started.
+        let full_circle = matches!(mode, 20 | 30) && (i.is_some() || j.is_some());
+        if x.is_none() && y.is_none() && z.is_none() && !full_circle {
             continue;
         }
         let mut b = target(pos);
@@ -458,6 +462,27 @@ mod tests {
         assert_eq!(tr.cuts, 1);
         let burnt: f64 = tr.burnt(tr.total).iter().map(|p| p.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()).sum();
         assert!(burnt > 150.0, "{burnt}");
+    }
+
+    #[test]
+    fn g31_probing_is_not_a_crash_and_ij_circles_are_cut() {
+        // The Generic Z post probes with G31: that stops on the plate, it isn't a plunge into it.
+        let mut d = crate::Document::default();
+        let l = d.default_layer();
+        d.add_entity(l, vec![crate::Contour::rect(v2(10.0, 10.0), v2(60.0, 40.0))], None);
+        d.operations.push(crate::cam::Operation::default());
+        let tp = crate::cam::generate(&d);
+        let m = crate::library::builtin_machines().into_iter().find(|m| m.has_z).unwrap();
+        let post = crate::post::builtin_posts().into_iter().find(|p| p.name.contains("Generic")).unwrap();
+        let g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" });
+        assert!(g.contains("G31"));
+        let tr = simulate(&g, &TwinParams::default());
+        assert!(tr.warnings.is_empty(), "{:?}", tr.warnings);
+        // A full circle written with only I/J (other CAM programs do this).
+        let g = "G21 G90\nG0 X20 Y10 Z1.5\nM3\nG2 I-10 J0 F1000\nM5\n";
+        let tr = simulate(g, &TwinParams { start_height: 1.5, ..Default::default() });
+        let burnt: f64 = tr.burnt(tr.total).iter().map(|p| p.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()).sum();
+        assert!((burnt - std::f64::consts::TAU * 10.0).abs() < 1.0, "{burnt}");
     }
 }
 

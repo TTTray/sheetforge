@@ -234,7 +234,7 @@ impl FontLib {
             // Anchor at the top of the shape (bottom when flipped) and align around it.
             let k = (0..pts.len()).max_by(|&a, &b| {
                 let (ya, yb) = if spec.path_flip { (-pts[a].y, -pts[b].y) } else { (pts[a].y, pts[b].y) };
-                ya.partial_cmp(&yb).unwrap()
+                ya.total_cmp(&yb)
             }).unwrap_or(0);
             cum[k] + match spec.align {
                 Align::Left => 0.0,

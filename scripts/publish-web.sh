@@ -22,7 +22,8 @@ cp -r web/index.html web/manifest.json web/sw.js web/icon.svg web/icon-512.png "
 mkdir -p "$OUT/pkg" && cp web/pkg/sheetforge.js web/pkg/sheetforge_bg.wasm "$OUT/pkg/"
 touch "$OUT/.nojekyll"   # serve files as they are
 # A new cache name per publish, so phones drop the old copy once they've fetched the new one.
-sed -i "s/sheetforge-v1/sheetforge-$(date +%Y%m%d%H%M%S)/" "$OUT/sw.js"
+# (Written out and moved back: `sed -i` differs between Linux and macOS.)
+sed "s/sheetforge-v1/sheetforge-$(date +%Y%m%d%H%M%S)/" "$OUT/sw.js" > "$OUT/sw.js.new" && mv "$OUT/sw.js.new" "$OUT/sw.js"
 git -C "$OUT" init -q -b gh-pages
 git -C "$OUT" add -A
 git -C "$OUT" -c user.name="SheetForge publish" -c user.email="noreply@localhost" commit -q -m "SheetForge web $(git rev-parse --short HEAD)"

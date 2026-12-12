@@ -18,6 +18,8 @@ vtracer = "1.0"
 i_overlay = "9"
 rhai = "1"
 web-time = "1"
+# The control-port secret comes from the OS's secure random source.
+getrandom = "0.4"
 
 # Web build (wasm32): browsers supply randomness and the clock through JavaScript.
 [target.'cfg(target_arch = "wasm32")'.dependencies]

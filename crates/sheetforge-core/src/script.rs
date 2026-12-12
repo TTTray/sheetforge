@@ -166,7 +166,15 @@ pub fn run(src: &str, units: Units, fonts: Option<&FontLib>) -> Result<ScriptOut
     }
     {
         let log = log.clone();
-        engine.on_print(move |t| log.borrow_mut().push(t.to_string()));
+        // Keep a script's printing from filling memory: the first 1000 lines, 500 characters each.
+        engine.on_print(move |t| {
+            let mut l = log.borrow_mut();
+            if l.len() < 1000 {
+                l.push(t.chars().take(500).collect());
+            } else if l.len() == 1000 {
+                l.push("… (more output not shown)".into());
+            }
+        });
     }
 
     macro_rules! reg {
@@ -232,8 +240,14 @@ pub fn run(src: &str, units: Units, fonts: Option<&FontLib>) -> Result<ScriptOut
     if !pending.is_empty() {
         match fonts {
             Some(fl) => {
+                // Text goes through the same checks as other shapes (shape limit, real numbers).
                 for t in pending {
-                    contours.extend(fl.layout(&t));
+                    if !(t.pos.x.is_finite() && t.pos.y.is_finite() && t.size.is_finite() && t.size > 0.0 && t.arc_radius.is_finite()) {
+                        continue;
+                    }
+                    for c in fl.layout(&t) {
+                        keep(&mut contours, c);
+                    }
                 }
             }
             None => log.borrow_mut().push("text() needs fonts; none loaded".into()),
@@ -267,4 +281,15 @@ mod tests {
     fn runaway_loop_is_stopped() {
         assert!(run("loop { }", Units::Inch, None).is_err());
     }
+
+    #[test]
+    fn hostile_scripts_stay_bounded() {
+        // A huge arc sweep is one circle, not billions of points.
+        let r = run("arc(0, 0, 1, 0, 1e12);", Units::Inch, None).unwrap();
+        assert!(r.contours[0].verts.len() < 10);
+        // Printing forever is capped.
+        let r = run("for i in 0..5000 { print(i); }", Units::Inch, None).unwrap();
+        assert!(r.log.len() <= 1001);
+    }
+
 }

@@ -71,3 +71,22 @@ pub fn read_file(path: &Path) -> std::io::Result<Vec<u8>> {
 pub fn read_text(path: &Path) -> std::io::Result<String> {
     String::from_utf8(read_file(path)?).map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
 }
+
+/// Write a file without ever writing through a link: the bytes go into a brand-new file next
+/// to it (creating a new file never follows a link), which is then renamed over the target
+/// (a rename replaces a link at the target rather than following it). Also atomic: readers see
+/// the old file or the whole new one, never half of it.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
+    let tag = crate::control_auth::new_token();
+    let tmp = path.with_file_name(format!(".{name}.{}.tmp", &tag[..12]));
+    let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+    let r = f.write_all(bytes).and_then(|_| f.sync_all());
+    drop(f);
+    if let Err(e) = r.and_then(|_| std::fs::rename(&tmp, path)) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
+}

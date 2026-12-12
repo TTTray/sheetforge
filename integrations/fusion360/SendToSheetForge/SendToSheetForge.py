@@ -103,8 +103,12 @@ def send_to_running_sheetforge(path):
                 if not chunk:
                     break
                 buf += chunk
-        reply = json.loads(buf.decode("utf-8") or "{}")
-        return "error" not in reply
+        # Only a real answer counts: a closed connection or an empty reply means it wasn't
+        # opened, so the file goes to the inbox instead of being lost.
+        if not buf.strip():
+            return False
+        reply = json.loads(buf.decode("utf-8"))
+        return isinstance(reply, dict) and "result" in reply and "error" not in reply
     except Exception:
         return False
 
@@ -231,19 +235,23 @@ class ExecuteHandler(adsk.core.CommandEventHandler):
                 return
             ent = sel.selection(0).entity
             out_dir = tempfile.mkdtemp(prefix="sheetforge-")
-            path = os.path.join(out_dir, name)
-
-            sketch = adsk.fusion.Sketch.cast(ent)
-            face = adsk.fusion.BRepFace.cast(ent)
-            if sketch:
-                what = export_sketch(sketch, path)
-            elif face:
-                flat = mode == "Flat pattern" or (mode == "Auto" and is_sheet_metal(face.body))
-                what = export_flat_pattern(design, face, path) if flat else export_face_outline(face, path)
-            else:
-                _ui.messageBox("Select a sketch or a planar face.")
-                return
-            result = deliver(path, inbox)
+            try:
+                path = os.path.join(out_dir, name)
+                sketch = adsk.fusion.Sketch.cast(ent)
+                face = adsk.fusion.BRepFace.cast(ent)
+                if sketch:
+                    what = export_sketch(sketch, path)
+                elif face:
+                    flat = mode == "Flat pattern" or (mode == "Auto" and is_sheet_metal(face.body))
+                    what = export_flat_pattern(design, face, path) if flat else export_face_outline(face, path)
+                else:
+                    _ui.messageBox("Select a sketch or a planar face.")
+                    return
+                # SheetForge has read the file once it answers (or it's been copied to the inbox),
+                # so the temporary copy can go.
+                result = deliver(path, inbox)
+            finally:
+                shutil.rmtree(out_dir, ignore_errors=True)
             _ui.messageBox("Sent the %s.\n\n%s" % (what, result), CMD_NAME)
         except Exception:
             _ui.messageBox("Send to SheetForge failed:\n" + traceback.format_exc())

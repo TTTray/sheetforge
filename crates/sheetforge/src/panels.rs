@@ -31,11 +31,23 @@ pub fn left_panel(app: &mut App, ui: &mut egui::Ui) {
         }
     });
     ui.separator();
+    // Layer and operation edits here (rename, colour, cut/ref, visibility, reorder, settings)
+    // get an undo step, like the properties panel. Buttons that record their own step are left
+    // alone. Layers and operations are small, so this costs next to nothing per frame.
+    let (layers, ops, groups) = (app.doc.layers.clone(), app.doc.operations.clone(), app.doc.groups.clone());
+    let undo_before = app.undo_serial;
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| match app.left_tab {
         LeftTab::Objects => objects_tab(app, ui),
         LeftTab::Operations => operations_tab(app, ui),
         LeftTab::Parts => parts_tab(app, ui),
     });
+    if app.undo_serial == undo_before && (app.doc.layers != layers || app.doc.operations != ops || app.doc.groups != groups) {
+        let mut before = app.doc.clone();
+        before.layers = layers;
+        before.operations = ops;
+        before.groups = groups;
+        app.checkpoint_coalesce("left_panel", before);
+    }
 }
 
 fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
@@ -393,6 +405,9 @@ struct PanelSnap {
     machine: String,
     layers: Vec<sheetforge_core::doc::Layer>,
     operations: Vec<Operation>,
+    groups: Vec<sheetforge_core::doc::Group>,
+    underlay: Option<sheetforge_core::doc::Underlay>,
+    sheet_count: usize,
     selected: Vec<sheetforge_core::doc::Entity>,
 }
 
@@ -404,6 +419,9 @@ impl PanelSnap {
             machine: app.doc.machine.clone(),
             layers: app.doc.layers.clone(),
             operations: app.doc.operations.clone(),
+            groups: app.doc.groups.clone(),
+            underlay: app.doc.underlay.clone(),
+            sheet_count: app.doc.sheet_count,
             selected: app.doc.entities.iter().filter(|e| app.sel.contains(&e.id)).cloned().collect(),
         }
     }
@@ -413,6 +431,9 @@ impl PanelSnap {
             || self.machine != app.doc.machine
             || self.layers != app.doc.layers
             || self.operations != app.doc.operations
+            || self.groups != app.doc.groups
+            || self.underlay != app.doc.underlay
+            || self.sheet_count != app.doc.sheet_count
             || self.selected.iter().any(|e| app.doc.entity(e.id) != Some(e))
             || app.doc.entities.iter().filter(|e| app.sel.contains(&e.id)).count() != self.selected.len()
     }
@@ -423,6 +444,9 @@ impl PanelSnap {
         doc.machine = self.machine;
         doc.layers = self.layers;
         doc.operations = self.operations;
+        doc.groups = self.groups;
+        doc.underlay = self.underlay;
+        doc.sheet_count = self.sheet_count;
         let ids: Vec<Id> = self.selected.iter().map(|e| e.id).collect();
         // Selected entities go back to their old state (and anything the panel removed returns).
         doc.entities.retain(|e| !ids.contains(&e.id));
@@ -439,6 +463,7 @@ pub fn right_panel(app: &mut App, ui: &mut egui::Ui) {
         }
         let snap = PanelSnap::take(app);
         let n_before = app.doc.entities.len();
+        let undo_before = app.undo_serial;
         let key = if app.left_tab == LeftTab::Operations
             && let Some(i) = app.selected_op
             && i < app.doc.operations.len()
@@ -454,7 +479,8 @@ pub fn right_panel(app: &mut App, ui: &mut egui::Ui) {
             "props".to_string()
         };
         // Buttons in the panel (delete, duplicate…) checkpoint themselves and change the count.
-        if app.doc.entities.len() == n_before && snap.changed(app) {
+        // So do group/ungroup and the like: one undo step per change, not two.
+        if app.doc.entities.len() == n_before && app.undo_serial == undo_before && snap.changed(app) {
             let before = snap.restore_into(app.doc.clone());
             app.checkpoint_coalesce(&key, before);
         }

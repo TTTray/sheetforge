@@ -204,6 +204,8 @@ pub fn tangent_arc(a: V2, t: V2, b: V2) -> Option<Prim> {
 /// Triangulated "finished metal" preview: world-space triangles per part region.
 pub struct MetalCache {
     pub source: Vec<sheetforge_core::doc::Entity>,
+    /// Layers too: hiding one hides its parts from the preview.
+    pub layers: Vec<sheetforge_core::doc::Layer>,
     pub meshes: Vec<(Vec<V2>, Vec<u32>)>,
 }
 
@@ -225,7 +227,7 @@ pub fn build_metal(doc: &sheetforge_core::Document) -> Vec<(Vec<V2>, Vec<u32>)> 
     if loops.len() > 6000 {
         return vec![];
     }
-    loops.sort_by(|a, b| b.2.partial_cmp(&a.2).unwrap());
+    loops.sort_by(|a, b| b.2.total_cmp(&a.2));
     let n = loops.len();
     let mut parent: Vec<Option<usize>> = vec![None; n];
     let mut depth = vec![0usize; n];
@@ -744,14 +746,22 @@ impl App {
         if !u.visible {
             return;
         }
-        if self.underlay_tex.as_ref().is_none_or(|t| t.0 != u.path) {
+        // Load once per picture; a missing or broken file is tried once, not every frame.
+        if self.underlay_tex.as_ref().is_none_or(|t| t.0 != u.path) && self.underlay_failed.as_deref() != Some(u.path.as_str()) {
             self.underlay_tex = None;
-            if let Ok(img) = sheetforge_core::util::read_file(std::path::Path::new(&u.path)).map_err(|e| e.to_string()).and_then(|b| image::load_from_memory(&b).map_err(|e| e.to_string())) {
-                let img = img.to_rgba8();
-                let size = [img.width() as usize, img.height() as usize];
-                let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
-                let tex = ui.ctx().load_texture("underlay", ci, egui::TextureOptions::LINEAR);
-                self.underlay_tex = Some((u.path.clone(), tex, size));
+            match sheetforge_core::util::read_file(std::path::Path::new(&u.path)).map_err(|e| e.to_string()).and_then(|b| image::load_from_memory(&b).map_err(|e| e.to_string())) {
+                Ok(img) => {
+                    let img = img.to_rgba8();
+                    let size = [img.width() as usize, img.height() as usize];
+                    let ci = egui::ColorImage::from_rgba_unmultiplied(size, img.as_raw());
+                    let tex = ui.ctx().load_texture("underlay", ci, egui::TextureOptions::LINEAR);
+                    self.underlay_tex = Some((u.path.clone(), tex, size));
+                    self.underlay_failed = None;
+                }
+                Err(e) => {
+                    self.status(format!("Couldn't load the reference picture {}: {e}", u.path));
+                    self.underlay_failed = Some(u.path.clone());
+                }
             }
         }
         let Some((_, tex, size)) = &self.underlay_tex else { return };
@@ -819,10 +829,10 @@ impl App {
     }
 
     fn draw_metal(&mut self, p: &egui::Painter) {
-        let stale = self.metal.as_ref().is_none_or(|m| m.source != self.doc.entities);
+        let stale = self.metal.as_ref().is_none_or(|m| m.source != self.doc.entities || m.layers != self.doc.layers);
         if stale {
             let meshes = build_metal(&self.doc);
-            self.metal = Some(MetalCache { source: self.doc.entities.clone(), meshes });
+            self.metal = Some(MetalCache { source: self.doc.entities.clone(), layers: self.doc.layers.clone(), meshes });
         }
         let Some(m) = &self.metal else { return };
         let v = &self.view;
@@ -1036,7 +1046,7 @@ impl App {
             p.circle_stroke(ps, 3.5, Stroke::new(1.2, theme::PIERCE.gamma_multiply(alpha)));
             // Direction arrow on the longest profile segment.
             if !future
-                && let Some(s) = segs[cut.profile_start..cut.profile_end].iter().max_by(|a, b| a.length().partial_cmp(&b.length()).unwrap())
+                && let Some(s) = segs[cut.profile_start..cut.profile_end].iter().max_by(|a, b| a.length().total_cmp(&b.length()))
                 && s.length() * v.scale > 30.0
             {
                 let m = v.w2s(s.at(0.5));
@@ -1280,11 +1290,11 @@ impl App {
                 let mut q = base;
                 let mut hit = false;
                 // Nearest reference in x and in y (they can come from different points).
-                if let Some(r) = self.ix.align_refs.iter().filter(|r| (r.x - raw.x).abs() < px).min_by(|a, b| (a.x - raw.x).abs().partial_cmp(&(b.x - raw.x).abs()).unwrap()) {
+                if let Some(r) = self.ix.align_refs.iter().filter(|r| (r.x - raw.x).abs() < px).min_by(|a, b| (a.x - raw.x).abs().total_cmp(&(b.x - raw.x).abs())) {
                     q.x = r.x;
                     hit = true;
                 }
-                if let Some(r) = self.ix.align_refs.iter().filter(|r| (r.y - raw.y).abs() < px).min_by(|a, b| (a.y - raw.y).abs().partial_cmp(&(b.y - raw.y).abs()).unwrap()) {
+                if let Some(r) = self.ix.align_refs.iter().filter(|r| (r.y - raw.y).abs() < px).min_by(|a, b| (a.y - raw.y).abs().total_cmp(&(b.y - raw.y).abs())) {
                     q.y = r.y;
                     hit = true;
                 }
@@ -1699,7 +1709,7 @@ impl App {
                         match res {
                             Ok(m) => self.status(m),
                             Err(e) => {
-                                self.do_undo();
+                                self.rollback();
                                 self.status(e);
                             }
                         }
@@ -1721,7 +1731,7 @@ impl App {
                             e.start_hints.clear();
                         } else {
                             // One hint per contour: replace a hint on the same contour.
-                            let ci = e.contours.iter().enumerate().map(|(i, c)| (i, c.distance(w))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|x| x.0);
+                            let ci = e.contours.iter().enumerate().map(|(i, c)| (i, c.distance(w))).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0);
                             if let Some(ci) = ci {
                                 let c = e.contours[ci].clone();
                                 e.start_hints.retain(|h| c.distance(*h) > 6.0);
@@ -1955,7 +1965,7 @@ impl App {
             // so the next piece shares that point.
             let solved = self.sketch_edit.and_then(|id| self.sketch_of(id)).and_then(|s| {
                 let ci = self.ix.chain_last?;
-                s.curves.get(ci)?.points().into_iter().filter(|&p| !matches!(s.curves[ci], Curve::Arc { c, .. } if c == p)).map(|p| s.points[p].p).min_by(|x, y| x.dist(b).partial_cmp(&y.dist(b)).unwrap())
+                s.curves.get(ci)?.points().into_iter().filter(|&p| !matches!(s.curves[ci], Curve::Arc { c, .. } if c == p)).map(|p| s.points[p].p).min_by(|x, y| x.dist(b).total_cmp(&y.dist(b)))
             });
             self.ix.pts = vec![solved.unwrap_or(b)];
             // The rest gesture needs the pointer to leave the new end first.

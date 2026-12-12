@@ -29,7 +29,8 @@ fn main() {
         if let Some(el) = doc.get_element_by_id("loading") {
             match started {
                 Ok(_) => el.remove(),
-                Err(e) => el.set_inner_html(&format!("SheetForge couldn't start: {e:?}")),
+                // As text, never as HTML.
+                Err(e) => el.set_text_content(Some(&format!("SheetForge couldn't start: {e:?}"))),
             }
         }
     });

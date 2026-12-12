@@ -163,7 +163,7 @@ pub fn bridge_islands(metal: &[Contour], width: f64) -> (Vec<Contour>, usize) {
             let probe = metal[i].start();
             let hole = (0..metal.len())
                 .filter(|&j| j != i && areas[j] > areas[i] && depth(j) % 2 == 1 && metal[j].bbox().contains_box(&metal[i].bbox()) && point_in_poly(&polys[j], probe))
-                .min_by(|&a, &b| areas[a].partial_cmp(&areas[b]).unwrap());
+                .min_by(|&a, &b| areas[a].total_cmp(&areas[b]));
             let Some(h) = hole else { continue };
             let (ib, hb) = (metal[i].bbox(), metal[h].bbox());
             let c = ib.center();
@@ -422,9 +422,13 @@ pub fn make_sign(fonts: &FontLib, o: &SignOpts) -> Result<Made, String> {
                 let mut inner = Contour::rounded_rect(v2(x0 + web, y0 + web), v2(x1 - web, y1 - web), (r - web).max(0.0));
                 inner.reverse();
                 pieces.push(vec![outer, inner]);
-                // Uprights tie the rails to the frame at both ends.
-                parts.push(Contour::rect(v2(x0, y0), v2(x0 + web, y1)));
-                parts.push(Contour::rect(v2(x1 - web, y0), v2(x1, y1)));
+                // Uprights tie the rails to the frame at both ends, along the frame's straight
+                // sides only (full height, their square ends would poke out of rounded corners).
+                let (ya, yb) = (y0 + r.min((y1 - y0) * 0.5), y1 - r.min((y1 - y0) * 0.5));
+                if yb > ya {
+                    parts.push(Contour::rect(v2(x0, ya), v2(x0 + web, yb)));
+                    parts.push(Contour::rect(v2(x1 - web, ya), v2(x1, yb)));
+                }
                 for (_, base, _) in &lines {
                     parts.push(Contour::rect(v2(x0, base - web * 0.6), v2(rx0 + web, base + web * 0.4)));
                     parts.push(Contour::rect(v2(rx1 - web, base - web * 0.6), v2(x1, base + web * 0.4)));
@@ -565,6 +569,11 @@ pub fn make_monogram(fonts: &FontLib, o: &MonogramOpts) -> Result<Made, String> 
         let pad = o.web.max(1.0) * 2.0;
         let bw = if o.ring { o.diameter * 1.08 } else { gb.w().max(o.diameter) * 1.05 };
         let max_text_w = bw - 2.0 * pad - 2.0 * o.web;
+        // A wide bridge on a small monogram leaves no room (a negative width would flip the
+        // name upside down).
+        if max_text_w < 0.25 * 25.4 {
+            return Err("No room for the name: make the bridge width smaller or the monogram bigger".into());
+        }
         let mut cap = o.name_size;
         let mut name = text_shapes(fonts, o.name.trim(), &o.family, o.bold, cap, Align::Center);
         let nw = bbox_of(&name).w();
@@ -709,13 +718,13 @@ pub fn make_stack(art: &[Contour], o: &StackOpts) -> Result<Stack, String> {
     if !cands.is_empty() && o.holes > 0 {
         // Spread them out: start far from the middle, then keep taking the farthest point.
         let c = bb.center();
-        let first = *cands.iter().max_by(|a, b| a.dist(c).partial_cmp(&b.dist(c)).unwrap()).unwrap();
+        let first = *cands.iter().max_by(|a, b| a.dist(c).total_cmp(&b.dist(c))).unwrap();
         holes.push(first);
         while holes.len() < o.holes {
             let next = cands.iter().copied().max_by(|a, b| {
                 let da = holes.iter().map(|h| h.dist(*a)).fold(f64::INFINITY, f64::min);
                 let db = holes.iter().map(|h| h.dist(*b)).fold(f64::INFINITY, f64::min);
-                da.partial_cmp(&db).unwrap()
+                da.total_cmp(&db)
             });
             match next {
                 Some(p) if holes.iter().all(|h| h.dist(p) > o.hole_d * 3.0) => holes.push(p),

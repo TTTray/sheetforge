@@ -44,8 +44,15 @@ impl ControlServer {
                 open.fetch_add(1, Ordering::SeqCst);
                 let (tx, ctx, token, open) = (tx.clone(), ctx.clone(), token.clone(), open.clone());
                 std::thread::spawn(move || {
+                    // Give the slot back however the connection ends (a panic included).
+                    struct Slot(std::sync::Arc<std::sync::atomic::AtomicUsize>);
+                    impl Drop for Slot {
+                        fn drop(&mut self) {
+                            self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                        }
+                    }
+                    let _slot = Slot(open);
                     serve(stream, &tx, &ctx, &token);
-                    open.fetch_sub(1, Ordering::SeqCst);
                 });
             }
         });
@@ -59,7 +66,12 @@ fn serve(stream: std::net::TcpStream, tx: &Sender<Request>, ctx: &egui::Context,
     use std::io::Read;
     let Ok(read) = stream.try_clone() else { return };
     let mut w = stream;
-    let mut reader = BufReader::new(read);
+    // Until it has sent one authorised request, a connection must keep sending (5 s silence
+    // ends it) and finish within 20 seconds in all (a byte at a time doesn't stretch it): idle or
+    // stalled connections can't hold the slots. Real clients send their request at once.
+    let deadline = std::rc::Rc::new(std::cell::Cell::new(Some(web_time::Instant::now() + Duration::from_secs(20))));
+    let _ = read.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut reader = BufReader::new(Deadline { inner: read, until: deadline.clone() });
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -85,6 +97,12 @@ fn serve(stream: std::net::TcpStream, tx: &Sender<Request>, ctx: &egui::Context,
             let _ = writeln!(w, "{}", json!({"id": id, "error": "unauthorized: send the token from the control-token file in the SheetForge config folder"}));
             return;
         }
+        // Authorised: from now on the client may stay connected and idle (the MCP server keeps
+        // one connection open).
+        if deadline.get().is_some() {
+            deadline.set(None);
+            let _ = reader.get_ref().inner.set_read_timeout(None);
+        }
         let method = v.get("method").and_then(|m| m.as_str()).unwrap_or("").to_string();
         let params = v.get("params").cloned().unwrap_or(json!({}));
         let (rtx, rrx) = channel();
@@ -98,6 +116,22 @@ fn serve(stream: std::net::TcpStream, tx: &Sender<Request>, ctx: &egui::Context,
         if writeln!(w, "{out}").is_err() {
             return;
         }
+    }
+}
+
+/// A reader that gives up after a deadline (checked on every read, so a trickle of bytes can't
+/// keep it alive); `None` = no deadline.
+struct Deadline<R> {
+    inner: R,
+    until: std::rc::Rc<std::cell::Cell<Option<web_time::Instant>>>,
+}
+
+impl<R: std::io::Read> std::io::Read for Deadline<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.until.get().is_some_and(|t| web_time::Instant::now() > t) {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no authorised request in time"));
+        }
+        self.inner.read(buf)
     }
 }
 
@@ -407,9 +441,9 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             Err(e) => Err(e),
         },
         method => {
-            if matches!(method, "add_shape" | "transform" | "open_project" | "run_script") {
-                app.ensure_fonts();
-            }
+            // Text, signs, monograms, text on a curve, and moving existing text all need the fonts:
+            // wait for the background loader if it hasn't finished (instant once it has).
+            app.ensure_fonts();
             let before = app.doc.clone();
             let fonts = app.fonts.clone();
             let api = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), config_dir: Some(crate::app::config_dir()), machines: &app.lib.machines, posts: &app.lib.posts, tools: &app.lib.tools };
@@ -425,8 +459,7 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
                 app.lib.parts = sheetforge_core::library::load_parts(&crate::app::config_dir());
             }
             if app.doc != before {
-                app.undo.push(before);
-                app.redo.clear();
+                app.push_undo(before);
                 if matches!(method, "import_file" | "trace_image" | "generate_part" | "nest" | "open_project" | "new_document") {
                     app.zoom_extents();
                 }
@@ -453,7 +486,10 @@ fn save_png(img: &egui::ColorImage, path: &str) -> Result<(), String> {
     for p in img.pixels() {
         buf.extend_from_slice(&p.to_array());
     }
-    image::save_buffer(path, &buf, w as u32, h as u32, image::ExtendedColorType::Rgba8).map_err(|e| e.to_string())
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::write_buffer_with_format(&mut png, &buf, w as u32, h as u32, image::ExtendedColorType::Rgba8, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+    // Never through a link, even one put there after the request was checked.
+    sheetforge_core::util::write_atomic(std::path::Path::new(path), png.get_ref()).map_err(|e| e.to_string())
 }
 
 /// Turn `{"events": [...]}` into per-frame batches of egui events.

@@ -396,6 +396,11 @@ impl Move {
                 let start = (from - c).angle();
                 let end = (to - c).angle();
                 let mut sweep = end - start;
+                if (to - from).len() < 1e-7 {
+                    // Ends on its own start: a sliver left by slicing or rounding, not a circle.
+                    // Wrapping it to ±360° would cut a full circle through the part.
+                    return Seg::Arc { a: from, b: to, c, r, start, sweep: 0.0 };
+                }
                 if ccw {
                     while sweep <= 1e-12 {
                         sweep += std::f64::consts::TAU;
@@ -605,17 +610,14 @@ impl Toolpath {
             let l = c.length();
             s.cut_length += l;
             s.seconds += l / c.feed.max(1.0) * 60.0;
-            if let Some(op) = doc.operations.get(c.op)
-                && !c.restart
-            {
+            // Tab restarts pierce again in full (touch-off, pierce delay), so they count too.
+            if let Some(op) = doc.operations.get(c.op) {
                 s.seconds += if c.mark { op.hole.mark_delay } else if c.edge_start { 0.0 } else { op.tool.pierce_delay } + op.tool.end_delay;
                 if op.tool.ihs {
                     s.seconds += ihs_seconds;
                 }
             }
-            if !c.restart {
-                s.pierces += 1;
-            }
+            s.pierces += 1;
             pos = c.end();
         }
         s
@@ -702,10 +704,21 @@ fn corner_lock(cut: &mut Cut, angle_deg: f64, dist: f64, min_r: f64) -> usize {
             count += 1;
         }
     }
+    // A closed outline also turns where it meets its own start: lock on both sides of that.
+    let (first, last) = (cut.profile_start, cut.profile_end.min(segs.len()) - 1);
+    if last > first && segs[last].end().near(segs[first].start(), 1e-6) {
+        let t0 = segs[last].tangent(1.0);
+        let t1 = segs[first].tangent(0.0);
+        if t0.cross(t1).atan2(t0.dot(t1)).abs() > lim {
+            zones.push((p1 - dist, p1 + dist));
+            zones.push((p0 - dist, p0 + dist));
+            count += 1;
+        }
+    }
     if zones.is_empty() {
         return 0;
     }
-    zones.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    zones.sort_by(|a, b| a.0.total_cmp(&b.0));
     let mut merged: Vec<(f64, f64)> = vec![];
     for (a, b) in zones {
         let (a, b) = (a.max(p0), b.min(p1));
@@ -731,7 +744,7 @@ fn corner_lock(cut: &mut Cut, angle_deg: f64, dist: f64, min_r: f64) -> usize {
         }
         let (s0, s1) = (cum[i], cum[i + 1]);
         let mut cuts_at: Vec<f64> = merged.iter().flat_map(|z| [z.0, z.1]).filter(|&x| x > s0 + 1e-6 && x < s1 - 1e-6).collect();
-        cuts_at.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        cuts_at.sort_by(|a, b| a.total_cmp(b));
         let mut rest = *sg;
         let mut from = s0;
         for x in cuts_at {
@@ -831,7 +844,7 @@ fn common_line(cuts: &mut Vec<Cut>, from: usize, kerf: f64) -> (usize, f64) {
         }
         // Merge overlapping ranges (an edge can be covered by more than one earlier line).
         for cov in covered.iter_mut() {
-            cov.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap());
+            cov.sort_by(|x, y| x.0.total_cmp(&y.0));
             let mut merged: Vec<(f64, f64)> = vec![];
             for &(a0, a1) in cov.iter() {
                 match merged.last_mut() {
@@ -984,7 +997,7 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
             if self_crosses(&poly) {
                 tp.warnings.push(format!("A shape near {:.1}, {:.1} crosses itself: only part of it may be cut correctly. Redraw it or use Modify ▸ Union to clean it up", bbox.center().x, bbox.center().y));
             }
-            let hint = e.start_hints.iter().map(|h| (*h, c.distance(*h))).filter(|(_, d)| *d < 6.0).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|x| x.0);
+            let hint = e.start_hints.iter().map(|h| (*h, c.distance(*h))).filter(|(_, d)| *d < 6.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0);
             items.push(Item { entity: e.id, contour: c, poly, bbox, area, parent: None, depth: 0, children: vec![], hint, lead: e.lead_in });
         }
     }
@@ -1013,7 +1026,7 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
 
     // Containment tree: sort by area descending, then each contour's parent is the smallest
     // earlier contour that contains it.
-    items.sort_by(|a, b| b.area.partial_cmp(&a.area).unwrap_or(std::cmp::Ordering::Equal));
+    items.sort_by(|a, b| b.area.total_cmp(&a.area));
     for i in 0..items.len() {
         let probe = items[i].contour.seg(0).at(0.5);
         let mut parent: Option<usize> = None;
@@ -1065,7 +1078,7 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
                 let d = if c.closed { c.distance(*cursor) } else { c.start().dist(*cursor).min(c.end().dist(*cursor)) };
                 (k, d)
             })
-            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())
+            .min_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap();
         let i = open_left.swap_remove(k);
         let (id, c) = &opens[i];
@@ -1107,11 +1120,11 @@ fn order_roots(items: &[Item], mut roots: Vec<usize>, start: V2, order: CutOrder
     let c = |i: usize| items[i].bbox.center();
     match order {
         CutOrder::LeftToRight => {
-            roots.sort_by(|&a, &b| items[a].bbox.min.x.partial_cmp(&items[b].bbox.min.x).unwrap().then(items[a].bbox.min.y.partial_cmp(&items[b].bbox.min.y).unwrap()));
+            roots.sort_by(|&a, &b| items[a].bbox.min.x.total_cmp(&items[b].bbox.min.x).then(items[a].bbox.min.y.total_cmp(&items[b].bbox.min.y)));
             roots
         }
         CutOrder::BottomToTop => {
-            roots.sort_by(|&a, &b| items[a].bbox.min.y.partial_cmp(&items[b].bbox.min.y).unwrap().then(items[a].bbox.min.x.partial_cmp(&items[b].bbox.min.x).unwrap()));
+            roots.sort_by(|&a, &b| items[a].bbox.min.y.total_cmp(&items[b].bbox.min.y).then(items[a].bbox.min.x.total_cmp(&items[b].bbox.min.x)));
             roots
         }
         _ => {
@@ -1120,7 +1133,7 @@ fn order_roots(items: &[Item], mut roots: Vec<usize>, start: V2, order: CutOrder
             let mut pos = start;
             let mut left = roots;
             while !left.is_empty() {
-                let (k, _) = left.iter().enumerate().map(|(k, &i)| (k, c(i).dist(pos))).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).unwrap();
+                let (k, _) = left.iter().enumerate().map(|(k, &i)| (k, c(i).dist(pos))).min_by(|a, b| a.1.total_cmp(&b.1)).unwrap();
                 let i = left.swap_remove(k);
                 pos = c(i);
                 route.push(i);
@@ -1326,7 +1339,7 @@ impl Ctx<'_> {
         if !op.hole_rules.is_empty() {
             let kerf = op.tool.kerf;
             let mut rules: Vec<&HoleRule> = op.hole_rules.iter().filter(|r| r.enabled).collect();
-            rules.sort_by(|a, b| a.limit_mm(kerf, self.thickness).partial_cmp(&b.limit_mm(kerf, self.thickness)).unwrap());
+            rules.sort_by(|a, b| a.limit_mm(kerf, self.thickness).total_cmp(&b.limit_mm(kerf, self.thickness)));
             if let Some(r) = rules.into_iter().find(|r| size <= r.limit_mm(kerf, self.thickness) + 1e-9 && (round || !r.circles_only)) {
                 return Treat {
                     group: r.name.clone(),
@@ -1465,7 +1478,7 @@ impl Ctx<'_> {
         // pocket), before the outline, and report them.
         let mut paths: Vec<(Contour, CutKind)> = comp.into_iter().filter(|c| c.closed && c.verts.len() >= 2).map(|c| (c, kind)).collect();
         if kind == CutKind::Outer && paths.len() > 1 {
-            let main = (0..paths.len()).max_by(|&a, &b| paths[a].0.area().abs().partial_cmp(&paths[b].0.area().abs()).unwrap()).unwrap();
+            let main = (0..paths.len()).max_by(|&a, &b| paths[a].0.area().abs().total_cmp(&paths[b].0.area().abs())).unwrap();
             let m = paths.remove(main);
             for (c, k) in paths.iter_mut() {
                 *k = CutKind::Hole;
@@ -1585,12 +1598,13 @@ impl Ctx<'_> {
 
     /// Does a lead move stay in scrap? Samples it (excluding the end that touches the profile).
     fn lead_clear(&self, seg: &Seg, kind: CutKind, item: &Item) -> bool {
-        let half = self.op.tool.kerf * 0.5;
-        for k in 1..8 {
-            let t = k as f64 / 8.0;
+        for k in 1..16 {
+            let t = k as f64 / 16.0;
             let q = seg.at(t);
-            // Points right next to the profile are fine (that's where the lead joins it).
-            let near_edge = item.contour.distance(q) < half * 1.2;
+            // Within a hair of the outline is fine (the lead joins the path there, and the
+            // outline was flattened to 0.05 mm for the inside test). Any further onto the part
+            // side would gouge it.
+            let near_edge = item.contour.distance(q) < 0.1;
             let ok = match kind {
                 CutKind::Hole => (point_in_poly(&item.poly, q) && !self.on_child(item, q)) || near_edge,
                 CutKind::Outer => (!point_in_poly(&item.poly, q) || near_edge) && !self.inside_other(item, q),
@@ -1692,7 +1706,7 @@ impl Ctx<'_> {
                 let lead_clear = self.lead_clear(&m.seg(p), kind, item);
                 let ok = lead_clear
                     && match kind {
-                        CutKind::Hole => point_in_poly(&item.poly, p) && path.distance(p) > len * 0.3,
+                        CutKind::Hole => point_in_poly(&item.poly, p) && !self.on_child(item, p) && path.distance(p) > len * 0.3,
                         CutKind::Outer => !point_in_poly(&item.poly, p) && !self.inside_other(item, p),
                         CutKind::Open => true,
                     };
@@ -1753,8 +1767,8 @@ impl Ctx<'_> {
                 let (q, m) = lead_out_geom(lo.kind, len, lo.angle, end, t_out, self.side());
                 let ok = self.lead_clear(&m.seg(end), kind, item)
                     && match kind {
-                        CutKind::Hole => point_in_poly(&item.poly, q),
-                        _ => !point_in_poly(&item.poly, q),
+                        CutKind::Hole => point_in_poly(&item.poly, q) && !self.on_child(item, q),
+                        _ => !point_in_poly(&item.poly, q) && !self.inside_other(item, q),
                     };
                 if ok {
                     moves.push(m);
@@ -2217,4 +2231,26 @@ mod tests {
         assert_eq!(ca.profile_start, 0, "no lead on the overridden shape");
         assert!(cb.profile_start > 0, "the other keeps the operation's lead");
     }
+
+    #[test]
+    fn ordinary_parts_get_full_leads() {
+        // Tight lead checks must not cost normal parts their leads.
+        for kind in ["Flange", "Gusset", "Bracket", "Gear", "Sprocket", "Mandala", "Bolt circle"] {
+            let mut d = Document::default();
+            let l = d.default_layer();
+            let p = crate::generators::defaults(kind);
+            let cs = crate::generators::generate(kind, &p, v2(100.0, 100.0));
+            assert!(!cs.is_empty(), "{kind} made nothing");
+            d.add_entity(l, cs, None);
+            d.operations.push(Operation::default());
+            let tp = generate(&d);
+            assert!(!tp.warnings.iter().any(|w| w.contains("lead")), "{kind}: {:?}", tp.warnings);
+        }
+        let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(200.0, 120.0)), Contour::circle(v2(50.0, 60.0), 12.0), Contour::rect(v2(100.0, 40.0), v2(160.0, 80.0))]);
+        d.operations[0].tool.kerf = 1.5;
+        let tp = generate(&d);
+        assert!(tp.cuts.iter().all(|c| c.profile_start > 0), "every cut has a lead-in");
+        assert!(!tp.warnings.iter().any(|w| w.contains("lead")), "{:?}", tp.warnings);
+    }
+
 }

@@ -20,15 +20,28 @@ self.addEventListener("activate", (e) => {
 self.addEventListener("fetch", (e) => {
   const req = e.request;
   if (req.method !== "GET" || new URL(req.url).origin !== self.location.origin) return;
+  // Range requests (media seeking) get partial answers: leave those to the browser.
+  if (req.headers.has("range")) return;
   e.respondWith(
     fetch(req)
       .then((res) => {
-        if (res.ok) {
+        // Only whole, successful answers are kept (not 206 partial or error pages).
+        if (res.status === 200 && res.type === "basic") {
           const copy = res.clone();
-          caches.open(CACHE).then((c) => c.put(req, copy));
+          e.waitUntil(caches.open(CACHE).then((c) => c.put(req, copy)));
         }
         return res;
       })
-      .catch(() => caches.match(req, { ignoreSearch: true }).then((hit) => hit || caches.match("index.html")))
+      .catch(async () => {
+        const hit = await caches.match(req, { ignoreSearch: true });
+        if (hit) return hit;
+        // Offline and not cached: a page visit gets the app; a script or the .wasm must fail
+        // as itself, not come back as an HTML page.
+        if (req.mode === "navigate") {
+          const page = await caches.match("index.html");
+          if (page) return page;
+        }
+        return Response.error();
+      })
   );
 });

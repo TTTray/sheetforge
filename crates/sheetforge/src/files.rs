@@ -148,8 +148,20 @@ fn download(name: &str, bytes: &[u8]) -> Result<(), String> {
     let a: web_sys::HtmlAnchorElement = doc.create_element("a").map_err(err)?.dyn_into().map_err(|_| "no anchor".to_string())?;
     a.set_href(&url);
     a.set_download(name);
+    // Firefox and Safari only download from a link that's in the page, and need the file's URL
+    // to stay valid until the download has started: add the link, click it, take it away, and
+    // free the URL a minute later.
+    let body = doc.body().ok_or("no page body")?;
+    let _ = a.set_attribute("style", "display:none");
+    body.append_child(&a).map_err(err)?;
     a.click();
-    let _ = web_sys::Url::revoke_object_url(&url);
+    a.remove();
+    let free = wasm_bindgen::closure::Closure::once_into_js(move || {
+        let _ = web_sys::Url::revoke_object_url(&url);
+    });
+    if let Some(w) = web_sys::window() {
+        let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(free.unchecked_ref(), 60_000);
+    }
     Ok(())
 }
 

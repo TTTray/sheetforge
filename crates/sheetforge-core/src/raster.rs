@@ -400,7 +400,7 @@ fn loop_parents(cs: &[Contour]) -> Vec<Option<usize>> {
     let bbs: Vec<crate::geom::BBox> = cs.iter().map(|c| c.bbox()).collect();
     let areas: Vec<f64> = cs.iter().map(|c| if c.closed { c.area().abs() } else { 0.0 }).collect();
     let mut order: Vec<usize> = (0..cs.len()).collect();
-    order.sort_by(|&a, &b| areas[b].partial_cmp(&areas[a]).unwrap());
+    order.sort_by(|&a, &b| areas[b].total_cmp(&areas[a]));
     let mut parent = vec![None; cs.len()];
     for (k, &i) in order.iter().enumerate() {
         let probe = match polys[i].first() {
@@ -428,7 +428,7 @@ fn piece_report(cs: &[Contour], parent: &[Option<usize>]) -> Option<(usize, usiz
         }
         d
     };
-    let main = (0..cs.len()).filter(|&i| parent[i].is_none() && cs[i].closed).max_by(|&a, &b| cs[a].area().abs().partial_cmp(&cs[b].area().abs()).unwrap())?;
+    let main = (0..cs.len()).filter(|&i| parent[i].is_none() && cs[i].closed).max_by(|&a, &b| cs[a].area().abs().total_cmp(&cs[b].area().abs()))?;
     let loose = (0..cs.len()).filter(|&i| i != main && parent[i].is_none()).count();
     let islands = (0..cs.len()).filter(|&i| depth(i) % 2 == 0 && depth(i) >= 2).count();
     Some((main, loose, islands))
@@ -637,7 +637,7 @@ fn homography(src: &[V2; 4], dst: &[V2; 4]) -> Option<[f64; 9]> {
     }
     // Gaussian elimination with partial pivoting.
     for col in 0..8 {
-        let piv = (col..8).max_by(|&a, &b| m[a][col].abs().partial_cmp(&m[b][col].abs()).unwrap())?;
+        let piv = (col..8).max_by(|&a, &b| m[a][col].abs().total_cmp(&m[b][col].abs()))?;
         if m[piv][col].abs() < 1e-12 {
             return None;
         }
@@ -667,6 +667,9 @@ pub fn warp_perspective(img: &image::RgbaImage, corners: [V2; 4], out_w: u32, ou
     // Map output pixels back into the photo.
     let h = homography(&dst, &corners).ok_or("those four corners don't make a usable shape")?;
     let (iw, ih) = (img.width() as i64, img.height() as i64);
+    if iw == 0 || ih == 0 {
+        return Err("the photo is empty (0 pixels)".into());
+    }
     let px = |x: i64, y: i64| -> [f64; 4] {
         let p = img.get_pixel(x.clamp(0, iw - 1) as u32, y.clamp(0, ih - 1) as u32).0;
         [p[0] as f64, p[1] as f64, p[2] as f64, p[3] as f64]
@@ -678,6 +681,11 @@ pub fn warp_perspective(img: &image::RgbaImage, corners: [V2; 4], out_w: u32, ou
             let w = h[6] * x + h[7] * y + h[8];
             let sx = (h[0] * x + h[1] * y + h[2]) / w - 0.5;
             let sy = (h[3] * x + h[4] * y + h[5]) / w - 0.5;
+            // On or past the horizon of the mapping: nothing in the photo lands here.
+            if !sx.is_finite() || !sy.is_finite() || sx.abs() > 1e7 || sy.abs() > 1e7 {
+                out.put_pixel(ox, oy, image::Rgba([255, 255, 255, 255]));
+                continue;
+            }
             let (x0, y0) = (sx.floor() as i64, sy.floor() as i64);
             let (fx, fy) = (sx - x0 as f64, sy - y0 as f64);
             let (a, b, c, d) = (px(x0, y0), px(x0 + 1, y0), px(x0, y0 + 1), px(x0 + 1, y0 + 1));
@@ -767,9 +775,9 @@ pub fn order_corners(pts: &[V2]) -> Option<[V2; 4]> {
     let c = pts.iter().fold(V2::ZERO, |a, p| a + *p) * 0.25;
     let mut v: Vec<V2> = pts.to_vec();
     // Clockwise on screen (y down) from the top-left.
-    v.sort_by(|a, b| (a.y - c.y).atan2(a.x - c.x).partial_cmp(&(b.y - c.y).atan2(b.x - c.x)).unwrap());
+    v.sort_by(|a, b| (a.y - c.y).atan2(a.x - c.x).total_cmp(&(b.y - c.y).atan2(b.x - c.x)));
     // atan2 order starts at the left (-π): rotate so the corner with the smallest x+y leads.
-    let start = (0..4).min_by(|&i, &j| (v[i].x + v[i].y).partial_cmp(&(v[j].x + v[j].y)).unwrap())?;
+    let start = (0..4).min_by(|&i, &j| (v[i].x + v[i].y).total_cmp(&(v[j].x + v[j].y)))?;
     v.rotate_left(start);
     Some([v[0], v[1], v[2], v[3]])
 }

@@ -459,7 +459,7 @@ fn pattern_window(app: &mut App, ctx: &egui::Context) {
         .filter(|e| app.sel.contains(&e.id))
         .flat_map(|e| e.contours.iter())
         .filter(|c| c.closed)
-        .max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap())
+        .max_by(|a, b| a.area().abs().total_cmp(&b.area().abs()))
         .cloned();
     let mut go = false;
     egui::Window::new("Pattern fill").open(&mut open).default_width(300.0).show(ctx, |ui| {
@@ -624,8 +624,10 @@ fn kerf_window(app: &mut App, ctx: &egui::Context) {
         app.dialogs.kerf_meas_hole = app.dialogs.kerf_hole;
     }
     if let Some(k) = apply
-        && let Some(op) = app.doc.operations.first_mut()
+        && !app.doc.operations.is_empty()
     {
+        app.checkpoint();
+        let op = &mut app.doc.operations[0];
         op.tool.kerf = k;
         app.dialogs.kerf_used = k;
         app.status_msg = (format!("Kerf set to {} {}", u.fmt(k), u.suffix()), app.time);
@@ -925,6 +927,7 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
         let wmm = app.dialogs.trace.as_ref().map(|t| if t.halftone { t.ht.width_mm } else { t.ro.width_mm }).unwrap_or(300.0);
         let path = app.dialogs.trace.as_ref().map(|t| t.path.display().to_string()).unwrap_or_default();
         app.checkpoint();
+        app.underlay_failed = None;
         app.doc.underlay = Some(sheetforge_core::doc::Underlay { path, pos: v2(12.7, 12.7), width: wmm, opacity: 0.5, visible: true });
         app.dialogs.trace = None;
         app.status("Reference image placed — trace over it with Points, Polyline or Sketch (set it up under Sheet & machine)".into());
@@ -961,7 +964,7 @@ fn straighten_ui(ui: &mut egui::Ui, st: &mut TraceState, img: &std::sync::Arc<im
     // Pick / drag corners.
     if let Some(m) = resp.interact_pointer_pos() {
         if resp.drag_started() || resp.clicked() {
-            let near = sg.corners.iter().enumerate().map(|(i, c)| (i, to_s(*c).distance(m))).filter(|(_, d)| *d < 14.0).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap()).map(|(i, _)| i);
+            let near = sg.corners.iter().enumerate().map(|(i, c)| (i, to_s(*c).distance(m))).filter(|(_, d)| *d < 14.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(i, _)| i);
             sg.drag = near;
             if near.is_none() && sg.corners.len() < 4 && resp.clicked() {
                 sg.corners.push(to_i(m));
@@ -1559,6 +1562,7 @@ fn array_window(app: &mut App, ctx: &egui::Context) {
     let mut open = app.dialogs.array_open;
     let u = app.doc.units;
     let mut apply = false;
+    let mut common_line = false;
     egui::Window::new("Array").open(&mut open).default_width(300.0).show(ctx, |ui| {
         let d = &mut app.dialogs;
         ui.horizontal(|ui| {
@@ -1607,11 +1611,7 @@ fn array_window(app: &mut App, ctx: &egui::Context) {
             {
                 d.array_dx = kerf;
                 d.array_dy = kerf;
-                for op in &mut app.doc.operations {
-                    if op.tabs == 0 {
-                        op.common_line = true;
-                    }
-                }
+                common_line = true;
             }
         }
         if d.array_kind == ArrayKind::Circular && ui.small_button("Centre = sheet centre").clicked() {
@@ -1622,6 +1622,14 @@ fn array_window(app: &mut App, ctx: &egui::Context) {
         }
     });
     app.dialogs.array_open = open;
+    if common_line {
+        app.checkpoint();
+        for op in &mut app.doc.operations {
+            if op.tabs == 0 {
+                op.common_line = true;
+            }
+        }
+    }
     if apply && !app.sel.is_empty() {
         let d = &app.dialogs;
         let bb = app.doc.bbox_of(&app.sel);
@@ -1710,6 +1718,9 @@ fn bridge_window(app: &mut App, ctx: &egui::Context) {
             return;
         }
         let contours: Vec<Contour> = ents.iter().flat_map(|e| e.contours.clone()).collect();
+        if contours.is_empty() {
+            return;
+        }
         // Are the selected shapes inside a plate (cut-outs at odd depth) or free-standing?
         let others: Vec<&Contour> = app.doc.entities.iter().filter(|e| !app.sel.contains(&e.id)).flat_map(|e| e.contours.iter()).filter(|c| c.closed).collect();
         let probe = contours[0].start();

@@ -80,7 +80,7 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
             loose.push((e.id, e.bbox()));
         }
     }
-    loops.sort_by(|a, b| b.area.partial_cmp(&a.area).unwrap());
+    loops.sort_by(|a, b| b.area.total_cmp(&a.area));
     let mut parent: Vec<Option<usize>> = vec![None; loops.len()];
     for i in 0..loops.len() {
         let probe = loops[i].c.seg(0).at(0.5);
@@ -130,17 +130,14 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
                     m.entities.push(e);
                 }
             }
-            m.holes.push(p.outer.clone());
-            m.holes.extend(p.holes);
-            m.islands.extend(p.islands);
+            // Two separate solid pieces of one shape (e.g. letters of one text): block their
+            // combined box. Recording the second piece as a hole would let other parts be
+            // nested on top of it.
             m.area += p.area;
-            // Grow the outer to the union bbox so the raster covers both.
             let bb = m.outer.bbox().union(&p.outer.bbox());
-            if !m.outer.bbox().contains_box(&p.outer.bbox()) {
-                m.holes.retain(|_| false);
-                m.islands.clear();
-                m.outer = Contour::rect(bb.min, bb.max);
-            }
+            m.holes.clear();
+            m.islands.clear();
+            m.outer = Contour::rect(bb.min, bb.max);
         } else {
             merged.push(p);
         }
@@ -191,7 +188,7 @@ fn rasterize(loops: &[Vec<V2>], org: V2, cell: f64, w: usize, h: usize) -> Mask 
                 }
             }
         }
-        xs.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        xs.sort_by(|a, b| a.total_cmp(b));
         for pair in xs.chunks(2) {
             if pair.len() < 2 {
                 break;
@@ -279,7 +276,7 @@ fn part_shapes(part: &Part, rotations: &[f64], grow: f64, cell: f64, fill_holes:
     for &rot in rotations {
         let xf = Xform::rotate(rot).then_after(&Xform::translate(-c0));
         let outer = part.outer.transformed(&xf);
-        let Some(grown) = offset_outward(&outer, grow).into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) else { continue };
+        let Some(grown) = offset_outward(&outer, grow).into_iter().max_by(|a, b| a.area().abs().total_cmp(&b.area().abs())) else { continue };
         let mut loops = vec![grown.flatten(cell * 0.25)];
         if fill_holes {
             for h in &part.holes {
@@ -411,10 +408,24 @@ fn paired_units(parts: &[Part], shapes: &[Vec<Shape>], gw: usize, gh: usize) -> 
         let bb = p.outer.bbox();
         ((p.area * 10.0).round() as i64, (bb.w() * 10.0).round() as i64, (bb.h() * 10.0).round() as i64, p.holes.len())
     };
+    // The signature only narrows it down: a mirrored copy (left/right brackets) has the same
+    // area and box. Members must also have the same rasters at every rotation, since the pair
+    // is built from the first member's shape and the rotation indices are shared.
+    let same_shape = |a: usize, b: usize| {
+        shapes[a].len() == shapes[b].len()
+            && shapes[a].iter().zip(&shapes[b]).all(|(x, y)| {
+                if (x.rot - y.rot).abs() > 1e-9 || x.mask.w != y.mask.w || x.mask.h != y.mask.h {
+                    return false;
+                }
+                let diff: u32 = x.mask.rows.iter().zip(&y.mask.rows).map(|(p, q)| (p ^ q).count_ones()).sum();
+                let set: u32 = x.mask.rows.iter().map(|p| p.count_ones()).sum();
+                diff <= (set / 100).max(2)
+            })
+    };
     let mut groups: Vec<((i64, i64, i64, usize), Vec<usize>)> = vec![];
     for (i, p) in parts.iter().enumerate() {
         let s = sig(p);
-        match groups.iter_mut().find(|g| g.0 == s) {
+        match groups.iter_mut().find(|g| g.0 == s && same_shape(g.1[0], i)) {
             Some(g) => g.1.push(i),
             None => groups.push((s, vec![i])),
         }
@@ -619,7 +630,7 @@ pub fn nest_on(doc: &Document, ids: &[Id], kerf: f64, opts: &NestOpts, k: usize)
     let orders_for = |units: &[Unit]| -> Vec<Vec<usize>> {
         let by = |f: &dyn Fn(&Unit) -> f64| {
             let mut o: Vec<usize> = (0..units.len()).collect();
-            o.sort_by(|&a, &b| f(&units[b]).partial_cmp(&f(&units[a])).unwrap());
+            o.sort_by(|&a, &b| f(&units[b]).total_cmp(&f(&units[a])));
             o
         };
         let mut orders = vec![by(&|u| u.area)];
@@ -918,8 +929,9 @@ fn make_copies(doc: &mut Document, ids: &[Id], kerf: f64, opts: &NestOpts, copie
         }
         let r = nest(doc, &all, kerf, opts);
         if !r.unplaced.is_empty() || made >= want {
-            // Drop the copies that didn't fit and stop.
-            let drop: Vec<Id> = r.unplaced.concat();
+            // Drop the copies that didn't fit and stop. Never the user's own original, even
+            // when it doesn't fit (too big for the sheet): that's their drawing.
+            let drop: Vec<Id> = r.unplaced.concat().into_iter().filter(|i| !base.contains(i)).collect();
             doc.remove_entities(&drop);
             all.retain(|i| !drop.contains(i));
             break;
@@ -1096,4 +1108,55 @@ mod tests {
             std::fs::write(p, crate::api::preview_svg(&d, false)).unwrap();
         }
     }
+
+    /// Does any point along a's outline sit inside b (or the other way round)?
+    fn polys_overlap(a: &[V2], b: &[V2]) -> bool {
+        let probe = |p: &[V2], q: &[V2]| {
+            (0..p.len()).any(|i| {
+                let (s, e) = (p[i], p[(i + 1) % p.len()]);
+                (0..20).any(|k| {
+                    let pt = s.lerp(e, k as f64 / 20.0);
+                    // A little inside q, not just touching it.
+                    point_in_poly(q, pt) && Contour::polyline(q, true).distance(pt) > 0.5
+                })
+            })
+        };
+        probe(a, b) || probe(b, a)
+    }
+
+    #[test]
+    fn mirrored_parts_are_not_paired_as_copies() {
+        // Left and right L brackets have the same area and box but aren't the same shape.
+        let l_pts = |m: f64| -> Vec<V2> { [(0.0, 0.0), (100.0, 0.0), (100.0, 20.0), (20.0, 20.0), (20.0, 80.0), (0.0, 80.0)].iter().map(|&(x, y)| v2(x * m, y)).collect() };
+        let mut d = Document::default();
+        d.sheet.w = 400.0;
+        d.sheet.h = 300.0;
+        let l = d.default_layer();
+        let mut ids = vec![];
+        for k in 0..4 {
+            let m = if k % 2 == 0 { 1.0 } else { -1.0 };
+            let pts: Vec<V2> = l_pts(m).into_iter().map(|p| p + v2(600.0 + k as f64 * 250.0, 0.0)).collect();
+            ids.push(d.add_entity(l, vec![Contour::polyline(&pts, true)], None));
+        }
+        let r = nest(&d, &ids, 1.5, &NestOpts { spacing: 3.0, margin: 5.0, rotation_step: 90.0, ..Default::default() });
+        assert_eq!(r.placed.len(), 4);
+        let polys: Vec<Vec<V2>> = r.placed.iter().map(|(ents, xf)| d.entity(ents[0]).unwrap().contours[0].transformed(xf).flatten(0.1)).collect();
+        for i in 0..polys.len() {
+            for j in i + 1..polys.len() {
+                assert!(!polys_overlap(&polys[i], &polys[j]), "parts {i} and {j} overlap");
+            }
+        }
+    }
+
+    #[test]
+    fn fill_sheet_keeps_an_original_too_big_for_the_sheet() {
+        let mut d = Document::default();
+        d.sheet.w = 100.0;
+        d.sheet.h = 100.0;
+        let l = d.default_layer();
+        let id = d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(150.0, 40.0))], None);
+        let _ = nest_copies(&mut d, &[id], 1.5, &NestOpts { spacing: 5.0, margin: 5.0, rotation_step: 0.0, ..Default::default() }, 1, true);
+        assert!(d.entity(id).is_some(), "the user's part was deleted");
+    }
+
 }

@@ -253,11 +253,22 @@ impl Sketch {
                             }
                         }
                         None => {
-                            // Arc–arc: centres and the shared point are collinear.
-                            if let (Curve::Arc { c: ca, .. }, Curve::Arc { c: cb, .. }) = (self.curves[c1], self.curves[c2])
-                                && let Some(p) = self.shared(c1, c2)
-                            {
-                                out.push((x[p] - x[ca]).norm().cross((x[p] - x[cb]).norm()) * 10.0);
+                            let centre_of = |ci: usize| match self.curves[ci] {
+                                Curve::Arc { c, .. } | Curve::Circle { c, .. } => Some(c),
+                                _ => None,
+                            };
+                            if let (Some(ca), Some(cb)) = (centre_of(c1), centre_of(c2)) {
+                                match self.shared(c1, c2) {
+                                    // Arcs meeting at an end: centres and the shared point in line.
+                                    Some(p) => out.push((x[p] - x[ca]).norm().cross((x[p] - x[cb]).norm()) * 10.0),
+                                    // Circles (or arcs) apart: they touch, from outside when they
+                                    // sit side by side, from inside when one is within the other.
+                                    None => {
+                                        let (r1, r2) = (self.radius_of(x, radii, c1), self.radius_of(x, radii, c2));
+                                        let d = (x[ca] - x[cb]).len();
+                                        out.push(if d >= r1.max(r2) { d - (r1 + r2) } else { d - (r1 - r2).abs() });
+                                    }
+                                }
                             }
                         }
                     }
@@ -295,7 +306,10 @@ impl Sketch {
                 Constraint::Angle(c1, c2, deg) => {
                     if let (Some(d1), Some(d2)) = (self.dir(x, c1), self.dir(x, c2)) {
                         let ang = d1.cross(d2).atan2(d1.dot(d2)).abs();
-                        let mut e = ang - deg.to_radians().abs();
+                        // Between two lines the angle is 0–180°: 270° means 90°, 200° means 160°.
+                        let want = deg.abs().rem_euclid(360.0);
+                        let want = if want > 180.0 { 360.0 - want } else { want };
+                        let mut e = ang - want.to_radians();
                         while e > PI {
                             e -= TAU;
                         }
@@ -766,10 +780,10 @@ impl Sketch {
 
     /// Which curve a click at `w` trims, and the removed span (lo, hi) in its parameter.
     fn trim_span(&self, w: V2, tol: f64) -> Option<(usize, f64, f64)> {
-        let ci = (0..self.curves.len()).map(|i| (i, self.curve_distance(i, w))).filter(|x| x.1 <= tol).min_by(|a, b| a.1.partial_cmp(&b.1).unwrap())?.0;
+        let ci = (0..self.curves.len()).map(|i| (i, self.curve_distance(i, w))).filter(|x| x.1 <= tol).min_by(|a, b| a.1.total_cmp(&b.1))?.0;
         let tc = self.curve_param(ci, w);
         let mut ts: Vec<f64> = self.cut_points(ci).into_iter().map(|c| c.0).collect();
-        ts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        ts.sort_by(|a, b| a.total_cmp(b));
         let eps = 1e-7;
         if let Curve::Circle { .. } = self.curves[ci] {
             if ts.is_empty() {
@@ -795,7 +809,7 @@ impl Sketch {
         // the curve that crosses it.
         let mut new_pts: Vec<usize> = vec![];
         let mut point_at = |s: &mut Sketch, t: f64| -> usize {
-            let c = cuts.iter().min_by(|a, b| (a.0 - t).abs().partial_cmp(&(b.0 - t).abs()).unwrap()).copied();
+            let c = cuts.iter().min_by(|a, b| (a.0 - t).abs().total_cmp(&(b.0 - t).abs())).copied();
             match c {
                 Some((_, _, Some(pi), _)) => pi,
                 Some((_, q, None, cutter)) => {
@@ -1071,7 +1085,9 @@ impl Sketch {
             tmp.construction = (0..tmp.curves.len()).filter(|i| !rest.contains(i)).collect();
             let mut new_cs = vec![];
             for c in tmp.contours() {
-                let off = if c.closed { crate::geom::offset_outward(&c, d) } else { crate::geom::offset(&c, -d) };
+                // Closed: + is outward. Open: + is to the left of the chain's direction (as the
+                // Offset button says).
+                let off = if c.closed { crate::geom::offset_outward(&c, d) } else { crate::geom::offset(&c, d) };
                 new_cs.extend(off);
             }
             if new_cs.is_empty() {
@@ -1145,6 +1161,27 @@ impl Sketch {
             {
                 k.set_value(v * s);
             }
+        }
+        // Horizontal / vertical are about the sheet's axes, not the shape: after a quarter turn
+        // they swap, after a half turn they stay, and at any other angle they no longer hold
+        // (keeping them would pull the turned sketch back crooked on the next solve).
+        let d = xf.apply(crate::geom::v2(1.0, 0.0)) - xf.apply(crate::geom::V2::ZERO);
+        let turns = d.y.atan2(d.x) / std::f64::consts::FRAC_PI_2;
+        let q = turns.round();
+        if (turns - q).abs() < 1e-6 {
+            if (q as i64).rem_euclid(2) == 1 {
+                for k in &mut self.constraints {
+                    *k = match *k {
+                        Constraint::Horizontal(c) => Constraint::Vertical(c),
+                        Constraint::Vertical(c) => Constraint::Horizontal(c),
+                        Constraint::HDistance(a, b, v) => Constraint::VDistance(a, b, v),
+                        Constraint::VDistance(a, b, v) => Constraint::HDistance(a, b, v),
+                        k => k,
+                    };
+                }
+            }
+        } else {
+            self.constraints.retain(|k| !matches!(k, Constraint::Horizontal(_) | Constraint::Vertical(_) | Constraint::HDistance(..) | Constraint::VDistance(..)));
         }
     }
 
@@ -1275,6 +1312,10 @@ pub fn parse_length(text: &str, default_mm_per_unit: f64) -> Option<f64> {
         frac(&num)?
     };
     let v = v * scale;
+    // "nan", "inf" and overflowing numbers parse as floats but aren't lengths.
+    if !v.is_finite() {
+        return None;
+    }
     Some(if neg { -v } else { v })
 }
 
@@ -1282,7 +1323,7 @@ pub fn parse_length(text: &str, default_mm_per_unit: f64) -> Option<f64> {
 fn solve_linear(a: &mut [f64], b: &[f64], n: usize) -> Option<Vec<f64>> {
     let mut b = b.to_vec();
     for col in 0..n {
-        let piv = (col..n).max_by(|&i, &j| a[i * n + col].abs().partial_cmp(&a[j * n + col].abs()).unwrap())?;
+        let piv = (col..n).max_by(|&i, &j| a[i * n + col].abs().total_cmp(&a[j * n + col].abs()))?;
         if a[piv * n + col].abs() < 1e-300 {
             return None;
         }
@@ -1324,7 +1365,7 @@ fn matrix_rank(a: &mut [f64], m: usize, n: usize, tol: f64) -> usize {
         if row >= m {
             break;
         }
-        let piv = (row..m).max_by(|&i, &j| a[i * n + col].abs().partial_cmp(&a[j * n + col].abs()).unwrap()).unwrap();
+        let piv = (row..m).max_by(|&i, &j| a[i * n + col].abs().total_cmp(&a[j * n + col].abs())).unwrap();
         if a[piv * n + col].abs() <= tol * scale {
             continue;
         }
@@ -1635,4 +1676,35 @@ mod dof_tests {
         let pv = s.trim_preview(v2(50.0, 0.0), 1.0);
         assert!(pv.is_none(), "the gap is empty now");
     }
+
+    #[test]
+    fn sketch_fixes_from_review() {
+        // Lengths that aren't numbers are refused.
+        for t in ["nan", "inf", "-inf", "1e400"] {
+            assert_eq!(parse_length(t, 25.4), None, "{t}");
+        }
+        // A quarter turn swaps horizontal and vertical; another angle drops them.
+        let mut s = Sketch::default();
+        let a = s.add_point(crate::geom::v2(0.0, 0.0));
+        let b = s.add_point(crate::geom::v2(10.0, 0.0));
+        s.curves.push(Curve::Line { a, b });
+        let l = s.curves.len() - 1;
+        s.constraints.push(Constraint::Horizontal(l));
+        let mut q = s.clone();
+        q.transform(&crate::geom::Xform::rotate(std::f64::consts::FRAC_PI_2));
+        assert_eq!(q.constraints, vec![Constraint::Vertical(l)]);
+        let mut r = s.clone();
+        r.transform(&crate::geom::Xform::rotate(0.3));
+        assert!(r.constraints.is_empty());
+        let before = r.points[b].p;
+        r.solve(None);
+        assert!(r.points[b].p.dist(before) < 1e-6, "the turned line stays where it was put");
+        // Open chains offset to the left for a positive distance.
+        let mut o = s.clone();
+        o.constraints.clear();
+        let new = o.offset_curves(&[l], 2.0).unwrap();
+        let ys: Vec<f64> = new.iter().flat_map(|&ci| o.curves[ci].points()).map(|p| o.points[p].p.y).collect();
+        assert!(ys.iter().all(|&y| (y - 2.0).abs() < 1e-6), "{ys:?}");
+    }
+
 }

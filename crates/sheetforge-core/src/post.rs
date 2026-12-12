@@ -246,6 +246,8 @@ impl Post {
         base.insert("probe_slow_dist", Val::Num(m.probe_slow_dist * sc));
         base.insert("probe_slow_feed", Val::Num(m.probe_slow_feed * sc));
         base.insert("switch_offset", Val::Num(m.switch_offset * sc));
+        // Path blending tolerance (LinuxCNC G64 P): 0.1 mm in the program's units.
+        base.insert("blend_tol", Val::Num(0.1 * sc));
         base.insert("material", Val::Str(input.doc.sheet.material.clone()));
         base.insert("thickness", Val::Num(input.doc.sheet.thickness * sc));
         let max_feed = input.toolpath.cuts.iter().map(|c| c.feed).fold(0.0, f64::max) * sc;
@@ -299,15 +301,23 @@ impl Post {
             v.insert("pierce_height", Val::Num(ph * sc));
             v.insert("cut_height", Val::Num(t.cut_height * sc));
             // A common-line piece starts in an existing kerf: nothing to pierce.
-            v.insert("pierce_delay", Val::Num(if cut.mark { op.hole.mark_delay } else if cut.edge_start { 0.0 } else { t.pierce_delay }));
+            let delay = if cut.mark { op.hole.mark_delay } else if cut.edge_start { 0.0 } else { t.pierce_delay };
+            v.insert("pierce_delay", Val::Num(delay));
             v.insert("edge_start", Val::Bool(cut.edge_start));
             v.insert("mark", Val::Bool(cut.mark));
-            v.insert("pierce_delay_ms", Val::Num((t.pierce_delay * 1000.0).round()));
+            v.insert("pierce_delay_ms", Val::Num((delay * 1000.0).round()));
             v.insert("end_delay", Val::Num(t.end_delay));
             v.insert("plunge_rate", Val::Num(t.plunge_rate * sc));
             v.insert("feed", Val::Num(cut.feed * sc));
-            v.insert("ihs", Val::Bool(t.ihs && t.pierce_height > 0.0 && t.cut_height > 0.0));
-            v.insert("thc", Val::Bool(cut.thc && !cut.mark));
+            // A machine without a powered Z can't probe or change height, and one without THC
+            // must never get THC commands, whatever the tool's cut chart says.
+            let ihs = m.has_z && t.ihs && t.pierce_height > 0.0 && t.cut_height > 0.0;
+            let thc = m.has_thc && cut.thc && !cut.mark;
+            v.insert("ihs", Val::Bool(ihs));
+            // Drop to cut height after the pierce: not for a drill mark (the torch is still lit
+            // and about to go out; lowering it would only widen the mark).
+            v.insert("plunge", Val::Bool(ihs && !cut.mark));
+            v.insert("thc", Val::Bool(thc));
             v.insert("small_hole", Val::Bool(cut.small_hole));
 
             if last_op != Some(cut.op) {
@@ -334,7 +344,7 @@ impl Post {
             last_feed = None; // pierce block may have set its own feed (plunge)
             let feed_out = cut.feed * sc;
             let mut p = cut.pierce;
-            let lockable = cut.thc && !cut.mark && !self.thc_lock.is_empty();
+            let lockable = thc && !self.thc_lock.is_empty();
             for (mi, mv) in cut.moves.iter().enumerate() {
                 if lockable {
                     if cut.thc_lock.iter().any(|r| r.0 == mi) {
@@ -394,6 +404,11 @@ impl Post {
                 }
             }
             pos = p;
+            // A lock that runs to the very end of the cut: switch THC back on (the next cut
+            // expects it on; some controllers keep the lock until told otherwise).
+            if lockable && !self.thc_unlock.is_empty() && cut.thc_lock.iter().any(|r| r.1 >= cut.moves.len()) {
+                em.push_block(&expand(&self.thc_unlock, &v, d));
+            }
             if cut.pause_after && !self.cut_pause.is_empty() {
                 em.push_block(&expand(&self.cut_pause, &v, d));
             } else {
@@ -445,8 +460,8 @@ pub fn dry_run(gcode: &str) -> String {
     out.push_str("(DRY RUN - torch disabled)\n");
     for (i, line) in gcode.lines().enumerate() {
         let t = line.trim();
-        let code = t.split(['(', ';']).next().unwrap_or("").trim().to_ascii_uppercase();
-        let fires = code.split_whitespace().any(|w| w == "M3" || w == "M03" || w == "M4" || w == "M04" || w == "H1");
+        let code = t.split(['(', ';']).next().unwrap_or("").to_ascii_uppercase();
+        let fires = words(&code).any(|(l, n)| (l == 'M' && (n == 3.0 || n == 4.0)) || (l == 'H' && n == 1.0));
         if i == 0 && t.starts_with("(v") {
             // Keep FireControl's version line first.
             out.clear();
@@ -455,13 +470,44 @@ pub fn dry_run(gcode: &str) -> String {
             continue;
         }
         if fires {
-            out.push_str(&format!("(dry run: {t})\n"));
+            // Comments can't nest: the line's own comment brackets become [ ].
+            let quoted: String = t.chars().map(|c| match c {
+                '(' => '[',
+                ')' => ']',
+                c => c,
+            }).collect();
+            out.push_str(&format!("(dry run: {quoted})\n"));
         } else {
             out.push_str(line);
             out.push('\n');
         }
     }
     out
+}
+
+/// The G-code words in a line (comments already removed): `N10M3S1000` gives N10, M3, S1000.
+/// Spaces between words are optional in G-code, so a word ends where the next letter starts.
+fn words(code: &str) -> impl Iterator<Item = (char, f64)> + '_ {
+    let b: Vec<char> = code.chars().filter(|c| !c.is_whitespace()).collect();
+    let mut out = vec![];
+    let mut i = 0;
+    while i < b.len() {
+        let l = b[i];
+        if l.is_ascii_alphabetic() {
+            let mut j = i + 1;
+            while j < b.len() && (b[j].is_ascii_digit() || matches!(b[j], '.' | '-' | '+')) {
+                j += 1;
+            }
+            let num: String = b[i + 1..j].iter().collect();
+            if let Ok(n) = num.parse::<f64>() {
+                out.push((l, n));
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    out.into_iter()
 }
 
 pub fn builtin_posts() -> Vec<Post> {
@@ -500,7 +546,7 @@ G92 Z0.
 G0 Z{pierce_height}{/ihs}
 M3
 {?pierce_delay}G4 P{pierce_delay}{/pierce_delay}
-{?ihs}G1 Z{cut_height} F{plunge_rate}{/ihs}
+{?plunge}G1 Z{cut_height} F{plunge_rate}{/plunge}
 {?thc}H1{/thc}
 """
 line = "G1 X{x} Y{y}{F}"
@@ -533,7 +579,7 @@ decimals = 4
 header = """
 {comment_filename}
 {units_code} G40 G49 G80 G90 G92.1 G94 G97
-G64 P0.004
+G64 P{blend_tol}
 """
 op_start = "{op_comment}"
 rapid = "G0 X{x} Y{y}"
@@ -608,7 +654,7 @@ G92 Z0
 G0 Z{pierce_height}{/ihs}
 M3
 {?pierce_delay}G4 P{pierce_delay}{/pierce_delay}
-{?ihs}G1 Z{cut_height} F{plunge_rate}{/ihs}
+{?plunge}G1 Z{cut_height} F{plunge_rate}{/plunge}
 """
 line = "G1 X{x} Y{y}{F}"
 arc_cw = "G2 X{x} Y{y} I{i} J{j}{F}"
@@ -630,7 +676,7 @@ M30
 mod tests {
     use super::*;
     use crate::cam::{Operation, generate};
-    use crate::geom::{Contour, v2};
+    use crate::geom::{Contour, Seg, V2, v2};
 
     #[test]
     fn dry_run_strips_torch_and_thc() {
@@ -703,6 +749,66 @@ mod tests {
         let mark = &mark[..mark.find("M5").unwrap()];
         assert!(mark.contains("Z0.05"), "mark height in the pierce block: {mark}");
         assert!(mark.contains("P0.25"), "mark time as the dwell: {mark}");
+        // The torch is lit at mark height and must not drop to cut height before it goes out.
+        let after_fire = &mark[mark.find("M3").unwrap()..];
+        assert!(!after_fire.contains("G1 Z"), "lit torch lowered onto the mark: {mark}");
+    }
+
+    #[test]
+    fn machines_without_z_or_thc_get_no_probing_or_thc() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 50.0))], None);
+        d.operations.push(Operation::default()); // default tool: IHS and THC on
+        let tp = generate(&d);
+        let m = crate::library::builtin_machines().into_iter().find(|m| !m.has_z && m.post.contains("FireControl")).expect("no-Z Langmuir");
+        let fc = builtin_posts().into_iter().find(|p| p.name.contains("FireControl")).unwrap();
+        let g = fc.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" });
+        assert!(!g.contains("G38") && !g.contains(" Z") && !g.lines().any(|l| l.trim() == "H1"), "{g}");
+        assert!(g.contains("M3"));
+    }
+
+    #[test]
+    fn dry_run_catches_packed_words_and_keeps_comments_valid() {
+        let g = "G90\nN10M3S1000\nm03\nG1X1H1\nM3 (fire)\nM30\n";
+        let d = dry_run(g);
+        for l in d.lines() {
+            let code = l.split('(').next().unwrap().to_ascii_uppercase();
+            assert!(!words(&code).any(|(c, n)| (c == 'M' && (n == 3.0 || n == 4.0)) || (c == 'H' && n == 1.0)), "{l}");
+            // One comment per line, never nested.
+            assert!(l.matches('(').count() <= 1, "{l}");
+        }
+        assert!(d.contains("M30") && d.contains("G90"));
+    }
+
+    #[test]
+    fn sliver_arcs_never_become_full_circles() {
+        // An arc whose ends meet (left by slicing) must not be posted as a 360° circle.
+        let a = v2(10.0, 0.0);
+        let mv = Move::Arc { to: a + v2(1e-9, 0.0), c: V2::ZERO, ccw: true };
+        let Seg::Arc { sweep, .. } = mv.seg(a) else { panic!() };
+        assert!(sweep.abs() < 1e-6, "{sweep}");
+        let fc = builtin_posts().into_iter().find(|p| p.name.contains("FireControl")).unwrap();
+        assert!(fc.split_move(a, &mv).len() <= 1);
+    }
+
+    #[test]
+    fn thc_lock_to_the_end_of_a_cut_is_released() {
+        // QtPlasmaC holds M62 P2 (THC off) until M63 P2: a lock that runs into the lead-out
+        // must be released before the next cut.
+        let mut d = Document::default();
+        let l = d.default_layer();
+        d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 50.0))], None);
+        let mut op = Operation::default();
+        op.corner_lock = true;
+        d.operations.push(op);
+        let tp = generate(&d);
+        let m = crate::library::builtin_machines().into_iter().find(|m| m.post.contains("QtPlasmaC")).unwrap();
+        let qt = builtin_posts().into_iter().find(|p| p.name.contains("QtPlasmaC")).unwrap();
+        let g = qt.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" });
+        let locks = g.matches("M62 P2").count();
+        assert!(locks > 0, "corner lock should be used: {g}");
+        assert_eq!(locks, g.matches("M63 P2").count(), "every lock released: {g}");
     }
 
     #[test]

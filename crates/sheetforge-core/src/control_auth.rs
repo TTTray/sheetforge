@@ -13,28 +13,31 @@ pub fn token_path(config_dir: &Path) -> PathBuf {
     config_dir.join(TOKEN_FILE)
 }
 
-/// 256 random bits as hex. `RandomState` is seeded from the operating system's random source,
-/// so its hashes can't be guessed from outside the process.
+/// 256 random bits from the operating system's secure random source, as hex.
 pub fn new_token() -> String {
-    use std::collections::hash_map::RandomState;
-    use std::hash::{BuildHasher, Hasher};
-    let mut out = String::with_capacity(64);
-    for i in 0..4u64 {
-        let mut h = RandomState::new().build_hasher();
-        h.write_u64(i);
-        h.write_u128(web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
-        h.write_u32(std::process::id());
-        out.push_str(&format!("{:016x}", h.finish()));
+    let mut b = [0u8; 32];
+    if getrandom::fill(&mut b).is_err() {
+        // No OS randomness (shouldn't happen): fall back to hashing with per-process random keys.
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        for (i, chunk) in b.chunks_mut(8).enumerate() {
+            let mut h = RandomState::new().build_hasher();
+            h.write_usize(i);
+            h.write_u128(web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+            chunk.copy_from_slice(&h.finish().to_le_bytes());
+        }
     }
-    out
+    b.iter().map(|x| format!("{x:02x}")).collect()
 }
 
-/// Save the token where only this user can read it.
+/// Save the token where only this user can read it. Written to a private temporary file first
+/// and then renamed over the old one, so there's never a moment with no token or a readable one.
+/// (On Windows the config folder under %APPDATA% is already private to the user.)
 pub fn write_token(config_dir: &Path, token: &str) -> std::io::Result<()> {
     std::fs::create_dir_all(config_dir)?;
     let path = token_path(config_dir);
-    // Replace any old file (it may have wider permissions, or be a link somewhere else).
-    let _ = std::fs::remove_file(&path);
+    let tmp = config_dir.join(format!("{TOKEN_FILE}.{}.tmp", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -43,8 +46,14 @@ pub fn write_token(config_dir: &Path, token: &str) -> std::io::Result<()> {
         opts.mode(0o600);
     }
     use std::io::Write;
-    let mut f = opts.open(&path)?;
-    f.write_all(token.as_bytes())
+    let mut f = opts.open(&tmp)?;
+    f.write_all(token.as_bytes())?;
+    f.sync_all()?;
+    drop(f);
+    // rename replaces a link at `path` rather than writing through it.
+    std::fs::rename(&tmp, &path).inspect_err(|_| {
+        let _ = std::fs::remove_file(&tmp);
+    })
 }
 
 pub fn read_token(config_dir: &Path) -> Option<String> {

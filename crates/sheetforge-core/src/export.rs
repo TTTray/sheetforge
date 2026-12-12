@@ -78,7 +78,9 @@ pub fn contour_path(c: &Contour, height: f64, minx: f64) -> String {
 
 pub fn export_svg(doc: &Document) -> String {
     let bb = doc.bbox();
-    let (minx, miny, w, h) = if bb.is_empty() { (0.0, 0.0, 10.0, 10.0) } else { (bb.min.x, bb.min.y, bb.w(), bb.h()) };
+    // A drawing that's one straight line has no width or height: give it a hair of size so
+    // viewers still show it.
+    let (minx, miny, w, h) = if bb.is_empty() { (0.0, 0.0, 10.0, 10.0) } else { (bb.min.x, bb.min.y, bb.w().max(0.1), bb.h().max(0.1)) };
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -88,6 +90,17 @@ pub fn export_svg(doc: &Document) -> String {
         let [r, g, b] = l.color;
         let _ = writeln!(s, r##"  <g id="{}" fill="none" stroke="#{r:02x}{g:02x}{b:02x}" stroke-width="0.2">"##, xml_escape(&l.name));
         for e in doc.entities.iter().filter(|e| e.layer == l.id) {
+            for c in &e.contours {
+                let _ = writeln!(s, r#"    <path d="{}"/>"#, contour_path(c, h + miny, minx));
+            }
+        }
+        s.push_str("  </g>\n");
+    }
+    // Shapes whose layer is gone (a damaged file) still come out.
+    let orphans: Vec<_> = doc.entities.iter().filter(|e| doc.layer(e.layer).is_none()).collect();
+    if !orphans.is_empty() {
+        s.push_str("  <g id=\"Other\" fill=\"none\" stroke=\"#000000\" stroke-width=\"0.2\">\n");
+        for e in orphans {
             for c in &e.contours {
                 let _ = writeln!(s, r#"    <path d="{}"/>"#, contour_path(c, h + miny, minx));
             }

@@ -239,7 +239,7 @@ fn sign(p: &Params) -> Vec<Contour> {
         let mut k = inner;
         for br in &bridges {
             let (u, _) = boolean(&k, br, BoolOp::Union);
-            if let Some(x) = u.into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) {
+            if let Some(x) = u.into_iter().max_by(|a, b| a.area().abs().total_cmp(&b.area().abs())) {
                 k = x;
             }
         }
@@ -366,7 +366,7 @@ pub fn add_bridges(contours: &[Contour], width: f64, vertical: bool, cutout_dept
                 Contour::rect(v2(obb.min.x - 1.0, c.y - width / 2.0), v2(obb.max.x + 1.0, c.y + width / 2.0))
             };
             let (u, _) = boolean(&contours[k], &band, BoolOp::Union);
-            let Some(kb2) = u.into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) else { continue };
+            let Some(kb2) = u.into_iter().max_by(|a, b| a.area().abs().total_cmp(&b.area().abs())) else { continue };
             let mut next = vec![];
             for pc in &pieces {
                 let (pos, _neg) = boolean(pc, &kb2, BoolOp::Subtract);
@@ -525,7 +525,7 @@ pub fn outline(contours: &[Contour], dist: f64, corner_round: bool) -> Vec<Conto
             grown = crate::makers::grow(std::slice::from_ref(*c), dist);
         }
         let _ = corner_round;
-        if let Some(g) = grown.into_iter().max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()) {
+        if let Some(g) = grown.into_iter().max_by(|a, b| a.area().abs().total_cmp(&b.area().abs())) {
             let mut g = g;
             if !g.is_ccw() {
                 g.reverse();

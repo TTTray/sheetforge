@@ -14,12 +14,19 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
       - uses: Swatinem/rust-cache@v2
       - name: Linux deps
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev
-      - name: Test core
-        run: cargo test -p sheetforge-core
+      - name: Test everything
+        run: cargo test --workspace
+      - name: Lint
+        run: cargo clippy --workspace -- -D clippy::correctness
+      - name: Web build compiles
+        if: runner.os == 'Linux'
+        run: rustup target add wasm32-unknown-unknown && cargo check -p sheetforge --target wasm32-unknown-unknown
       - name: Build all (release)
         run: cargo build --release
       - uses: actions/upload-artifact@v4

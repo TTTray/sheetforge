@@ -422,7 +422,7 @@ impl App {
                 .enumerate()
                 .filter(|(_, c)| matches!(c, Curve::Line { .. }))
                 .map(|(i, c)| (i, curve_distance(s, c, w)))
-                .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap());
+                .min_by(|a, b| a.1.total_cmp(&b.1));
             if let Some((ci, d)) = best
                 && d * self.view.scale < 8.0
             {
@@ -567,7 +567,7 @@ impl App {
                 self.status(m);
             }
             Err(e) => {
-                self.do_undo();
+                self.rollback();
                 self.status(e);
             }
         }
@@ -719,7 +719,7 @@ impl App {
         if let Some(r) = self.node.report
             && !r.converged
         {
-            self.do_undo();
+            self.rollback();
             self.status("That constraint conflicts with the others — not added".into());
             return;
         }
@@ -738,12 +738,9 @@ impl App {
         let hov = |r: NodeRef| self.node.hover == Some(r);
         if let Some(Prim::Sketch(s)) = &e.prim {
             // Closed profiles shaded (what will be cut out as a part).
-            let mut tmp = sheetforge_core::Document::default();
-            let l = tmp.default_layer();
-            tmp.add_entity(l, e.contours.clone(), None);
-            for (verts, idx) in crate::canvas::build_metal(&tmp) {
+            for (verts, idx) in crate::makers_ui::metal_meshes(&e.contours).iter() {
                 let mut mesh = egui::Mesh::default();
-                for q in &verts {
+                for q in verts {
                     mesh.colored_vertex(v.w2s(*q), theme::ACCENT.gamma_multiply(0.10));
                 }
                 for t in idx.chunks(3) {
@@ -858,8 +855,7 @@ impl App {
                             self.doc = before;
                             self.status("That value can't be reached with the other constraints".into());
                         } else {
-                            self.undo.push(before);
-                            self.redo.clear();
+                            self.push_undo(before);
                         }
                     }
                     None => self.status(format!("Couldn't read \"{text}\" — try 2.5, 3/4, 1 1/2, 25mm")),

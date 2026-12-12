@@ -190,7 +190,9 @@ fn pro_static(m: &Machine, sheet: (f64, f64, f64)) -> (Mesh, Mesh, Mesh) {
     if t.water_tray {
         let (px0, px1, py0, py1) = (cx - lx + 2.0 * IN, cx + lx - 2.0 * IN, -1.5 * IN, bh + 1.5 * IN);
         s.cuboid(v3(px0, py0, -4.5 * IN), v3(px1, py1, -0.9 * IN), Color32::from_rgb(52, 56, 62));
-        s.quad(v3(px0 + 8.0, py0 + 8.0, -1.0 * IN), v3(px1 - 8.0, py0 + 8.0, -1.0 * IN), v3(px1 - 8.0, py1 - 8.0, -1.0 * IN), v3(px0 + 8.0, py1 - 8.0, -1.0 * IN), Color32::from_rgb(38, 70, 92));
+        // Water just above the pan's top face (under it, the solid pan would hide it).
+        let wz = -0.85 * IN;
+        s.quad(v3(px0 + 8.0, py0 + 8.0, wz), v3(px1 - 8.0, py0 + 8.0, wz), v3(px1 - 8.0, py1 - 8.0, wz), v3(px0 + 8.0, py1 - 8.0, wz), Color32::from_rgb(38, 70, 92));
     }
     // Slats: thin plates running front to back, a centre support and slat holders.
     if t.slat_pitch > 1.0 {
@@ -303,7 +305,7 @@ fn draw_meshes(p: &egui::Painter, pr: &Proj, meshes: &[&Mesh]) {
             list.push((depth / f.pts.len() as f64, pts, col));
         }
     }
-    list.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap());
+    list.sort_by(|a, b| b.0.total_cmp(&a.0));
     for (_, pts, col) in list {
         // Outline only faces with some body: on a sliver (a face seen edge-on) the outline's
         // sharp corner joins shoot out as long spikes.
@@ -356,7 +358,7 @@ fn static_scene(m: &Machine, sheet: (f64, f64, f64), slats: bool) -> (Mesh, Mesh
         let tray = Color32::from_rgb(44, 52, 60);
         s.cuboid(v3(x0 + 10.0, y0 + 10.0, -60.0 - tray_d), v3(x1 - 10.0, y1 - 10.0, -60.0), tray);
         // Water surface just under the slats.
-        s.quad(v3(x0 + 14.0, y0 + 14.0, -64.0), v3(x1 - 14.0, y0 + 14.0, -64.0), v3(x1 - 14.0, y1 - 14.0, -64.0), v3(x0 + 14.0, y1 - 14.0, -64.0), Color32::from_rgb(40, 78, 104));
+        s.quad(v3(x0 + 14.0, y0 + 14.0, -59.0), v3(x1 - 14.0, y0 + 14.0, -59.0), v3(x1 - 14.0, y1 - 14.0, -59.0), v3(x0 + 14.0, y1 - 14.0, -59.0), Color32::from_rgb(40, 78, 104));
     }
     // Top frame rails around the bed.
     s.cuboid(v3(x0, y0, -60.0), v3(x1, y0 + rail, -20.0), frame);
@@ -463,6 +465,9 @@ pub struct TwinState {
     /// Paths cached per track (they never change while the program stays the same).
     pub planned: Vec<Vec<sheetforge_core::V2>>,
     pub rapids: Vec<(sheetforge_core::V2, sheetforge_core::V2)>,
+    /// The table, slats and sheet as last built, and what from (they only change with the
+    /// machine or the sheet).
+    scene: Option<(Machine, (f64, f64, f64), std::rc::Rc<(Mesh, Mesh, Mesh)>)>,
 }
 
 impl Default for TwinState {
@@ -487,6 +492,7 @@ impl Default for TwinState {
             built_from: None,
             planned: vec![],
             rapids: vec![],
+            scene: None,
         }
     }
 }
@@ -811,10 +817,11 @@ impl App {
             let f = (-(scroll as f64) * 0.0015).exp() / zoom as f64;
             self.twin.cam.dist = (self.twin.cam.dist * f).clamp(80.0, 60000.0);
         }
-        if resp.hovered() && ui.input(|i| i.key_pressed(egui::Key::Space)) {
+        let typing = ui.ctx().egui_wants_keyboard_input();
+        if !typing && resp.hovered() && ui.input(|i| i.key_pressed(egui::Key::Space)) {
             self.twin_toggle_play();
         }
-        if ui.input(|i| i.key_pressed(egui::Key::Home)) {
+        if !typing && ui.input(|i| i.key_pressed(egui::Key::Home)) {
             self.twin.t = 0.0;
         }
         // Clock.
@@ -843,11 +850,16 @@ impl App {
         }
         let pr = Proj::new(&self.twin.cam, rect);
         // 1. The table and the sheet.
-        let (frame, slats, sheet) = static_scene(&m, (self.doc.sheet.w, self.doc.sheet.h, th), true);
+        let dims = (self.doc.sheet.w, self.doc.sheet.h, th);
+        if self.twin.scene.as_ref().is_none_or(|(sm, sd, _)| *sm != m || *sd != dims) {
+            self.twin.scene = Some((m.clone(), dims, std::rc::Rc::new(static_scene(&m, dims, true))));
+        }
+        let scene = self.twin.scene.as_ref().map(|s| s.2.clone()).unwrap();
+        let (frame, slats, sheet) = &*scene;
         // Bottom-up layers: everything in a higher layer sits on top of the one below.
-        draw_meshes(&p, &pr, &[&frame]);
-        draw_meshes(&p, &pr, &[&slats]);
-        draw_meshes(&p, &pr, &[&sheet]);
+        draw_meshes(&p, &pr, &[frame]);
+        draw_meshes(&p, &pr, &[slats]);
+        draw_meshes(&p, &pr, &[sheet]);
         // 2. Paths on the sheet surface.
         let zs = th + 0.3;
         let line3 = |pts: &[sheetforge_core::V2]| -> Vec<Pos2> { pts.iter().filter_map(|q| pr.p(v3(q.x, q.y, zs)).map(|x| x.0)).collect() };

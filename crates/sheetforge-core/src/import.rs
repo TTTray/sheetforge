@@ -221,6 +221,7 @@ fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Impor
     let hidden: std::collections::HashSet<String> = drawing.layers().filter(|l| !l.is_layer_on || l.name.eq_ignore_ascii_case("defpoints")).map(|l| l.name.clone()).collect();
     let mut hidden_count = 0usize;
     DXF_BUDGET.with(|b| b.set(DXF_MAX_ENTITIES));
+    DXF_HIDDEN.with(|h| *h.borrow_mut() = hidden.clone());
     for e in drawing.entities() {
         if hidden.contains(&e.common.layer) || e.common.is_visible == false {
             hidden_count += 1;
@@ -256,6 +257,8 @@ fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Impor
 const DXF_MAX_ENTITIES: usize = 2_000_000;
 thread_local! {
     static DXF_BUDGET: std::cell::Cell<usize> = const { std::cell::Cell::new(DXF_MAX_ENTITIES) };
+    /// Layers of the drawing being imported that are switched off (or Defpoints).
+    static DXF_HIDDEN: std::cell::RefCell<std::collections::HashSet<String>> = std::cell::RefCell::new(Default::default());
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -271,6 +274,12 @@ fn dxf_entity(
     parent_layer: Option<&str>,
 ) {
     use dxf::entities::EntityType as T;
+    // Inside blocks too: hidden entities and ones on switched-off or Defpoints layers are never
+    // cut (top-level ones are filtered and counted by the caller).
+    if depth > 0 && (!e.common.is_visible || DXF_HIDDEN.with(|h| h.borrow().contains(&e.common.layer))) {
+        *skipped.entry("hidden entity inside a block").or_default() += 1;
+        return;
+    }
     // Every entity (and every block copy) spends from the budget; at zero, stop.
     if DXF_BUDGET.with(|b| {
         let left = b.get();
@@ -300,11 +309,17 @@ fn dxf_entity(
         T::Circle(c) => add(Contour::circle(p(&c.center), c.radius).transformed(&ocs(&c.normal)), loose, out),
         T::Arc(a) => {
             let s = a.start_angle.to_radians();
-            let mut e_ang = a.end_angle.to_radians();
-            while e_ang <= s {
-                e_ang += std::f64::consts::TAU;
+            let e_ang = a.end_angle.to_radians();
+            if !s.is_finite() || !e_ang.is_finite() {
+                *skipped.entry("broken arc").or_default() += 1;
+                return;
             }
-            add(Contour::arc(p(&a.center), a.radius, s, e_ang - s).transformed(&ocs(&a.normal)), loose, out)
+            // Counter-clockwise from start to end, less than a turn; equal angles = full circle.
+            // (Worked out directly: stepping by 360° from a huge angle would never finish.)
+            let tau = std::f64::consts::TAU;
+            let sweep = (e_ang - s).rem_euclid(tau);
+            let sweep = if sweep < 1e-12 { tau } else { sweep };
+            add(Contour::arc(p(&a.center), a.radius, s.rem_euclid(tau), sweep).transformed(&ocs(&a.normal)), loose, out)
         }
         T::LwPolyline(pl) => {
             let verts: Vec<Vertex> = pl.vertices.iter().map(|v| Vertex { p: v2(v.x, v.y), b: v.bulge }).collect();
@@ -319,7 +334,7 @@ fn dxf_entity(
         }
         T::Polyline(pl) => {
             let verts: Vec<Vertex> = pl.vertices().map(|v| Vertex { p: v2(v.location.x, v.location.y), b: v.bulge }).collect();
-            let mut c = Contour::new(verts, pl.is_closed());
+            let mut c = Contour::new(verts, pl.is_closed()).transformed(&ocs(&pl.normal));
             c.cleanup(1e-9);
             add(c, loose, out)
         }
@@ -453,6 +468,10 @@ pub fn import_svg(data: &[u8], fontdb: Option<std::sync::Arc<fontdb::Database>>,
     let mut out = Imported::default();
     let mut loose: Vec<Contour> = vec![];
     walk_svg(tree.root(), &mut |path: &usvg::Path| {
+        // visibility="hidden" paths are kept by the SVG reader but shouldn't be cut.
+        if !path.is_visible() {
+            return;
+        }
         let t = path.abs_transform();
         let map = |x: f32, y: f32| -> V2 {
             let (x, y) = (x as f64, y as f64);
@@ -555,7 +574,13 @@ pub fn load_image(path: &std::path::Path) -> Result<image::RgbaImage, String> {
 /// Trace a raster image into closed contours (mm), bottom-left at the origin.
 pub fn trace_image(img: &image::RgbaImage, t: &TraceOpts) -> Result<Imported, String> {
     let (w, h) = img.dimensions();
-    let mut pixels = Vec::with_capacity((w * h * 4) as usize);
+    if w == 0 || h == 0 {
+        return Err("The picture is empty (0 pixels)".into());
+    }
+    if w as u64 * h as u64 > 100_000_000 {
+        return Err(format!("The picture is too big to trace ({w} × {h} pixels); shrink it below 100 megapixels"));
+    }
+    let mut pixels = Vec::with_capacity(w as usize * h as usize * 4);
     for p in img.pixels() {
         let [r, g, b, a] = p.0;
         // Composite onto white so transparent areas count as background.

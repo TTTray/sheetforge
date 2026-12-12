@@ -379,6 +379,9 @@ impl Contour {
     }
     /// Open arc from start angle with signed sweep (radians).
     pub fn arc(c: V2, r: f64, start: f64, sweep: f64) -> Self {
+        // More than once round is still one circle (and a huge sweep would mean billions of
+        // points).
+        let sweep = if sweep.is_finite() { sweep.clamp(-TAU, TAU) } else { 0.0 };
         let n = (sweep.abs() / (PI * 0.999)).ceil().max(1.0) as usize;
         let mut verts = Vec::new();
         let step = sweep / n as f64;
@@ -835,7 +838,7 @@ pub fn trim_contour(c: &Contour, cutters: &[&Contour], click: V2) -> Option<Vec<
     }
     let end = n as f64;
     cuts.retain(|&x| x > 1e-7 && x < end - 1e-7 || c.closed);
-    cuts.sort_by(|a, b| a.partial_cmp(b).unwrap());
+    cuts.sort_by(|a, b| a.total_cmp(b));
     cuts.dedup_by(|a, b| (*a - *b).abs() < 1e-7);
     if cuts.is_empty() {
         return Some(vec![]); // nothing crosses it: the whole thing goes

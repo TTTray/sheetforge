@@ -88,6 +88,10 @@ pub struct App {
     pub saved_doc: Document,
     pub undo: Vec<Document>,
     pub redo: Vec<Document>,
+    /// Redo steps cleared by the last checkpoint (restored if that edit is rolled back).
+    redo_stash: Vec<Document>,
+    /// Counts undo steps taken (to tell whether something already recorded one this frame).
+    pub undo_serial: u64,
     pub last_checkpoint: (String, f64),
     pub sel: Vec<Id>,
     pub view: View,
@@ -98,7 +102,8 @@ pub struct App {
     font_rx: Option<Receiver<FontLib>>,
     pub lib: Library,
     pub toolpath: Option<Toolpath>,
-    tp_source: Option<(Vec<Entity>, Vec<Operation>)>,
+    /// What the current toolpath was made from (everything `cam::generate` and the sim read).
+    tp_source: Option<TpSource>,
     pub tp_gen: u64,
     pub sim: Sim,
     /// The Simulate workspace (3D twin).
@@ -135,6 +140,8 @@ pub struct App {
     pub node: crate::sketch_ui::NodeState,
     pub inbox: Option<PathBuf>,
     pub underlay_tex: Option<(String, egui::TextureHandle, [usize; 2])>,
+    /// A reference picture that couldn't be loaded (not retried every frame).
+    pub underlay_failed: Option<String>,
     inbox_seen: std::collections::HashMap<PathBuf, u64>,
     last_inbox_poll: f64,
     /// The inbox folder as the background watcher sees it.
@@ -280,6 +287,8 @@ impl App {
             path: None,
             undo: vec![],
             redo: vec![],
+            redo_stash: vec![],
+            undo_serial: 0,
             last_checkpoint: (String::new(), 0.0),
             sel: vec![],
             view: View::default(),
@@ -323,6 +332,7 @@ impl App {
             node: Default::default(),
             inbox: Some(default_inbox()),
             underlay_tex: None,
+            underlay_failed: None,
             inbox_seen: Default::default(),
             last_inbox_poll: 0.0,
             inbox_watch: Default::default(),
@@ -431,13 +441,34 @@ impl App {
         self.status_msg = (s, self.time);
     }
 
-    pub fn checkpoint(&mut self) {
-        self.undo.push(self.doc.clone());
-        if self.undo.len() > 200 {
-            self.undo.remove(0);
+    /// How many steps Undo keeps (each is a whole drawing).
+    const UNDO_LIMIT: usize = 200;
+
+    /// Record `before` as an undo step (the one way onto the undo stack).
+    pub fn push_undo(&mut self, before: Document) {
+        self.undo_serial += 1;
+        self.undo.push(before);
+        if self.undo.len() > Self::UNDO_LIMIT {
+            let extra = self.undo.len() - Self::UNDO_LIMIT;
+            self.undo.drain(..extra);
         }
-        self.redo.clear();
+        // Kept until the next step, so a change that fails can put Redo back (see `rollback`).
+        self.redo_stash = std::mem::take(&mut self.redo);
         self.last_checkpoint = (String::new(), self.time);
+    }
+
+    pub fn checkpoint(&mut self) {
+        self.push_undo(self.doc.clone());
+    }
+
+    /// An edit right after `checkpoint` didn't work: put the drawing back as it was, without
+    /// adding a Redo step and without losing the Redo history the checkpoint cleared.
+    pub fn rollback(&mut self) {
+        if let Some(d) = self.undo.pop() {
+            self.doc = d;
+            self.redo = std::mem::take(&mut self.redo_stash);
+            self.after_doc_swap();
+        }
     }
 
     /// Checkpoint unless the same `key` was checkpointed in the last second (slider drags).
@@ -446,22 +477,39 @@ impl App {
             self.last_checkpoint.1 = self.time;
             return;
         }
-        self.undo.push(before);
-        self.redo.clear();
+        self.push_undo(before);
         self.last_checkpoint = (key.to_string(), self.time);
+    }
+
+    /// The whole drawing was replaced (undo, redo, rollback): anything that points into the old
+    /// one by position (picked points and curves, a chain being drawn) is no longer valid.
+    fn after_doc_swap(&mut self) {
+        self.sel.retain(|id| self.doc.entity(*id).is_some());
+        self.node.sel.clear();
+        self.node.drag = None;
+        self.node.hover = None;
+        self.node.edit_dim = None;
+        self.node.report = None;
+        self.ix.chain_last = None;
+        self.ix.pending_tangent = None;
+        self.ix.drag_move = None;
+        self.ix.handle = None;
+        if self.ix.group_focus.is_some_and(|g| !self.doc.entities.iter().any(|e| e.group == Some(g))) {
+            self.ix.group_focus = None;
+        }
     }
 
     pub fn do_undo(&mut self) {
         if let Some(d) = self.undo.pop() {
             self.redo.push(std::mem::replace(&mut self.doc, d));
-            self.sel.retain(|id| self.doc.entity(*id).is_some());
+            self.after_doc_swap();
             self.status("Undo".into());
         }
     }
     pub fn do_redo(&mut self) {
         if let Some(d) = self.redo.pop() {
             self.undo.push(std::mem::replace(&mut self.doc, d));
-            self.sel.retain(|id| self.doc.entity(*id).is_some());
+            self.after_doc_swap();
             self.status("Redo".into());
         }
     }
@@ -482,13 +530,12 @@ impl App {
     // ------------------------------------------------------------------ toolpath
 
     pub fn refresh_toolpath(&mut self) {
-        let same = self.tp_source.as_ref().is_some_and(|(e, o)| *e == self.doc.entities && *o == self.doc.operations);
-        if same {
+        if self.tp_source.as_ref().is_some_and(|s| s.matches(&self.doc)) {
             return;
         }
         let tp = cam::generate(&self.doc);
         self.toolpath = Some(tp);
-        self.tp_source = Some((self.doc.entities.clone(), self.doc.operations.clone()));
+        self.tp_source = Some(TpSource::of(&self.doc));
         self.tp_gen += 1;
         self.sim_plan = SimPlan::build(self);
         if let Some(p) = &self.sim_plan {
@@ -591,6 +638,7 @@ impl App {
             Pick::Trace => self.dialogs.open_trace(&p),
             Pick::Underlay => {
                 self.checkpoint();
+                self.underlay_failed = None;
                 self.doc.underlay = Some(sheetforge_core::doc::Underlay { path: p.display().to_string(), pos: v2(12.7, 12.7), width: 12.0 * 25.4, opacity: 0.5, visible: true });
                 self.zoom_extents();
             }
@@ -1073,10 +1121,15 @@ impl App {
             }
             base = next;
         }
-        self.checkpoint();
-        self.doc.remove_entities(&self.sel.clone());
         let mut all = base;
         all.extend(holes);
+        if all.is_empty() {
+            // Nothing left (e.g. subtracting a bigger shape): don't leave an empty shape behind.
+            self.error("Nothing is left after that — the shapes weren't changed".into());
+            return;
+        }
+        self.checkpoint();
+        self.doc.remove_entities(&self.sel.clone());
         let id = self.doc.add_entity(layer, all, None);
         self.sel = vec![id];
         self.status("Boolean done".into());
@@ -1257,10 +1310,12 @@ impl App {
         let cmd = |k| KeyboardShortcut::new(Modifiers::COMMAND, k);
         let cmd_shift = |k| KeyboardShortcut::new(Modifiers::COMMAND | Modifiers::SHIFT, k);
         self.ctx_shift = ctx.input(|i| i.modifiers.shift);
-        if ctx.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::Z))) || ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::Y))) {
+        // While typing (script, post, sign text, a name…) Undo/Redo belong to the text box.
+        let typing = ctx.egui_wants_keyboard_input();
+        if !typing && (ctx.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::Z))) || ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::Y)))) {
             self.do_redo();
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::Z))) {
+        if !typing && ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::Z))) {
             self.do_undo();
         }
         if ctx.input_mut(|i| i.consume_shortcut(&cmd_shift(Key::S))) {
@@ -2429,5 +2484,27 @@ impl eframe::App for App {
                 None => {}
             }
         }
+    }
+}
+
+/// The parts of the drawing a toolpath depends on: shapes, operations, layers (cut / ref /
+/// hidden), the sheet (thickness, size, count, units) and the machine.
+#[derive(Clone, PartialEq)]
+struct TpSource {
+    entities: Vec<Entity>,
+    operations: Vec<Operation>,
+    layers: Vec<sheetforge_core::doc::Layer>,
+    sheet: sheetforge_core::doc::Sheet,
+    sheet_count: usize,
+    units: Units,
+    machine: String,
+}
+
+impl TpSource {
+    fn of(d: &Document) -> TpSource {
+        TpSource { entities: d.entities.clone(), operations: d.operations.clone(), layers: d.layers.clone(), sheet: d.sheet.clone(), sheet_count: d.sheet_count, units: d.units, machine: d.machine.clone() }
+    }
+    fn matches(&self, d: &Document) -> bool {
+        self.entities == d.entities && self.operations == d.operations && self.layers == d.layers && self.sheet == d.sheet && self.sheet_count == d.sheet_count && self.units == d.units && self.machine == d.machine
     }
 }

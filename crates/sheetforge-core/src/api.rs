@@ -53,7 +53,9 @@ pub fn write_out(path: &std::path::Path, exts: &[&str], bytes: impl AsRef<[u8]>)
     {
         return Err(format!("{}: not a regular file (a link or folder); pick another name", path.display()));
     }
-    std::fs::write(path, bytes).map_err(|e| format!("couldn't write {}: {e}", path.display()))
+    // The check above is for a clear message; the write itself can't follow a link either,
+    // even one swapped in after the check.
+    crate::util::write_atomic(path, bytes.as_ref()).map_err(|e| format!("couldn't write {}: {e}", path.display()))
 }
 
 pub fn commands() -> Vec<CommandInfo> {
@@ -326,7 +328,8 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             let opts = crate::import::ImportOpts { unitless_scale: u.scale(), ..Default::default() };
             let imp = match ext.as_str() {
                 "dxf" => crate::import::import_dxf(pathb, &opts)?,
-                "svg" => crate::import::import_svg(&std::fs::read(pathb).map_err(|e| e.to_string())?, None, &opts)?,
+                // read_file also finds files picked or dropped in the browser version.
+                "svg" => crate::import::import_svg(&crate::util::read_file(pathb).map_err(|e| e.to_string())?, None, &opts)?,
                 _ => return Err(format!("unsupported: .{ext}")),
             };
             let name = pathb.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
@@ -609,7 +612,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                     e.start_hints.clear();
                 }
                 if let Some(w) = start
-                    && let Some(c) = e.contours.iter().min_by(|a, b| a.distance(w).partial_cmp(&b.distance(w)).unwrap()).cloned()
+                    && let Some(c) = e.contours.iter().min_by(|a, b| a.distance(w).total_cmp(&b.distance(w))).cloned()
                     && let Some((sg, t, _)) = c.closest(w)
                 {
                     e.start_hints.retain(|h| c.distance(*h) > 6.0);
@@ -738,7 +741,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             let fonts = ctx.fonts.ok_or("fonts aren't loaded")?;
             let id = p.get("id").and_then(|v| v.as_u64()).ok_or("missing id (the curve)")?;
             let e = doc.entity(id).ok_or("no such shape")?;
-            let curve = e.contours.iter().max_by(|a, b| a.length().partial_cmp(&b.length()).unwrap()).cloned().ok_or("that shape has no outline")?;
+            let curve = e.contours.iter().max_by(|a, b| a.length().total_cmp(&b.length())).cloned().ok_or("that shape has no outline")?;
             let mut t = TextSpec { text: s(p, "text").unwrap_or("TEXT").into(), size: num(p, "size").map(mm).unwrap_or(25.4), path: Some(curve), ..Default::default() };
             if let Some(v) = s(p, "font") {
                 t.family = v.into();
@@ -889,7 +892,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
         "pattern_fill" => {
             let id = p.get("id").and_then(|v| v.as_u64()).ok_or("missing id")?;
             let e = doc.entity(id).cloned().ok_or("no such shape")?;
-            let boundary = e.contours.iter().filter(|c| c.closed).max_by(|a, b| a.area().abs().partial_cmp(&b.area().abs()).unwrap()).cloned().ok_or("shape has no closed outline")?;
+            let boundary = e.contours.iter().filter(|c| c.closed).max_by(|a, b| a.area().abs().total_cmp(&b.area().abs())).cloned().ok_or("shape has no closed outline")?;
             // Existing holes: any other closed contour inside the boundary.
             let bb = boundary.bbox();
             let holes: Vec<Contour> = doc.entities.iter().flat_map(|x| x.contours.iter()).filter(|c| c.closed && **c != boundary && bb.contains_box(&c.bbox())).cloned().collect();
@@ -1329,6 +1332,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 let ok_idx = match k {
                     K::Coincident(x, y) | K::Distance(x, y, _) | K::HDistance(x, y, _) | K::VDistance(x, y, _) => x < np && y < np,
                     K::PointOnCurve(x, y) | K::Midpoint(x, y) => x < np && y < nc,
+                    K::Symmetric(x, y, c) => x < np && y < np && c < nc,
                     _ => k.curves().iter().all(|&c| c < nc),
                 };
                 if !ok_idx {

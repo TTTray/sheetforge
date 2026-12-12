@@ -71,7 +71,12 @@ impl Headless {
     }
 
     fn exec(&mut self, method: &str, params: &Value) -> Result<Value, String> {
-        if ((method == "add_shape" && params.get("type").and_then(|t| t.as_str()) == Some("text")) || method == "run_script") && self.fonts.is_none() {
+        let has_text = self.doc.entities.iter().any(|e| matches!(e.prim, Some(sheetforge_core::doc::Prim::Text(_))));
+        let wants = matches!(method, "run_script" | "make_sign" | "make_monogram" | "text_on_path")
+            || (method == "add_shape" && params.get("type").and_then(|t| t.as_str()) == Some("text"))
+            // Moving or copying text rebuilds its letters.
+            || (has_text && matches!(method, "transform" | "nest" | "array" | "duplicate" | "open_project"));
+        if wants && self.fonts.is_none() {
             self.fonts = Some(FontLib::load());
         }
         let ctx = ApiCtx { fonts: self.fonts.as_ref(), config_dir: Some(config_dir()), machines: &self.machines, posts: &self.posts, tools: &self.tools };
@@ -109,7 +114,25 @@ impl Live {
         w.set_read_timeout(Some(Duration::from_secs(150))).ok()?;
         let r = BufReader::new(w.try_clone().ok()?);
         let token = sheetforge_core::control_auth::read_token(&config_dir())?;
-        Some(Live { w, r, next: 1, token })
+        let mut l = Live { w, r, next: 1, token };
+        // Authorise straight away: the app closes connections that stay silent, and a stale
+        // token (the app restarted) shows up here rather than on the user's first real call.
+        l.call("app_status", &json!({})).ok()?;
+        Some(l)
+    }
+    /// Is the app still on the other end? (It may have been closed since the last call.)
+    fn alive(&self) -> bool {
+        if self.w.set_nonblocking(true).is_err() {
+            return false;
+        }
+        let mut b = [0u8; 1];
+        let ok = match self.w.peek(&mut b) {
+            Ok(0) => false,
+            Ok(_) => true,
+            Err(e) => e.kind() == std::io::ErrorKind::WouldBlock,
+        };
+        let _ = self.w.set_nonblocking(false);
+        ok
     }
     fn call(&mut self, method: &str, params: &Value) -> Result<Value, String> {
         self.next += 1;
@@ -149,6 +172,11 @@ const APP_ONLY: &[(&str, &str)] = &[
 
 impl Server {
     fn live(&mut self) -> Option<&mut Live> {
+        // A connection to an app that has since closed is dropped (and a new one tried), so
+        // launch_app and app_status don't report a window that isn't there.
+        if self.live.as_ref().is_some_and(|l| !l.alive()) {
+            self.live = None;
+        }
         if self.live.is_none() {
             self.live = Live::connect();
         }
@@ -214,10 +242,21 @@ impl Server {
             }
             "screenshot" => {
                 if let Some(l) = self.live() {
-                    let path = std::env::temp_dir().join(format!("sheetforge-shot-{}.png", std::process::id()));
-                    l.call("screenshot", &json!({"path": path}))?;
-                    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
-                    let _ = std::fs::remove_file(&path);
+                    // A private folder with an unguessable name: another account on this computer
+                    // can't plant a file or link where the picture will go.
+                    let dir = std::env::temp_dir().join(format!("sheetforge-shot-{}", &sheetforge_core::control_auth::new_token()[..16]));
+                    let mut db = std::fs::DirBuilder::new();
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::DirBuilderExt;
+                        db.mode(0o700);
+                    }
+                    db.create(&dir).map_err(|e| format!("couldn't make a temp folder: {e}"))?;
+                    let path = dir.join("shot.png");
+                    let res = l.call("screenshot", &json!({"path": path}));
+                    let bytes = res.and_then(|_| std::fs::read(&path).map_err(|e| e.to_string()));
+                    let _ = std::fs::remove_dir_all(&dir);
+                    let bytes = bytes?;
                     return Ok(vec![json!({"type": "image", "mimeType": "image/png", "data": base64::engine::general_purpose::STANDARD.encode(bytes)})]);
                 }
                 let w = args.get("width").and_then(|v| v.as_u64()).unwrap_or(1000).clamp(200, 3000) as u32;
@@ -258,6 +297,7 @@ fn main() {
         }
         let Ok(msg) = serde_json::from_str::<Value>(&line) else {
             let _ = writeln!(out, "{}", json!({"jsonrpc": "2.0", "id": null, "error": {"code": -32700, "message": "parse error"}}));
+            let _ = out.flush();
             continue;
         };
         let Some(id) = msg.get("id").cloned() else { continue }; // notification

@@ -21,9 +21,12 @@ pub struct MakersState {
     pub path_text: Option<TextSpec>,
     /// Press the open window's main button on the next frame (control port).
     pub press: bool,
-    /// Preview cache: what was made from which settings.
-    preview_key: String,
-    preview: Option<Result<makers::Made, String>>,
+    /// Preview caches: what was made from which settings (one per window, so two open
+    /// windows don't keep rebuilding each other's preview).
+    sign_key: String,
+    sign_preview: Option<Result<makers::Made, String>>,
+    mono_key: String,
+    mono_preview: Option<Result<makers::Made, String>>,
     stack_key: String,
     stack_preview: Option<Result<makers::Stack, String>>,
 }
@@ -49,6 +52,41 @@ fn default_serif(app: &App) -> String {
     "Serif".into()
 }
 
+thread_local! {
+    /// Filled-metal triangles for recent previews, by a hash of the outlines: working out
+    /// which loops are holes and triangulating is too slow to redo every frame.
+    static METAL: std::cell::RefCell<Vec<(u64, std::rc::Rc<Vec<(Vec<V2>, Vec<u32>)>>)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub(crate) fn metal_meshes(cs: &[Contour]) -> std::rc::Rc<Vec<(Vec<V2>, Vec<u32>)>> {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    for c in cs {
+        c.closed.hash(&mut h);
+        for v in &c.verts {
+            v.p.x.to_bits().hash(&mut h);
+            v.p.y.to_bits().hash(&mut h);
+            v.b.to_bits().hash(&mut h);
+        }
+    }
+    let key = h.finish();
+    if let Some(m) = METAL.with(|m| m.borrow().iter().find(|e| e.0 == key).map(|e| e.1.clone())) {
+        return m;
+    }
+    let mut doc = sheetforge_core::Document::default();
+    let l = doc.default_layer();
+    doc.add_entity(l, cs.to_vec(), None);
+    let built = std::rc::Rc::new(crate::canvas::build_metal(&doc));
+    METAL.with(|m| {
+        let mut m = m.borrow_mut();
+        if m.len() >= 8 {
+            m.remove(0);
+        }
+        m.push((key, built.clone()));
+    });
+    built
+}
+
 /// Draw finished metal (filled, holes open) fitted into `rect`.
 fn draw_metal_preview(p: &egui::Painter, rect: Rect, layers: &[(&[Contour], Color32, V2)]) {
     let p = &p.with_clip_rect(rect);
@@ -66,13 +104,10 @@ fn draw_metal_preview(p: &egui::Painter, rect: Rect, layers: &[(&[Contour], Colo
     let oy = inner.center().y as f64 + bb.center().y * s;
     let to = |q: V2| pos2((ox + q.x * s) as f32, (oy - q.y * s) as f32);
     for (cs, col, off) in layers {
-        let mut doc = sheetforge_core::Document::default();
-        let l = doc.default_layer();
         let moved: Vec<Contour> = cs.iter().map(|c| c.transformed(&Xform::translate(*off))).collect();
-        doc.add_entity(l, moved.clone(), None);
-        for (verts, idx) in crate::canvas::build_metal(&doc) {
+        for (verts, idx) in metal_meshes(&moved).iter() {
             let mut mesh = egui::Mesh::default();
-            for q in &verts {
+            for q in verts {
                 mesh.colored_vertex(to(*q), *col);
             }
             for t in idx.chunks(3) {
@@ -200,14 +235,14 @@ impl App {
                 });
                 ui.vertical(|ui| {
                     let key = format!("{o:?}");
-                    if key != self.makers.preview_key
+                    if key != self.makers.sign_key
                         && let Some(f) = &fonts
                     {
-                        self.makers.preview = Some(makers::make_sign(f, o));
-                        self.makers.preview_key = key;
+                        self.makers.sign_preview = Some(makers::make_sign(f, o));
+                        self.makers.sign_key = key;
                     }
                     let (rect, _) = ui.allocate_exact_size(vec2(340.0, 260.0), egui::Sense::hover());
-                    match &self.makers.preview {
+                    match &self.makers.sign_preview {
                         Some(Ok(m)) => {
                             draw_metal_preview(ui.painter(), rect, &[(&m.contours, Color32::from_rgb(52, 56, 64), V2::ZERO)]);
                             for n in &m.notes {
@@ -224,7 +259,7 @@ impl App {
             });
         });
         place |= std::mem::take(&mut self.makers.press);
-        if place && let Some(Ok(m)) = self.makers.preview.clone() {
+        if place && let Some(Ok(m)) = self.makers.sign_preview.clone() {
             let n = self.place_made(m.contours, "Sign");
             self.status(format!("Sign placed ({n} cut paths) — one piece, ready to cut"));
         }
@@ -304,14 +339,14 @@ impl App {
                 });
                 ui.vertical(|ui| {
                     let key = format!("{o:?}");
-                    if key != self.makers.preview_key
+                    if key != self.makers.mono_key
                         && let Some(f) = &fonts
                     {
-                        self.makers.preview = Some(makers::make_monogram(f, o));
-                        self.makers.preview_key = key;
+                        self.makers.mono_preview = Some(makers::make_monogram(f, o));
+                        self.makers.mono_key = key;
                     }
                     let (rect, _) = ui.allocate_exact_size(vec2(320.0, 320.0), egui::Sense::hover());
-                    match &self.makers.preview {
+                    match &self.makers.mono_preview {
                         Some(Ok(m)) => {
                             draw_metal_preview(ui.painter(), rect, &[(&m.contours, Color32::from_rgb(52, 56, 64), V2::ZERO)]);
                             for n in &m.notes {
@@ -328,7 +363,7 @@ impl App {
             });
         });
         place |= std::mem::take(&mut self.makers.press);
-        if place && let Some(Ok(m)) = self.makers.preview.clone() {
+        if place && let Some(Ok(m)) = self.makers.mono_preview.clone() {
             let n = self.place_made(m.contours, "Monogram");
             self.status(format!("Monogram placed ({n} cut paths) — one piece, ready to cut"));
         }
@@ -435,7 +470,7 @@ impl App {
         }
         self.ensure_fonts();
         let u = self.doc.units;
-        let curve = self.sel.first().and_then(|id| self.doc.entity(*id)).filter(|e| !matches!(e.prim, Some(Prim::Text(_)))).and_then(|e| e.contours.iter().max_by(|a, b| a.length().partial_cmp(&b.length()).unwrap()).cloned());
+        let curve = self.sel.first().and_then(|id| self.doc.entity(*id)).filter(|e| !matches!(e.prim, Some(Prim::Text(_)))).and_then(|e| e.contours.iter().max_by(|a, b| a.length().total_cmp(&b.length())).cloned());
         if self.makers.path_text.is_none() {
             self.makers.path_text = Some(TextSpec { text: "TEXT ON A CURVE".into(), family: default_family(self), size: 1.0 * 25.4, align: Align::Center, ..Default::default() });
         }

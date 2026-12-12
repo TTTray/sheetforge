@@ -515,14 +515,23 @@ impl Document {
     /// Remove entities that duplicate an earlier one (same contours within 0.01 mm). Returns how
     /// many were removed. Downloaded DXFs often contain stacked copies that would be cut twice.
     pub fn remove_duplicates(&mut self, ids: &[Id]) -> usize {
-        let key = |e: &Entity| -> Vec<i64> {
-            let mut k = vec![];
-            for c in &e.contours {
-                let b = c.bbox();
-                for v in [b.min.x, b.min.y, b.max.x, b.max.y, c.length(), c.area().abs()] {
-                    k.push((v * 100.0).round() as i64);
-                }
-            }
+        // Same shape in the same place: the same corner points (in any order, so a copy drawn
+        // from another start point or the other way round still matches) and the same length.
+        // A mirror image in the same box has different corners, so it's kept.
+        let key = |e: &Entity| -> Vec<Vec<i64>> {
+            let q = |v: f64| (v * 100.0).round() as i64;
+            let mut k: Vec<Vec<i64>> = e
+                .contours
+                .iter()
+                .map(|c| {
+                    let mut pts: Vec<(i64, i64, i64)> = c.verts.iter().map(|v| (q(v.p.x), q(v.p.y), q(v.b.abs()))).collect();
+                    pts.sort_unstable();
+                    let mut out = vec![c.closed as i64, q(c.length())];
+                    out.extend(pts.into_iter().flat_map(|(x, y, b)| [x, y, b]));
+                    out
+                })
+                .collect();
+            k.sort();
             k
         };
         let mut seen = std::collections::HashSet::new();
@@ -569,6 +578,10 @@ impl Document {
             e.contours.retain(|c| ok(c));
         }
         self.entities.retain(|e| !e.contours.is_empty() || e.prim.is_some());
+        // New ids must not collide with ones already in the file (a hand-edited or damaged file
+        // can have next_id behind them).
+        let max_id = self.entities.iter().map(|e| e.id).chain(self.layers.iter().map(|l| l.id)).chain(self.groups.iter().map(|g| g.id)).max().unwrap_or(0);
+        self.next_id = self.next_id.max(max_id.saturating_add(1));
         if let Some(o) = &self.sheet.outline
             && !ok(o)
         {
@@ -597,4 +610,25 @@ mod off_bed_tests {
         assert_eq!(d.off_bed(1219.0, 762.0), vec![big]);
         let _ = on2;
     }
+
+    #[test]
+    fn duplicates_and_ids() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        let pts = |m: f64| -> Vec<V2> { [(0.0, 0.0), (10.0, 0.0), (10.0, 2.0), (2.0, 2.0), (2.0, 8.0), (0.0, 8.0)].iter().map(|&(x, y)| v2(if m < 0.0 { 10.0 - x } else { x }, y)).collect() };
+        let a = d.add_entity(l, vec![Contour::polyline(&pts(1.0), true)], None);
+        let b = d.add_entity(l, vec![Contour::polyline(&pts(-1.0), true)], None);
+        // A real copy, drawn the other way round.
+        let mut rev = pts(1.0);
+        rev.reverse();
+        let c = d.add_entity(l, vec![Contour::polyline(&rev, true)], None);
+        assert_eq!(d.remove_duplicates(&[a, b, c]), 1);
+        assert!(d.entity(a).is_some() && d.entity(b).is_some() && d.entity(c).is_none());
+        // A file whose next_id is behind its shapes gets it moved past them.
+        d.next_id = 1;
+        d.sanitize();
+        let n = d.add_entity(l, vec![Contour::rect(v2(0.0, 0.0), v2(1.0, 1.0))], None);
+        assert!(n > b && d.entities.iter().filter(|e| e.id == n).count() == 1);
+    }
+
 }
