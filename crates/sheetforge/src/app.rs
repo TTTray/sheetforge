@@ -82,14 +82,34 @@ pub struct Library {
     pub tools: Vec<cam::Tool>,
 }
 
+/// One Undo/Redo step: the whole drawing, plus which file it belonged to when the step
+/// replaced the document (New, Open, Recover), so Undo after Open also puts back the file name
+/// and Save can't write the old drawing over the newly opened file.
+pub struct UndoStep {
+    pub doc: Document,
+    file: Option<(Option<PathBuf>, Box<Document>)>,
+}
+
+/// Something that would throw away unsaved work, waiting for "Save changes?".
+#[derive(Clone)]
+pub enum Pending {
+    New,
+    Open(PathBuf),
+    Quit,
+}
+
 pub struct App {
+    /// Waiting for the user to answer "Save changes?".
+    pub pending: Option<Pending>,
+    /// The user chose to quit (after saving or "Don't save"): let the window close.
+    allow_close: bool,
     pub doc: Document,
     pub path: Option<PathBuf>,
     pub saved_doc: Document,
-    pub undo: Vec<Document>,
-    pub redo: Vec<Document>,
+    pub undo: Vec<UndoStep>,
+    pub redo: Vec<UndoStep>,
     /// Redo steps cleared by the last checkpoint (restored if that edit is rolled back).
-    redo_stash: Vec<Document>,
+    redo_stash: Vec<UndoStep>,
     /// Counts undo steps taken (to tell whether something already recorded one this frame).
     pub undo_serial: u64,
     pub last_checkpoint: (String, f64),
@@ -282,6 +302,8 @@ impl App {
             }
         });
         let mut app = App {
+            pending: None,
+            allow_close: false,
             saved_doc: doc.clone(),
             doc,
             path: None,
@@ -404,7 +426,7 @@ impl App {
             });
         }
         if let Some(p) = open {
-            app.open_path(&p);
+            app.open_path_now(&p);
         }
         app
     }
@@ -446,8 +468,12 @@ impl App {
 
     /// Record `before` as an undo step (the one way onto the undo stack).
     pub fn push_undo(&mut self, before: Document) {
+        self.push_step(UndoStep { doc: before, file: None });
+    }
+
+    fn push_step(&mut self, step: UndoStep) {
         self.undo_serial += 1;
-        self.undo.push(before);
+        self.undo.push(step);
         if self.undo.len() > Self::UNDO_LIMIT {
             let extra = self.undo.len() - Self::UNDO_LIMIT;
             self.undo.drain(..extra);
@@ -464,11 +490,57 @@ impl App {
     /// An edit right after `checkpoint` didn't work: put the drawing back as it was, without
     /// adding a Redo step and without losing the Redo history the checkpoint cleared.
     pub fn rollback(&mut self) {
-        if let Some(d) = self.undo.pop() {
-            self.doc = d;
+        if let Some(s) = self.undo.pop() {
+            self.doc = s.doc;
+            if let Some((path, saved)) = s.file {
+                self.path = path;
+                self.saved_doc = *saved;
+            }
             self.redo = std::mem::take(&mut self.redo_stash);
             self.after_doc_swap();
         }
+    }
+
+    /// Replace the whole document (New, Open, Recover, an agent opening a project). Undo brings
+    /// the old drawing back together with its file name and saved state.
+    pub fn replace_doc(&mut self, doc: Document, path: Option<PathBuf>, saved: bool) {
+        let step = UndoStep { doc: self.doc.clone(), file: Some((self.path.clone(), Box::new(self.saved_doc.clone()))) };
+        self.push_step(step);
+        self.doc = doc;
+        self.path = path;
+        if saved {
+            self.saved_doc = self.doc.clone();
+        } else {
+            // Recovered work isn't saved anywhere yet: compare against an empty drawing.
+            self.saved_doc = Document::default();
+        }
+        self.sel.clear();
+        self.gcode_preview = None;
+        self.sketch_edit = None;
+        self.node.target = None;
+        self.dialogs.script_last_group = None;
+        self.ix.align_refs.clear();
+        if self.tool == Tool::Points {
+            self.tool = Tool::Select;
+        }
+        self.after_doc_swap();
+    }
+
+    /// Undo/Redo: swap `step` in, returning the step that brings the current state back.
+    fn swap_step(&mut self, step: UndoStep) -> UndoStep {
+        let back = UndoStep {
+            doc: std::mem::replace(&mut self.doc, step.doc),
+            file: step.file.as_ref().map(|_| (self.path.clone(), Box::new(self.saved_doc.clone()))),
+        };
+        if let Some((path, saved)) = step.file {
+            self.path = path;
+            self.saved_doc = *saved;
+            self.sketch_edit = None;
+            self.node.target = None;
+            self.dialogs.script_last_group = None;
+            self.gcode_preview = None;
+        }
+        back
     }
 
     /// Checkpoint unless the same `key` was checkpointed in the last second (slider drags).
@@ -485,6 +557,16 @@ impl App {
     /// one by position (picked points and curves, a chain being drawn) is no longer valid.
     fn after_doc_swap(&mut self) {
         self.sel.retain(|id| self.doc.entity(*id).is_some());
+        if self.sketch_edit.is_some_and(|id| self.doc.entity(id).is_none()) {
+            self.sketch_edit = None;
+        }
+        if self.node.target.is_some_and(|id| self.doc.entity(id).is_none()) {
+            self.node.target = None;
+        }
+        // Anything the script window made may be gone (or its id reused by something else).
+        if self.dialogs.script_last_group.is_some_and(|g| !self.doc.groups.iter().any(|x| x.id == g)) {
+            self.dialogs.script_last_group = None;
+        }
         self.node.sel.clear();
         self.node.drag = None;
         self.node.hover = None;
@@ -500,15 +582,17 @@ impl App {
     }
 
     pub fn do_undo(&mut self) {
-        if let Some(d) = self.undo.pop() {
-            self.redo.push(std::mem::replace(&mut self.doc, d));
+        if let Some(s) = self.undo.pop() {
+            let back = self.swap_step(s);
+            self.redo.push(back);
             self.after_doc_swap();
-            self.status("Undo".into());
+            self.status(format!("Undo ({} more step{})", self.undo.len(), if self.undo.len() == 1 { "" } else { "s" }));
         }
     }
     pub fn do_redo(&mut self) {
-        if let Some(d) = self.redo.pop() {
-            self.undo.push(std::mem::replace(&mut self.doc, d));
+        if let Some(s) = self.redo.pop() {
+            let back = self.swap_step(s);
+            self.undo.push(back);
             self.after_doc_swap();
             self.status("Redo".into());
         }
@@ -606,21 +690,93 @@ impl App {
 
     // ------------------------------------------------------------------ files
 
+    /// Do `action` now, or first ask "Save changes?" when the drawing has unsaved work.
+    pub fn guard(&mut self, action: Pending) {
+        if self.dirty() && !self.doc.entities.is_empty() {
+            self.pending = Some(action);
+        } else {
+            self.run_pending(action);
+        }
+    }
+
+    fn run_pending(&mut self, action: Pending) {
+        match action {
+            Pending::New => self.new_doc(),
+            Pending::Open(p) => self.open_path_now(&p),
+            Pending::Quit => {
+                self.allow_close = true;
+                self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+            }
+        }
+    }
+
+    /// The "Save changes?" window.
+    fn pending_window(&mut self, ctx: &egui::Context) {
+        let Some(action) = self.pending.clone() else { return };
+        let name = self.path.as_ref().and_then(|p| p.file_name()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "This drawing".into());
+        let what = match &action {
+            Pending::New => "starting a new drawing",
+            Pending::Open(_) => "opening another project",
+            Pending::Quit => "closing SheetForge",
+        };
+        let mut choice: Option<u8> = None;
+        egui::Modal::new(egui::Id::NULL.with("save_changes")).show(ctx, |ui| {
+            ui.set_max_width(380.0);
+            ui.label(RichText::new("Save changes?").size(17.0).strong());
+            ui.add_space(4.0);
+            ui.label(format!("{name} has changes that aren't saved. Save them before {what}?"));
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new("Save").strong()).clicked() {
+                    choice = Some(0);
+                }
+                if ui.button("Don't save").clicked() {
+                    choice = Some(1);
+                }
+                if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    choice = Some(2);
+                }
+            });
+        });
+        match choice {
+            Some(0) => {
+                self.pending = None;
+                self.save(false);
+                // Saved (the desktop dialog answers at once): carry on. Cancelled: stay.
+                if !self.dirty() {
+                    self.run_pending(action);
+                }
+            }
+            Some(1) => {
+                self.pending = None;
+                if matches!(action, Pending::Quit) {
+                    let _ = std::fs::remove_file(autosave_path());
+                }
+                // Undo still brings the drawing back after New/Open.
+                self.saved_doc = self.doc.clone();
+                self.run_pending(action);
+            }
+            Some(2) => self.pending = None,
+            _ => {}
+        }
+    }
+
     pub fn new_doc(&mut self) {
         let mut doc = Document::default();
         doc.machine = self.doc.machine.clone();
         doc.units = self.doc.units;
         doc.sheet = self.doc.sheet.clone();
-        doc.operations.push(self.doc.operations.first().cloned().unwrap_or_default());
+        doc.operations.push(self.main_cut_op().unwrap_or_default());
         doc.upgrade();
-        self.ix.align_refs.clear();
-        self.checkpoint();
-        self.doc = doc;
-        self.saved_doc = self.doc.clone();
-        self.path = None;
-        self.sel.clear();
-        self.gcode_preview = None;
+        self.replace_doc(doc, None, true);
         self.zoom_extents();
+    }
+
+    /// The operation that cuts the parts out (the first one that isn't an etch/mark on the line),
+    /// used to start new drawings and remembered between sessions.
+    pub fn main_cut_op(&self) -> Option<Operation> {
+        let ops = &self.doc.operations;
+        ops.iter().find(|o| o.enabled && o.side != cam::CutSide::OnLine).or(ops.iter().find(|o| o.side != cam::CutSide::OnLine)).or(ops.first()).cloned()
     }
 
     /// Ask for a file and act on it (now on the desktop; when the browser hands it over on
@@ -656,16 +812,29 @@ impl App {
         self.pick_file(crate::files::Pick::Open, filters);
     }
 
+    /// Open a file the user picked: a project replaces the drawing, so unsaved work is asked
+    /// about first. Drawings and images are added; G-code is previewed.
     pub fn open_path(&mut self, p: &Path) {
+        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
+        if matches!(ext.as_str(), "sfg" | "json") {
+            self.guard(Pending::Open(p.to_path_buf()));
+        } else {
+            self.open_path_now(p);
+        }
+    }
+
+    pub fn open_path_now(&mut self, p: &Path) {
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         match ext.as_str() {
             "sfg" | "json" => match sheetforge_core::util::read_text(p).map_err(|e| e.to_string()).and_then(|s| Document::load_json(&s)) {
                 Ok(d) => {
-                    self.checkpoint();
-                    self.doc = d;
-                    self.saved_doc = self.doc.clone();
-                    self.path = Some(p.to_path_buf());
-                    self.sel.clear();
+                    let mine = self.doc.machine.clone();
+                    self.replace_doc(d, Some(p.to_path_buf()), true);
+                    if !self.lib.machines.iter().any(|m| m.name == self.doc.machine) {
+                        self.dialogs.log.push(format!("{}: set up for machine \"{}\", which isn't in your machine list; using \"{}\"", p.display(), self.doc.machine, self.machine().name));
+                    } else if self.doc.machine != mine {
+                        self.dialogs.machine_notice = Some(mine);
+                    }
                     self.zoom_extents();
                     self.status(format!("Opened {}", p.display()));
                     self.push_recent(p);
@@ -751,7 +920,13 @@ impl App {
         let path = if save_as || self.path.is_none() {
             let name = self.path.as_ref().and_then(|p| p.file_name()).map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "design.sfg".into());
             match crate::files::save_path(None, &[("SheetForge project", &["sfg"])], &name) {
-                Some(p) => p.with_extension("sfg"),
+                // "sign v1.2" stays "sign v1.2.sfg" (with_extension would cut it to "sign v1.sfg").
+                Some(p) if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sfg")) => p,
+                Some(p) => {
+                    let mut s = p.into_os_string();
+                    s.push(".sfg");
+                    PathBuf::from(s)
+                }
                 None => return,
             }
         } else {
@@ -886,10 +1061,32 @@ impl App {
         }
     }
 
+    /// Save G-code (or a dry run) after the job check: problems open "Before you save".
+    pub fn request_gcode_save(&mut self, dry: bool) {
+        let findings = crate::dialogs::design_check(self);
+        if findings.iter().any(|f| f.level >= sheetforge_core::check::Level::Warn) {
+            self.dialogs.preflight = Some((dry, findings));
+        } else {
+            self.save_gcode_now(dry);
+        }
+    }
+
+    pub fn save_gcode_now(&mut self, dry: bool) {
+        if dry {
+            self.save_dry_run_now();
+        } else {
+            self.save_gcode_file_now();
+        }
+    }
+
     pub fn save_dry_run_dialog(&mut self) {
+        self.request_gcode_save(true);
+    }
+
+    fn save_dry_run_now(&mut self) {
         match self.post_sheets() {
             Ok(progs) => {
-                let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "program".into());
+                let stem = self.gcode_stem();
                 if let Some(path) = crate::files::save_path(None, &[("G-code", &["nc", "tap"])], &format!("{stem}-DRYRUN.nc")) {
                     self.write_sheets(&path, &progs, true);
                 }
@@ -899,14 +1096,52 @@ impl App {
     }
 
     pub fn save_gcode_dialog(&mut self) {
+        self.request_gcode_save(false);
+    }
+
+    /// A default name for the G-code: the project (or first part) plus the sheet, like
+    /// "bracket-14ga", so the right file goes on the right sheet.
+    pub fn gcode_stem(&self) -> String {
+        let base = self
+            .path
+            .as_ref()
+            .and_then(|p| p.file_stem())
+            .map(|s| s.to_string_lossy().to_string())
+            .or_else(|| self.doc.groups.first().map(|g| g.name.clone()))
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "job".into());
+        let base: String = base.chars().map(|c| if c.is_alphanumeric() || c == '-' || c == '_' { c } else if c == ' ' { '-' } else { '_' }).collect();
+        let thick = sheetforge_core::library::thickness_name(&self.doc.sheet.material, self.doc.sheet.thickness)
+            .map(|t| t.replace(" ga", "ga").replace('/', "-").replace('"', "in"))
+            .unwrap_or_else(|| format!("{}{}", self.doc.units.fmt(self.doc.sheet.thickness).trim_end_matches('0').trim_end_matches('.'), self.doc.units.suffix()));
+        format!("{base}-{thick}")
+    }
+
+    fn save_gcode_file_now(&mut self) {
         match self.post_sheets() {
             Ok(progs) => {
                 let m = self.machine();
-                let ext = self.post_for(&m).map(|p| p.extension.clone()).unwrap_or_else(|| "nc".into());
-                let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "program".into());
-                let title = if progs.len() > 1 { format!("Save G-code ({} sheets → one file each)", progs.len()) } else { "Save G-code".into() };
-                if let Some(path) = crate::files::save_path(Some(&title), &[("G-code", &[ext.as_str(), "nc", "tap"])], &format!("{stem}.{ext}")) {
+                let post = self.post_for(&m).map(|p| (p.name.clone(), p.extension.clone()));
+                let (post_name, ext) = post.unwrap_or_else(|| ("G-code".into(), "nc".into()));
+                let stem = self.gcode_stem();
+                let title = if progs.len() > 1 { format!("Save G-code for {post_name} ({} sheets, one file each)", progs.len()) } else { format!("Save G-code for {post_name}") };
+                if let Some(path) = crate::files::save_path(Some(&title), &[("G-code", &[ext.as_str(), "nc", "tap", "ngc", "gcode"])], &format!("{stem}.{ext}")) {
+                    // Never write G-code over a project or drawing: keep a G-code extension.
+                    let ok = path.extension().map(|e| e.to_string_lossy().to_lowercase()).is_some_and(|e| ["nc", "tap", "ngc", "gcode", "cnc", "txt", ext.to_lowercase().as_str()].contains(&e.as_str()));
+                    let path = if ok {
+                        path
+                    } else {
+                        let mut s = path.into_os_string();
+                        s.push(format!(".{ext}"));
+                        PathBuf::from(s)
+                    };
                     self.write_sheets(&path, &progs, false);
+                    if let Some(op) = self.main_cut_op()
+                        && !self.status_msg.0.starts_with('⚠')
+                    {
+                        let msg = format!("{} · set the cutter to {:.0} A and test on scrap first", self.status_msg.0, op.tool.amps);
+                        self.status(msg);
+                    }
                 }
             }
             Err(e) => self.error(e),
@@ -1005,9 +1240,15 @@ impl App {
         let bb = self.clipboard.iter().fold(BBox::EMPTY, |b, e| b.union(&e.bbox()));
         let off = self.ix.cursor - bb.center();
         let mut ids = vec![];
+        let active = self.doc.default_layer();
         for mut e in self.clipboard.clone() {
             e.id = self.doc.new_id();
             e.group = None;
+            // Copied from another drawing: its layer may not exist here (it would be invisible
+            // but still cut). Use the layer of the same name, or the active one.
+            if self.doc.layer(e.layer).is_none() {
+                e.layer = active;
+            }
             e.transform(&Xform::translate(off), self.fonts.as_deref());
             ids.push(e.id);
             self.doc.entities.push(e);
@@ -1330,8 +1571,8 @@ impl App {
         if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::I))) {
             self.import_dialog();
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::N))) {
-            self.new_doc();
+        if !typing && ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::N))) {
+            self.guard(Pending::New);
         }
         if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::G))) {
             match self.post_gcode() {
@@ -1785,6 +2026,7 @@ impl App {
                     if icons::big_button(ui, Icon::Check, "Check", self.dialogs.check_open, "Design check: open paths, tiny holes, duplicates").clicked() {
                         self.dialogs.check_open = true;
                         self.dialogs.check_results = crate::dialogs::design_check(self);
+                        self.dialogs.check_gen = self.tp_gen;
                     }
                     group_sep(ui);
                     if icons::big_button(ui, Icon::Machine, "Machine", self.dialogs.machine_open, "Machine profiles").clicked() {
@@ -2107,7 +2349,7 @@ impl App {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
                 if ui.button("New (Ctrl+N)").clicked() {
-                    self.new_doc();
+                    self.guard(Pending::New);
                 }
                 if ui.button("Open… (Ctrl+O)").clicked() {
                     self.open_dialog();
@@ -2178,7 +2420,7 @@ impl App {
                 {
                     ui.separator();
                     if ui.button("Quit").clicked() {
-                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                        self.guard(Pending::Quit);
                     }
                 }
             });
@@ -2284,7 +2526,7 @@ impl eframe::App for App {
             grid_size: Some(self.grid_size),
             show_rapids: Some(self.show_rapids),
             show_order: self.show_order,
-            last_op: self.doc.operations.first().cloned(),
+            last_op: self.main_cut_op(),
             inbox: self.inbox.as_ref().map(|p| p.display().to_string()),
             inbox_off: self.inbox.is_none(),
         };
@@ -2299,8 +2541,15 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        // Clean exit: no recovery needed next time.
-        let _ = std::fs::remove_file(autosave_path());
+        if self.dirty() && !self.allow_close && !self.doc.entities.is_empty() {
+            // Closed without being asked (logout, kill from the taskbar): keep the work for
+            // "Recover unsaved work?" next time.
+            let _ = std::fs::create_dir_all(config_dir());
+            let _ = sheetforge_core::util::write_atomic(&autosave_path(), self.doc.save_json().as_bytes());
+        } else {
+            // Clean exit: no recovery needed next time.
+            let _ = std::fs::remove_file(autosave_path());
+        }
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
@@ -2358,6 +2607,12 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Closing the window with unsaved work: ask first.
+        if ctx.input(|i| i.viewport().close_requested()) && !self.allow_close && self.dirty() && !self.doc.entities.is_empty() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            self.pending = Some(Pending::Quit);
+        }
+        self.pending_window(&ctx);
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title()));
         self.shortcuts(&ctx);
         self.handle_drops(&ctx);
@@ -2472,8 +2727,7 @@ impl eframe::App for App {
             match choice {
                 Some(true) => {
                     let d = self.recover.take().unwrap();
-                    self.checkpoint();
-                    self.doc = d;
+                    self.replace_doc(d, None, false);
                     self.zoom_extents();
                     self.status("Recovered autosaved work — save it with Ctrl+S".into());
                 }

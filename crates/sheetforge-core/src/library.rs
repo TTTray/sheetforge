@@ -342,6 +342,90 @@ pub fn builtin_tools() -> Vec<Tool> {
     v
 }
 
+/// Sheet-metal gauge to thickness in inches. Steel, stainless and aluminium gauges differ.
+pub fn gauge_in(material: &str, gauge: u32) -> Option<f64> {
+    let m = material.to_ascii_lowercase();
+    let table: &[(u32, f64)] = if m.contains("alum") {
+        &[(24, 0.0201), (22, 0.0253), (20, 0.0320), (18, 0.0403), (16, 0.0508), (14, 0.0641), (12, 0.0808), (11, 0.0907), (10, 0.1019)]
+    } else if m.contains("stainless") {
+        &[(24, 0.025), (22, 0.0313), (20, 0.0375), (18, 0.05), (16, 0.0625), (14, 0.0781), (12, 0.1094), (11, 0.125), (10, 0.1406)]
+    } else {
+        &[(24, 0.0239), (22, 0.0299), (20, 0.0359), (18, 0.0478), (16, 0.0598), (14, 0.0747), (12, 0.1046), (11, 0.1196), (10, 0.1345)]
+    };
+    table.iter().find(|(g, _)| *g == gauge).map(|(_, t)| *t)
+}
+
+/// A short name for a sheet thickness: "16 ga", "3/16\"" or "6 mm" (None when it's none of
+/// the common sizes).
+pub fn thickness_name(material: &str, mm: f64) -> Option<String> {
+    for g in [24, 22, 20, 18, 16, 14, 12, 11, 10] {
+        if let Some(t) = gauge_in(material, g)
+            && (t * IN - mm).abs() < 0.02 * mm.max(0.1)
+        {
+            return Some(format!("{g} ga"));
+        }
+    }
+    for (name, t) in [("1/8\"", 0.125), ("3/16\"", 0.1875), ("1/4\"", 0.25), ("5/16\"", 0.3125), ("3/8\"", 0.375), ("1/2\"", 0.5), ("5/8\"", 0.625), ("3/4\"", 0.75), ("1\"", 1.0)] {
+        if (t * IN - mm).abs() < 0.01 * mm.max(0.1) {
+            return Some(name.into());
+        }
+    }
+    None
+}
+
+/// What a cut-chart entry is for, read from its name ("CUT60 · Mild steel 16 ga",
+/// "45A · Aluminum 1/8\""): (cutter, material, thickness in mm). None for entries named some
+/// other way (yours, or the etch entry), which are then never second-guessed.
+pub fn tool_spec(name: &str) -> Option<(String, String, f64)> {
+    let (cutter, rest) = name.split_once(" · ")?;
+    let materials = ["Mild steel", "Stainless", "Aluminum", "Galvanized", "Brass", "Copper"];
+    let mat = materials.iter().find(|m| rest.to_ascii_lowercase().starts_with(&m.to_ascii_lowercase()))?;
+    let size = rest[mat.len()..].trim();
+    // "11 ga (1/8")": the gauge wins.
+    let size = size.split(" (").next().unwrap_or(size).trim();
+    let t_in = if let Some(g) = size.strip_suffix("ga").map(str::trim) {
+        gauge_in(mat, g.parse().ok()?)?
+    } else {
+        let v = size.trim_end_matches('"').trim();
+        match v.split_once('/') {
+            Some((a, b)) => {
+                let (a, b): (f64, f64) = (a.trim().parse().ok()?, b.trim().parse().ok()?);
+                if b == 0.0 {
+                    return None;
+                }
+                a / b
+            }
+            None => v.parse().ok()?,
+        }
+    };
+    Some((cutter.trim().to_string(), mat.to_string(), t_in * IN))
+}
+
+/// Same metal for cut-chart purposes (galvanised cuts like mild steel).
+pub fn same_material(a: &str, b: &str) -> bool {
+    let norm = |s: &str| {
+        let s = s.to_ascii_lowercase();
+        if s.contains("galv") || s.contains("mild") || s == "steel" { "mild steel".to_string() } else if s.contains("alum") { "aluminum".to_string() } else { s }
+    };
+    norm(a) == norm(b)
+}
+
+/// Close enough in thickness for one cut-chart row to do (16 ga steel vs 16 ga stainless).
+pub fn same_thickness(a_mm: f64, b_mm: f64) -> bool {
+    (a_mm - b_mm).abs() <= 0.12 * a_mm.max(b_mm).max(0.1)
+}
+
+/// The cut-chart entry for this sheet on the same cutter as `current` (closest thickness).
+pub fn tool_for_sheet<'a>(tools: &'a [Tool], current: &str, material: &str, thickness_mm: f64) -> Option<&'a Tool> {
+    let (cutter, _, _) = tool_spec(current)?;
+    tools
+        .iter()
+        .filter_map(|t| tool_spec(&t.name).map(|s| (t, s)))
+        .filter(|(_, (c, m, th))| *c == cutter && same_material(m, material) && same_thickness(*th, thickness_mm))
+        .min_by(|a, b| (a.1.2 - thickness_mm).abs().total_cmp(&(b.1.2 - thickness_mm).abs()))
+        .map(|(t, _)| t)
+}
+
 pub fn default_tool() -> Tool {
     builtin_tools().into_iter().nth(1).unwrap()
 }
@@ -459,5 +543,36 @@ impl crate::doc::Sheet {
         self.material = r.material.clone();
         self.thickness = r.thickness;
         self.outline = r.outline.clone();
+    }
+}
+
+#[cfg(test)]
+mod chart_tests {
+    use super::*;
+
+    #[test]
+    fn chart_names_tell_material_and_thickness() {
+        let (c, m, t) = tool_spec("CUT60 · Mild steel 16 ga").unwrap();
+        assert_eq!((c.as_str(), m.as_str()), ("CUT60", "Mild steel"));
+        assert!((t - 0.0598 * IN).abs() < 1e-6);
+        let (_, _, t) = tool_spec("CUT60 · Mild steel 11 ga (1/8\")").unwrap();
+        assert!((t - 0.1196 * IN).abs() < 1e-6);
+        let (_, m, t) = tool_spec("45A · Aluminum 1/4\"").unwrap();
+        assert_eq!(m, "Aluminum");
+        assert!((t - 6.35).abs() < 1e-6);
+        assert!(tool_spec("Etch / mark (low amp, on line)").is_none());
+        assert!(tool_spec("My fast setting").is_none());
+        // Every built-in row except the etch entry is understood.
+        let tools = builtin_tools();
+        assert_eq!(tools.iter().filter(|t| tool_spec(&t.name).is_none()).count(), 1);
+        // 14 ga mild steel on the CUT60 chart.
+        let t = tool_for_sheet(&tools, "CUT60 · Mild steel 16 ga", "Mild steel", 0.0747 * IN).unwrap();
+        assert_eq!(t.name, "CUT60 · Mild steel 14 ga");
+        let t = tool_for_sheet(&tools, "CUT60 · Mild steel 16 ga", "Galvanized", 0.25 * IN).unwrap();
+        assert_eq!(t.name, "CUT60 · Mild steel 1/4\"");
+        assert!(tool_for_sheet(&tools, "CUT60 · Mild steel 16 ga", "Brass", 0.0598 * IN).is_none());
+        assert_eq!(thickness_name("Mild steel", 0.0598 * IN).as_deref(), Some("16 ga"));
+        assert_eq!(thickness_name("Mild steel", 0.25 * IN).as_deref(), Some("1/4\""));
+        assert_eq!(thickness_name("Mild steel", 2.0), None);
     }
 }

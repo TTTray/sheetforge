@@ -695,6 +695,17 @@ impl App {
         self.view.fit(bb);
     }
 
+    /// Frame the selected shapes together with the sheet (so "Show me" puts them in context).
+    pub fn zoom_to_selection(&mut self) {
+        let sel = self.doc.bbox_of(&self.sel);
+        if sel.is_empty() {
+            return;
+        }
+        let n = self.doc.sheet_count.max(1) - 1;
+        let bb = sel.union(&BBox::from_pts(V2::ZERO, self.doc.sheet_origin(n) + v2(self.doc.sheet.w, self.doc.sheet.h)));
+        self.view.fit(bb.expand(bb.w().max(bb.h()) * 0.04));
+    }
+
     pub fn zoom_extents(&mut self) {
         let mut bb = self.doc.bbox();
         if self.doc.sheet_count > 1 && !bb.is_empty() {
@@ -1706,6 +1717,10 @@ impl App {
                         self.checkpoint();
                         let mut res = Err(String::new());
                         self.with_sketch(None, |s| res = s.trim_at(w, tol));
+                        // Trimming renumbers points and curves: picked ones are stale.
+                        self.node.sel.clear();
+                        self.node.drag = None;
+                        self.node.hover = None;
                         match res {
                             Ok(m) => self.status(m),
                             Err(e) => {
@@ -2040,7 +2055,9 @@ impl App {
                         self.ix.inline_focus = if modifiers.shift { (f + n - 1) % n } else { (f + 1) % n };
                         used = true;
                     }
-                    Key::Backspace if !self.ix.inline[f].is_empty() => {
+                    // While drawing with value boxes, Backspace/Delete edit the boxes: never let
+                    // them fall through and delete the shape drawn before (or the whole sketch).
+                    Key::Backspace | Key::Delete => {
                         self.ix.inline[f].pop();
                         used = true;
                     }

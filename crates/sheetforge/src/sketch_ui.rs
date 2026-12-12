@@ -103,6 +103,36 @@ impl App {
         self.sketch_edit.or(self.node.target)
     }
 
+    /// Drop picked points and segments that no longer exist: the shape was simplified,
+    /// trimmed, undone or replaced since they were picked.
+    pub fn prune_nodes(&mut self) {
+        let (verts, pts, cvs, ks): (Vec<usize>, usize, usize, usize) = match self.node_target().and_then(|id| self.doc.entity(id)) {
+            Some(e) => {
+                let v = e.contours.iter().map(|c| c.verts.len()).collect();
+                match &e.prim {
+                    Some(Prim::Sketch(s)) => (v, s.points.len(), s.curves.len(), s.constraints.len()),
+                    _ => (v, 0, 0, 0),
+                }
+            }
+            None => (vec![], 0, 0, 0),
+        };
+        let ok = |r: &NodeRef| match *r {
+            NodeRef::Vert(c, v) | NodeRef::Mid(c, v) => verts.get(c).is_some_and(|&n| v < n),
+            NodeRef::Pt(i) => i < pts,
+            NodeRef::Cv(i) => i < cvs,
+        };
+        self.node.sel.retain(ok);
+        if self.node.drag.is_some_and(|r| !ok(&r)) {
+            self.node.drag = None;
+        }
+        if self.node.hover.is_some_and(|r| !ok(&r)) {
+            self.node.hover = None;
+        }
+        if self.node.edit_dim.as_ref().is_some_and(|d| d.0 >= ks) {
+            self.node.edit_dim = None;
+        }
+    }
+
     pub fn sketch_of(&self, id: Id) -> Option<&Sketch> {
         match self.doc.entity(id).and_then(|e| e.prim.as_ref()) {
             Some(Prim::Sketch(s)) => Some(s),
@@ -281,6 +311,7 @@ impl App {
     // ----------------------------------------------------------------------------------- input
 
     pub fn node_input(&mut self, ui: &egui::Ui, resp: &egui::Response, pointer: Option<Pos2>) {
+        self.prune_nodes();
         let mods = ui.input(|i| i.modifiers);
         self.node.hover = pointer.and_then(|p| self.node_hit(p));
         let sketch = self.node_target().and_then(|id| self.sketch_of(id)).is_some();
@@ -468,6 +499,8 @@ impl App {
 
     pub fn node_delete(&mut self) {
         let Some(id) = self.node_target() else { return };
+        // A drag in progress points at what's about to be removed.
+        self.node.drag = None;
         self.checkpoint();
         if self.sketch_of(id).is_some() {
             let mut pts: Vec<usize> = self.node.sel.iter().filter_map(|r| if let NodeRef::Pt(i) = r { Some(*i) } else { None }).collect();
@@ -594,6 +627,7 @@ impl App {
     }
 
     pub fn apply_constraint(&mut self, what: &str) {
+        self.prune_nodes();
         let Some(id) = self.sketch_edit else { return };
         let Some(s) = self.sketch_of(id) else { return };
         let pts: Vec<usize> = self.node.sel.iter().filter_map(|r| if let NodeRef::Pt(i) = r { Some(*i) } else { None }).collect();
@@ -930,6 +964,7 @@ impl App {
 
     /// Side panel while point-editing or sketching.
     pub fn node_panel(&mut self, ui: &mut egui::Ui) {
+        self.prune_nodes();
         let Some(id) = self.node_target() else {
             ui.heading("Points");
             ui.label(RichText::new("Click a shape to show its points.\n\n• Drag a square to move a point\n• Drag a round handle to bend a segment into an arc (drag back to straighten)\n• Double-click a segment to add a point\n• Delete removes selected points\n• Convert to sketch for constraints & dimensions").color(theme::TEXT_DIM));
@@ -951,7 +986,7 @@ impl App {
                     len_edit(ui, "Y", &mut q.y, u);
                 });
                 if q != p {
-                    self.checkpoint();
+                    self.checkpoint_coalesce("sketch_pt", self.doc.clone());
                     self.with_sketch(Some((pi, q)), |_| {});
                     self.with_sketch(None, |_| {});
                 }

@@ -176,8 +176,9 @@ pub enum SizeUnit {
     Thickness,
 }
 
-/// A size group of holes: every hole whose largest dimension is at or below the limit (and
-/// above the previous group's) gets this treatment.
+/// A size group of holes: every hole whose largest dimension is under the limit (and not under
+/// the previous group's) gets this treatment. A hole exactly at the limit (a 1/2" hole against a
+/// "under 1/2"" group) is not in the group.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct HoleRule {
     pub name: String,
@@ -1340,7 +1341,7 @@ impl Ctx<'_> {
             let kerf = op.tool.kerf;
             let mut rules: Vec<&HoleRule> = op.hole_rules.iter().filter(|r| r.enabled).collect();
             rules.sort_by(|a, b| a.limit_mm(kerf, self.thickness).total_cmp(&b.limit_mm(kerf, self.thickness)));
-            if let Some(r) = rules.into_iter().find(|r| size <= r.limit_mm(kerf, self.thickness) + 1e-9 && (round || !r.circles_only)) {
+            if let Some(r) = rules.into_iter().find(|r| size < r.limit_mm(kerf, self.thickness) - 1e-3 && (round || !r.circles_only)) {
                 return Treat {
                     group: r.name.clone(),
                     action: r.action,

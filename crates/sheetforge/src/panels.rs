@@ -124,9 +124,9 @@ fn objects_tab(app: &mut App, ui: &mut egui::Ui) {
         .collect();
     let max_rows = 400;
     let mut rows = 0;
-    for (id, group, kind, size) in &entities {
+    for (k, (id, group, kind, size)) in entities.iter().enumerate() {
         if rows > max_rows {
-            ui.label(RichText::new(format!("… {} more", entities.len() - rows)).color(theme::TEXT_DIM));
+            ui.label(RichText::new(format!("… {} more", entities.len().saturating_sub(k))).color(theme::TEXT_DIM));
             break;
         }
         if let Some(g) = group {
@@ -377,12 +377,27 @@ fn operations_tab(app: &mut App, ui: &mut egui::Ui) {
         app.selected_op = None;
     }
     ui.horizontal(|ui| {
-        if ui.button("+ Cut").clicked() {
-            app.doc.operations.push(Operation::default());
+        if ui.button("+ Cut").on_hover_text("Another cutting operation (for example different settings for one layer)").clicked() {
+            app.checkpoint();
+            let mut op = app.main_cut_op().unwrap_or_default();
+            op.name = format!("Cut {}", app.doc.operations.len() + 1);
+            app.doc.operations.push(op);
             app.selected_op = Some(app.doc.operations.len() - 1);
         }
-        if ui.button("+ Etch / mark").clicked() {
-            let mut op = Operation { name: "Etch".into(), side: CutSide::OnLine, ..Default::default() };
+        if ui.button("+ Etch / mark").on_hover_text("Mark lines on the metal (part numbers, bend lines) before cutting. It etches only the shapes on its own \"Etch\" layer; selected shapes are moved there.").clicked() {
+            app.checkpoint();
+            // Its own layer, which all-layer cut operations skip: etched, never cut out.
+            let layer = app.doc.layer_named("Etch");
+            if let Some(l) = app.doc.layers.iter_mut().find(|l| l.id == layer) {
+                l.cut = false;
+            }
+            let moved = app.sel.len();
+            for id in app.sel.clone() {
+                if let Some(e) = app.doc.entity_mut(id) {
+                    e.layer = layer;
+                }
+            }
+            let mut op = Operation { name: "Etch".into(), side: CutSide::OnLine, layers: vec![layer], ..Default::default() };
             if let Some(t) = app.lib.tools.iter().find(|t| t.name.starts_with("Etch")) {
                 op.tool = t.clone();
             }
@@ -391,10 +406,15 @@ fn operations_tab(app: &mut App, ui: &mut egui::Ui) {
             op.overcut = 0.0;
             app.doc.operations.insert(0, op);
             app.selected_op = Some(0);
+            app.status(if moved > 0 {
+                format!("Etch operation added: {moved} selected shape(s) moved to the Etch layer. Turn the cutter's amps down for etching.")
+            } else {
+                "Etch operation added: put the lines to mark on the Etch layer (select them, then Objects ▸ Move selection → Etch).".into()
+            });
         }
     });
     ui.add_space(6.0);
-    ui.label(RichText::new("Tip: put etch/mark operations on their own layer and first in the list, so marking happens before parts fall free.").small().color(theme::TEXT_DIM));
+    ui.label(RichText::new("Operations run top to bottom. Etching goes first, so marking happens before parts fall free.").small().color(theme::TEXT_DIM));
 }
 
 /// The parts of the document the properties panel can change, captured cheaply each frame
@@ -489,6 +509,7 @@ pub fn right_panel(app: &mut App, ui: &mut egui::Ui) {
 
 fn document_props(app: &mut App, ui: &mut egui::Ui) {
     let u = app.doc.units;
+    let sheet_before = (app.doc.sheet.material.clone(), app.doc.sheet.thickness);
     ui.heading("Sheet & machine");
     ui.add_space(4.0);
     egui::Grid::new("docprops").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
@@ -510,15 +531,20 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
         ui.label("Sheet H").on_hover_text("Height (depth) of the sheet.");
         len_edit(ui, "", &mut app.doc.sheet.h, u);
         ui.end_row();
-        ui.label("Material").on_hover_text("What the sheet is made of. Used for the weight estimate and to suggest cut chart entries.");
+        ui.label("Material").on_hover_text("What the sheet is made of. Picks the matching cut chart entry (speed, amps, kerf) and the weight estimate.");
         egui::ComboBox::from_id_salt("material").selected_text(&app.doc.sheet.material).show_ui(ui, |ui| {
             for m in ["Mild steel", "Stainless", "Aluminum", "Brass", "Copper", "Galvanized"] {
                 ui.selectable_value(&mut app.doc.sheet.material, m.to_string(), m);
             }
         });
         ui.end_row();
-        ui.label("Thickness").on_hover_text("Sheet thickness. The 16ga, 14ga… buttons set common gauges. Hole groups measured in × thickness follow it.");
-        len_edit(ui, "", &mut app.doc.sheet.thickness, u);
+        ui.label("Thickness").on_hover_text("Sheet thickness. The 16 ga, 14 ga… buttons set common gauges. The cut chart follows it.");
+        ui.horizontal(|ui| {
+            len_edit(ui, "", &mut app.doc.sheet.thickness, u);
+            if let Some(n) = sheetforge_core::library::thickness_name(&app.doc.sheet.material, app.doc.sheet.thickness) {
+                ui.label(RichText::new(n).color(theme::TEXT_DIM));
+            }
+        });
         ui.end_row();
         ui.label("Sheets").on_hover_text("How many sheets this job uses. Nesting overflows onto sheet 2, 3…, and each sheet gets its own G-code file.");
         ui.horizontal(|ui| {
@@ -556,13 +582,22 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
             }
         }
     });
-    ui.horizontal(|ui| {
-        for (name, t) in [("16ga", 0.0598), ("14ga", 0.0747), ("11ga", 0.1196), ("3/16", 0.1875), ("1/4", 0.25), ("3/8", 0.375)] {
-            if ui.small_button(name).clicked() {
+    ui.horizontal_wrapped(|ui| {
+        let mat = app.doc.sheet.material.clone();
+        let g = |n: u32| sheetforge_core::library::gauge_in(&mat, n).unwrap_or(0.0);
+        for (name, t) in [("16 ga", g(16)), ("14 ga", g(14)), ("11 ga", g(11)), ("3/16", 0.1875), ("1/4", 0.25), ("3/8", 0.375)] {
+            let on = (app.doc.sheet.thickness - t * 25.4).abs() < 0.01;
+            if ui.selectable_label(on, RichText::new(name).small()).on_hover_text(format!("{t:.4} in ({:.2} mm)", t * 25.4)).clicked() {
                 app.doc.sheet.thickness = t * 25.4;
             }
         }
     });
+    // The sheet changed: bring the cut chart along (only operations still on an unmodified
+    // chart entry, so tuned settings are never overwritten).
+    if (app.doc.sheet.material.clone(), app.doc.sheet.thickness) != sheet_before {
+        follow_sheet(app);
+    }
+    chart_mismatch_note(app, ui);
     if let Some(mut ul) = app.doc.underlay.clone() {
         ui.add_space(8.0);
         section_label(ui, "Reference image");
@@ -631,6 +666,45 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(8.0);
     section_label(ui, "Getting started");
     ui.label(RichText::new("1. Import a DXF/SVG/image or draw shapes\n2. Check the Operations tab (kerf, speed, leads)\n3. Cut (CAM) ▸ Simulate, then Save .nc\n4. Load the .nc in FireControl").color(theme::TEXT_DIM));
+}
+
+/// Switch every cutting operation still on a stock cut-chart entry to the entry for the
+/// sheet's material and thickness (same cutter). Says what it did.
+pub fn follow_sheet(app: &mut App) {
+    let (mat, th) = (app.doc.sheet.material.clone(), app.doc.sheet.thickness);
+    let mut switched: Option<sheetforge_core::cam::Tool> = None;
+    for i in 0..app.doc.operations.len() {
+        let op = &app.doc.operations[i];
+        if op.side == sheetforge_core::cam::CutSide::OnLine || !app.lib.tools.iter().any(|t| *t == op.tool) {
+            continue;
+        }
+        if let Some(t) = sheetforge_core::library::tool_for_sheet(&app.lib.tools, &op.tool.name, &mat, th)
+            && t.name != op.tool.name
+        {
+            app.doc.operations[i].tool = t.clone();
+            switched = Some(t.clone());
+        }
+    }
+    if let Some(t) = switched {
+        let u = app.doc.units;
+        app.status(format!("Cut chart → {} ({:.0} A, {:.0} {}, kerf {} {}) — set the cutter to {:.0} A", t.name, t.amps, u.from_mm(t.feed), u.feed_suffix(), u.fmt(t.kerf), u.suffix(), t.amps));
+    }
+}
+
+/// A warning under the sheet settings when an operation's cut chart is for another sheet.
+fn chart_mismatch_note(app: &mut App, ui: &mut egui::Ui) {
+    let found: Vec<_> = (0..app.doc.operations.len()).filter_map(|i| sheetforge_core::check::chart_mismatch(&app.doc, i, &app.lib.tools)).collect();
+    for f in found {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("⚠ {}", f.msg)).small().color(theme::WARN));
+            if let Some(fix) = &f.fix {
+                let sheetforge_core::check::Fix::UseChart { tool, .. } = fix;
+                if ui.small_button(format!("Use {tool}")).clicked() {
+                    crate::dialogs::apply_fix(app, fix);
+                }
+            }
+        });
+    }
 }
 
 fn selection_props(app: &mut App, ui: &mut egui::Ui) {
@@ -809,7 +883,8 @@ fn lead_editor(app: &mut App, ui: &mut egui::Ui) {
             2 => Some(Lead { kind: LeadKind::Line, length: len, angle: if op_lead.kind == LeadKind::Line { op_lead.angle } else { 90.0 } }),
             _ => Some(Lead { kind: LeadKind::None, length: 0.0, angle: 0.0 }),
         };
-        app.checkpoint();
+        // Dragging the length changes it every frame: one undo step for the whole drag.
+        app.checkpoint_coalesce("lead_in", app.doc.clone());
         let ids = app.sel.clone();
         for id in ids {
             if let Some(e) = app.doc.entity_mut(id) {
@@ -1014,6 +1089,7 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
     let u = app.doc.units;
     let layers: Vec<(Id, String)> = app.doc.layers.iter().map(|l| (l.id, l.name.clone())).collect();
     let tools = app.lib.tools.clone();
+    let mismatch = sheetforge_core::check::chart_mismatch(&app.doc, i, &tools);
     let op = &mut app.doc.operations[i];
     ui.heading("Operation");
     ui.add_space(4.0);
@@ -1068,6 +1144,17 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
             }
         }
     });
+    if let Some(f) = &mismatch {
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new(format!("⚠ {}", f.msg)).small().color(theme::WARN));
+            if let Some(sheetforge_core::check::Fix::UseChart { tool, .. }) = &f.fix
+                && ui.small_button(format!("Use {tool}")).clicked()
+                && let Some(t) = tools.iter().find(|t| &t.name == tool)
+            {
+                op.tool = t.clone();
+            }
+        });
+    }
     egui::Grid::new("tool").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
         let t = &mut op.tool;
         ui.label("Amps").on_hover_text("Cutter amperage from the cut chart. A note for you and the G-code; set the real amps on the plasma cutter.");
@@ -1225,7 +1312,7 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
                 });
                 ui.add_enabled_ui(r.enabled, |ui| {
                     ui.horizontal(|ui| {
-                        ui.label("≤");
+                        ui.label("under");
                         match r.unit {
                             SizeUnit::Length => {
                                 len_edit(ui, "", &mut r.limit, u);

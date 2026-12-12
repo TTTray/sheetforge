@@ -141,9 +141,9 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "sketch_edit", description: "Edit sketch id. op: fillet (point, radius: rounds the corner where two lines meet, tangent + radius dimension) · mirror (curves [..], axis = line: copies tied by symmetry) · offset (curves [..], distance; + = outward/left, circles stay concentric). Lengths in doc units. Returns new curve indices.", schema: || obj(json!({"id": {"type": "integer"}, "op": {"type": "string", "enum": ["fillet", "mirror", "offset"]}, "point": {"type": "integer"}, "radius": {"type": "number"}, "curves": {"type": "array"}, "axis": {"type": "integer"}, "distance": {"type": "number"}}), &["id", "op"]) },
         CommandInfo { name: "sketch_set_dimension", description: "Change dimension number `index` of sketch id to value (doc units or degrees) and re-solve.", schema: || obj(json!({"id": {"type": "integer"}, "index": {"type": "integer"}, "value": {"type": "number"}}), &["id", "index", "value"]) },
         CommandInfo { name: "toolpath", description: "Generate toolpaths; returns cuts, pierces, lengths, time estimate and warnings.", schema: || obj(json!({}), &[]) },
-        CommandInfo { name: "post_gcode", description: "Post-process to G-code for the current machine. path = where to write the file (optional). dry_run=true disables the torch and THC (motion test). Returns the first lines and stats.", schema: || obj(json!({"path": {"type": "string"}, "max_lines": {"type": "integer"}, "dry_run": {"type": "boolean"}}), &[]) },
+        CommandInfo { name: "post_gcode", description: "Post-process to G-code for the current machine. path = where to write the file (optional). dry_run=true disables the torch and THC (motion test). Runs the job check first: refuses when the program would be unsafe (shapes off the table, pierce height below cut height…) unless force=true; other problems come back as warnings. Returns the first lines and stats.", schema: || obj(json!({"path": {"type": "string"}, "max_lines": {"type": "integer"}, "dry_run": {"type": "boolean"}, "force": {"type": "boolean", "description": "Write even when the check finds something unsafe. Only when the user has confirmed."}}), &[]) },
         CommandInfo { name: "twin_check", description: "Run the posted program through the machine simulation (digital twin): real torch heights through IHS probing, pierce and cut, torch and THC on/off. Returns run time, firings, pierce/cut heights seen and any problems (e.g. torch driven into the plate).", schema: || obj(json!({}), &[]) },
-        CommandInfo { name: "design_check", description: "Check for open paths, sub-kerf features, tiny holes, duplicates, off-sheet shapes.", schema: || obj(json!({}), &[]) },
+        CommandInfo { name: "design_check", description: "The job check the app runs before saving G-code: shapes off the table or sheet, cut chart not matching the sheet, pierce/cut heights, feed typos, hidden or reference layers, open paths, sub-kerf features, duplicates, pieces that drop free. Each line starts with UNSAFE, warning or note.", schema: || obj(json!({}), &[]) },
         CommandInfo { name: "export", description: "Export the drawing as DXF or SVG to path.", schema: || obj(json!({"path": {"type": "string"}, "format": {"type": "string", "enum": ["dxf", "svg"]}}), &["path"]) },
         CommandInfo { name: "save_project", description: "Save the project (.sfg JSON) to path.", schema: || obj(json!({"path": {"type": "string"}}), &["path"]) },
         CommandInfo { name: "open_project", description: "Open a .sfg project from path.", schema: || obj(json!({"path": {"type": "string"}}), &["path"]) },
@@ -1375,6 +1375,14 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
             }
             let m = machine_of(doc, ctx).ok_or("no machine")?;
             let post = ctx.posts.iter().find(|x| x.name == m.post).or(ctx.posts.first()).ok_or("no post")?;
+            // The same checks as the app's "Before you save": anything that would hit the table
+            // or wreck the torch refuses; warnings are returned with the program.
+            let findings = crate::check::job_check(doc, &tp, Some(m), ctx.tools);
+            let blocks: Vec<&str> = findings.iter().filter(|f| f.level == crate::check::Level::Block).map(|f| f.msg.as_str()).collect();
+            if !blocks.is_empty() && !p.get("force").and_then(|v| v.as_bool()).unwrap_or(false) {
+                return Err(format!("not posted, this program would be unsafe: {} (fix it, or pass force: true only if you're sure)", blocks.join(" · ")));
+            }
+            let warnings: Vec<&str> = findings.iter().filter(|f| f.level == crate::check::Level::Warn).map(|f| f.msg.as_str()).collect();
             let path = s(p, "path");
             let fname = path.and_then(|x| std::path::Path::new(x).file_stem().map(|s| s.to_string_lossy().to_string())).unwrap_or_else(|| "program".into());
             let dry = p.get("dry_run").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1402,7 +1410,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                     };
                     files.push(json!({"sheet": k + 1, "cuts": t.cuts.len(), "lines": g.lines().count(), "written": written}));
                 }
-                return Ok(json!({"post": post.name, "sheets": files}));
+                return Ok(json!({"post": post.name, "sheets": files, "warnings": warnings}));
             }
             let mut g = post.run(&crate::post::PostInput { doc, toolpath: &tp, machine: m, filename: &fname });
             if dry {
@@ -1412,7 +1420,7 @@ pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Res
                 write_out(std::path::Path::new(path), &gcode_exts(&post.extension), &g)?;
             }
             let max = p.get("max_lines").and_then(|v| v.as_u64()).unwrap_or(40) as usize;
-            Ok(json!({"lines": g.lines().count(), "written": path, "post": post.name, "head": g.lines().take(max).collect::<Vec<_>>().join("\n"), "tail": g.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")}))
+            Ok(json!({"lines": g.lines().count(), "written": path, "post": post.name, "warnings": warnings, "head": g.lines().take(max).collect::<Vec<_>>().join("\n"), "tail": g.lines().rev().take(5).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")}))
         }
         "twin_check" => {
             let tp = cam::generate(doc);
@@ -1567,29 +1575,21 @@ fn op_json(doc: &Document, i: usize, o: &Operation) -> Value {
 }
 
 pub fn design_check(doc: &Document, ctx: &ApiCtx) -> Vec<String> {
-    let mut out = vec![];
-    let kerf = doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
-    let open: usize = doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| !c.closed).count();
-    if open > 0 {
-        out.push(format!("{open} open path(s) will be cut on the line"));
-    }
-    let tiny = doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| c.closed && c.bbox().w().min(c.bbox().h()) < kerf * 1.2).count();
-    if tiny > 0 {
-        out.push(format!("{tiny} shape(s) smaller than the kerf"));
-    }
-    let small = doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| c.closed && c.bbox().w().min(c.bbox().h()) < doc.sheet.thickness).count();
-    if small > 0 {
-        out.push(format!("{small} feature(s) smaller than the material thickness"));
-    }
-    if let Some(m) = machine_of(doc, ctx) {
-        let off = doc.off_bed(m.bed_w, m.bed_h).len();
-        if off > 0 {
-            out.push(format!("{off} shape(s) outside the machine's cutting area"));
-        }
-    }
-    out.extend(cam::generate(doc).warnings);
-    if out.is_empty() {
-        out.push("No problems found".into());
+    let tp = cam::generate(doc);
+    let f = crate::check::job_check(doc, &tp, machine_of(doc, ctx), ctx.tools);
+    let mut out: Vec<String> = f
+        .iter()
+        .map(|f| {
+            let tag = match f.level {
+                crate::check::Level::Block => "UNSAFE",
+                crate::check::Level::Warn => "warning",
+                crate::check::Level::Info => "note",
+            };
+            if f.ids.is_empty() { format!("{tag}: {}", f.msg) } else { format!("{tag}: {} (ids {:?})", f.msg, f.ids.iter().take(20).collect::<Vec<_>>()) }
+        })
+        .collect();
+    if !f.iter().any(|f| f.level >= crate::check::Level::Warn) {
+        out.push("No problems found in the drawing (still test on scrap)".into());
     }
     out
 }

@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod cam;
+pub mod check;
 pub mod curves;
 pub mod doc;
 pub mod export;

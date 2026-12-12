@@ -189,7 +189,7 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             if !std::path::Path::new(path).exists() {
                 Err(format!("no such file: {path}"))
             } else {
-                app.open_path(std::path::Path::new(path));
+                app.open_path_now(std::path::Path::new(path));
                 Ok(json!({"ok": true, "shapes": app.doc.entities.len(), "trace_dialog": app.dialogs.trace.is_some()}))
             }
         }
@@ -446,11 +446,23 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             app.ensure_fonts();
             let before = app.doc.clone();
             let fonts = app.fonts.clone();
+            if matches!(method, "new_document" | "open_project") {
+                // A whole new document: it gets its own file name (or none), so the user's
+                // Ctrl+S can't write it over the file that was open, and Undo brings both back.
+                let mut d = app.doc.clone();
+                let api = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), config_dir: Some(crate::app::config_dir()), machines: &app.lib.machines, posts: &app.lib.posts, tools: &app.lib.tools };
+                let r = sheetforge_core::api::execute(&mut d, &api, method, p);
+                if r.is_ok() {
+                    let path = if method == "open_project" { p.get("path").and_then(|v| v.as_str()).map(std::path::PathBuf::from) } else { None };
+                    let saved = path.is_some() || method == "new_document";
+                    app.replace_doc(d, path, saved);
+                    app.zoom_extents();
+                    app.status(format!("MCP: {method}"));
+                }
+                return Some(r);
+            }
             let api = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), config_dir: Some(crate::app::config_dir()), machines: &app.lib.machines, posts: &app.lib.posts, tools: &app.lib.tools };
             let r = sheetforge_core::api::execute(&mut app.doc, &api, method, p);
-            if matches!(method, "new_document" | "open_project") {
-                app.ix.align_refs.clear();
-            }
             if matches!(method, "leftover" | "use_remnant") {
                 // The library file changed under us.
                 app.lib.remnants = sheetforge_core::library::load_remnants(&crate::app::config_dir());
@@ -460,7 +472,7 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             }
             if app.doc != before {
                 app.push_undo(before);
-                if matches!(method, "import_file" | "trace_image" | "generate_part" | "nest" | "open_project" | "new_document") {
+                if matches!(method, "import_file" | "trace_image" | "generate_part" | "nest") {
                     app.zoom_extents();
                 }
                 if let Ok(v) = &r

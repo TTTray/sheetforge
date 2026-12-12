@@ -8,6 +8,7 @@ use sheetforge_core::generators::{self, Params};
 use sheetforge_core::geom::{Contour, V2, Xform, v2};
 use sheetforge_core::import;
 use sheetforge_core::nest::{self, NestOpts};
+use sheetforge_core::check::{Finding, Fix, Level};
 use sheetforge_core::{Id, Units};
 use std::path::{Path, PathBuf};
 
@@ -107,7 +108,11 @@ pub struct Dialogs {
     pub nest_fill: bool,
     pub nest_sheets: usize,
     pub check_open: bool,
-    pub check_results: Vec<(bool, String, Vec<Id>)>,
+    pub check_results: Vec<Finding>,
+    /// The toolpath generation the check results are for.
+    pub check_gen: u64,
+    /// Waiting on "Before you save": (dry run?, findings).
+    pub preflight: Option<(bool, Vec<Finding>)>,
     pub machine_open: bool,
     pub machine_sel: usize,
     pub post_open: bool,
@@ -155,6 +160,8 @@ pub struct Dialogs {
     pub script_msg: String,
     pub script_replace: bool,
     pub script_last_group: Option<Id>,
+    /// An opened project uses a different machine than the one that was selected (that one).
+    pub machine_notice: Option<String>,
     pub adjust_open: bool,
     /// The adjustments the user already acknowledged (so the popup doesn't nag).
     pub adjust_ack: Vec<(Id, String)>,
@@ -177,6 +184,8 @@ impl Default for Dialogs {
             nest_sheets: 1,
             check_open: false,
             check_results: vec![],
+            check_gen: 0,
+            preflight: None,
             machine_open: false,
             machine_sel: 0,
             post_open: false,
@@ -224,6 +233,7 @@ impl Default for Dialogs {
             script_msg: String::new(),
             script_replace: true,
             script_last_group: None,
+            machine_notice: None,
             adjust_open: false,
             adjust_ack: vec![],
         }
@@ -249,6 +259,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     trace_window(app, ctx);
     nest_window(app, ctx);
     check_window(app, ctx);
+    preflight_window(app, ctx);
     machine_window(app, ctx);
     post_window(app, ctx);
     tools_window(app, ctx);
@@ -558,9 +569,12 @@ fn kerf_window(app: &mut App, ctx: &egui::Context) {
     let u = app.doc.units;
     let mut place = false;
     let mut apply: Option<f64> = None;
+    // The operation that cuts the parts out (not an etch).
+    let target = app.doc.operations.iter().position(|o| o.enabled && o.side != sheetforge_core::cam::CutSide::OnLine).or(if app.doc.operations.is_empty() { None } else { Some(0) });
+    let target_name = target.map(|i| app.doc.operations[i].name.clone()).unwrap_or_default();
     egui::Window::new("Kerf wizard").open(&mut open).default_width(340.0).show(ctx, |ui| {
         let d = &mut app.dialogs;
-        let cur_kerf = app.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
+        let cur_kerf = target.map(|i| app.doc.operations[i].tool.kerf).unwrap_or(1.5);
         if d.kerf_used == 0.0 {
             d.kerf_used = cur_kerf;
         }
@@ -596,10 +610,15 @@ fn kerf_window(app: &mut App, ctx: &egui::Context) {
         ui.add_space(6.0);
         ui.label(RichText::new(format!("3. Real kerf ≈ {} {}", u.fmt(k), u.suffix())).strong().color(theme::ACCENT));
         ui.label(RichText::new(format!("(outside says {}, hole says {})", u.fmt(from_outer), u.fmt(from_hole))).small().color(theme::TEXT_DIM));
-        if (from_outer - from_hole).abs() > 0.01 * 25.4 {
+        // Readings way off the test part are a units mix-up or a typo, not a kerf.
+        let off = |meas: f64, want: f64| want > 0.0 && ((meas - want) / want).abs() > 0.2;
+        let silly = off(d.kerf_meas_square, d.kerf_square) || off(d.kerf_meas_hole, d.kerf_hole) || !(0.25..=5.0).contains(&k);
+        if silly {
+            ui.label(RichText::new(format!("Those readings are far off the {} {} test part (or give an impossible kerf). Measured in the other units ({})?", u.fmt(d.kerf_square), u.suffix(), if u == Units::Inch { "mm" } else { "inches" })).small().color(theme::ERR));
+        } else if (from_outer - from_hole).abs() > 0.01 * 25.4 {
             ui.label(RichText::new("The two disagree a lot: check for bevel/taper (cut height, speed) before trusting this number.").small().color(theme::WARN));
         }
-        if ui.button("Apply to the first operation").clicked() {
+        if target.is_some() && ui.add_enabled(!silly, egui::Button::new(format!("Use this kerf for \"{target_name}\""))).clicked() {
             apply = Some(k);
         }
     });
@@ -624,10 +643,10 @@ fn kerf_window(app: &mut App, ctx: &egui::Context) {
         app.dialogs.kerf_meas_hole = app.dialogs.kerf_hole;
     }
     if let Some(k) = apply
-        && !app.doc.operations.is_empty()
+        && let Some(i) = target
     {
         app.checkpoint();
-        let op = &mut app.doc.operations[0];
+        let op = &mut app.doc.operations[i];
         op.tool.kerf = k;
         app.dialogs.kerf_used = k;
         app.status_msg = (format!("Kerf set to {} {}", u.fmt(k), u.suffix()), app.time);
@@ -1195,115 +1214,96 @@ fn nest_window(app: &mut App, ctx: &egui::Context) {
 }
 
 /// Look for problems that ruin plasma cuts.
-pub fn design_check(app: &App) -> Vec<(bool, String, Vec<Id>)> {
-    let mut out = vec![];
-    let u = app.doc.units;
-    let thick = app.doc.sheet.thickness;
-    let kerf = app.doc.operations.first().map(|o| o.tool.kerf).unwrap_or(1.5);
-    let mut open = vec![];
-    let mut tiny_holes = vec![];
-    let mut sub_kerf = vec![];
-    for e in &app.doc.entities {
-        for c in &e.contours {
-            if !c.closed {
-                open.push(e.id);
-            }
-            let bb = c.bbox();
-            let size = bb.w().min(bb.h());
-            if c.closed && size < kerf * 1.2 {
-                sub_kerf.push(e.id);
-            } else if c.closed && size < thick.max(0.1) {
-                tiny_holes.push(e.id);
-            }
-        }
-    }
-    open.dedup();
-    if !open.is_empty() {
-        out.push((true, format!("{} open path(s): they'll be cut on the line. Join them if they should be closed shapes.", open.len()), open));
-    }
-    if !sub_kerf.is_empty() {
-        out.push((true, format!("{} shape(s) smaller than the kerf ({} {}) — they'll vanish.", sub_kerf.len(), u.fmt(kerf), u.suffix()), sub_kerf));
-    }
-    if !tiny_holes.is_empty() {
-        out.push((false, format!("{} hole(s) smaller than the material thickness — plasma holes under ~1× thickness come out tapered/undersized. Consider drilling.", tiny_holes.len()), tiny_holes));
-    }
-    // Duplicates: entities with identical bboxes and vertex counts.
-    let mut dups = vec![];
-    for (i, a) in app.doc.entities.iter().enumerate() {
-        for b in &app.doc.entities[i + 1..] {
-            if a.contours.len() == b.contours.len() && a.contours.iter().zip(&b.contours).all(|(x, y)| x.verts.len() == y.verts.len() && x.bbox().min.near(y.bbox().min, 1e-3) && x.bbox().max.near(y.bbox().max, 1e-3)) {
-                dups.push(b.id);
-            }
-        }
-        if i > 3000 {
-            break;
-        }
-    }
-    if !dups.is_empty() {
-        out.push((true, format!("{} duplicate shape(s) on top of others — they'd be cut twice.", dups.len()), dups));
-    }
-    // Islands: pieces inside cut-outs that will drop free (letter centres).
-    {
-        let loops: Vec<(Id, &Contour, Vec<V2>)> = app.doc.entities.iter().flat_map(|e| e.contours.iter().filter(|c| c.closed).map(move |c| (e.id, c, c.flatten(0.2)))).collect();
-        if loops.len() < 3000 {
-            let mut islands = vec![];
-            for (i, (id, c, _)) in loops.iter().enumerate() {
-                let probe = c.start();
-                let depth = loops.iter().enumerate().filter(|(j, (_, o, poly))| *j != i && o.area().abs() > c.area().abs() && o.bbox().contains_box(&c.bbox()) && sheetforge_core::geom::point_in_poly(poly, probe)).count();
-                if depth >= 2 && depth % 2 == 0 {
-                    islands.push(*id);
-                }
-            }
-            islands.dedup();
-            if !islands.is_empty() {
-                out.push((false, format!("{} piece(s) sit inside cut-outs and will drop free (letter centres like O, A, e?). Use Modify ▸ Bridges if they should stay.", islands.len()), islands));
-            }
-        }
-    }
-    // Off-sheet.
-    let sheets: Vec<sheetforge_core::geom::BBox> = (0..app.doc.sheet_count.max(1))
-        .map(|k| {
-            let o = app.doc.sheet_origin(k);
-            sheetforge_core::geom::BBox::from_pts(o, o + v2(app.doc.sheet.w, app.doc.sheet.h))
-        })
-        .collect();
-    let off: Vec<Id> = app.doc.entities.iter().filter(|e| !sheets.iter().any(|s| s.contains_box(&e.bbox()))).map(|e| e.id).collect();
-    if !off.is_empty() {
-        out.push((false, format!("{} shape(s) hang off the sheet.", off.len()), off));
-    }
+/// The job check (shared with the API and the check before saving G-code), on a fresh toolpath.
+pub fn design_check(app: &mut App) -> Vec<Finding> {
+    app.refresh_toolpath();
+    let tp = app.toolpath.clone().unwrap_or_default();
     let m = app.machine();
-    let off_bed = app.doc.off_bed(m.bed_w, m.bed_h);
-    if !off_bed.is_empty() {
-        out.push((true, format!("{} shape(s) are outside the machine's cutting area!", off_bed.len()), off_bed));
+    let mut out = sheetforge_core::check::job_check(&app.doc, &tp, Some(&m), &app.lib.tools);
+    if !app.lib.machines.iter().any(|x| x.name == app.doc.machine) {
+        out.insert(0, Finding { level: Level::Warn, msg: format!("This job's machine \"{}\" isn't in your machine list: using \"{}\" and its post.", app.doc.machine, m.name), ids: vec![], fix: None });
+    } else if !app.lib.posts.iter().any(|p| p.name == m.post) {
+        out.insert(0, Finding { level: Level::Warn, msg: format!("The post \"{}\" for {} is missing: the first post in the list would be used.", m.post, m.name), ids: vec![], fix: None });
     }
-    if let Some(tp) = &app.toolpath {
-        for w in &tp.warnings {
-            out.push((false, w.clone(), vec![]));
+    app.dialogs.check_gen = app.tp_gen;
+    out
+}
+
+/// One row of check results: icon, text, Show me, and a fix button when there is one.
+/// Returns (shapes to show, fix to apply).
+fn finding_row(ui: &mut egui::Ui, f: &Finding) -> (Option<Vec<Id>>, Option<Fix>) {
+    let (mut show, mut fix) = (None, None);
+    ui.horizontal_wrapped(|ui| {
+        let (icon, col) = match f.level {
+            Level::Block => ("✖", theme::ERR),
+            Level::Warn => ("⚠", theme::WARN),
+            Level::Info => ("ℹ", theme::TEXT_DIM),
+        };
+        ui.label(RichText::new(icon).color(col).strong());
+        ui.label(RichText::new(&f.msg).color(if f.level == Level::Info { theme::TEXT_DIM } else { theme::TEXT }));
+        if !f.ids.is_empty() && ui.small_button("Show me").on_hover_text("Select these shapes").clicked() {
+            show = Some(f.ids.clone());
+        }
+        if let Some(Fix::UseChart { tool, .. }) = &f.fix
+            && ui.small_button(format!("Use {tool}")).on_hover_text("Switch the operation to this cut chart entry (amps, speed, kerf, heights)").clicked()
+        {
+            fix = f.fix.clone();
+        }
+    });
+    (show, fix)
+}
+
+/// Apply a one-click fix from the checks.
+pub fn apply_fix(app: &mut App, fix: &Fix) {
+    match fix {
+        Fix::UseChart { op, tool } => {
+            if let Some(t) = app.lib.tools.iter().find(|t| &t.name == tool).cloned()
+                && *op < app.doc.operations.len()
+            {
+                app.checkpoint();
+                app.doc.operations[*op].tool = t.clone();
+                app.status(format!("Cut chart → {} ({:.0} A, {:.0} {})", t.name, t.amps, app.doc.units.from_mm(t.feed), app.doc.units.feed_suffix()));
+            }
         }
     }
-    if out.is_empty() {
-        out.push((false, "No problems found. Ready to cut.".into(), vec![]));
-    }
-    out
 }
 
 fn check_window(app: &mut App, ctx: &egui::Context) {
     let mut open = app.dialogs.check_open;
+    if !open {
+        return;
+    }
+    // Keep it current while it's open: re-check whenever the drawing's toolpath changes.
+    app.refresh_toolpath();
+    if app.dialogs.check_gen != app.tp_gen || app.dialogs.check_results.is_empty() {
+        app.dialogs.check_results = design_check(app);
+    }
     let mut select: Option<Vec<Id>> = None;
-    egui::Window::new("Design check").open(&mut open).default_width(380.0).show(ctx, |ui| {
-        for (bad, msg, ids) in &app.dialogs.check_results {
-            ui.horizontal_wrapped(|ui| {
-                ui.label(RichText::new(if *bad { "✖" } else if ids.is_empty() { "✔" } else { "⚠" }).color(if *bad { theme::ERR } else if ids.is_empty() { theme::OK } else { theme::WARN }));
-                ui.label(msg);
-                if !ids.is_empty() && ui.small_button("Select").clicked() {
-                    select = Some(ids.clone());
+    let mut fix: Option<Fix> = None;
+    let results = app.dialogs.check_results.clone();
+    egui::Window::new("Design check").open(&mut open).default_width(420.0).show(ctx, |ui| {
+        egui::ScrollArea::vertical().max_height(420.0).show(ui, |ui| {
+            for f in &results {
+                let (s, x) = finding_row(ui, f);
+                if s.is_some() {
+                    select = s;
                 }
-            });
-        }
-        if ui.button("Re-check").clicked() {
-            app.dialogs.check_results = design_check(app);
-        }
+                if x.is_some() {
+                    fix = x;
+                }
+            }
+            if !results.iter().any(|f| f.level >= Level::Warn) {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("✔").color(theme::OK).strong());
+                    ui.label("No problems found in the drawing. Still run a dry run or test on scrap before the real sheet.");
+                });
+            }
+        });
+        ui.label(RichText::new("Updates by itself as you edit.").small().color(theme::TEXT_DIM));
     });
+    if let Some(f) = fix {
+        apply_fix(app, &f);
+    }
     if let Some(s) = select {
         app.sel = s;
         app.left_tab = crate::app::LeftTab::Objects;
@@ -1311,9 +1311,100 @@ fn check_window(app: &mut App, ctx: &egui::Context) {
     app.dialogs.check_open = open;
 }
 
+/// "Before you save": the checks that stand between the drawing and a G-code file.
+fn preflight_window(app: &mut App, ctx: &egui::Context) {
+    let Some((dry, _)) = app.dialogs.preflight.as_ref().map(|p| (p.0, ())) else { return };
+    // Fixes made from here re-check at once.
+    app.refresh_toolpath();
+    if app.dialogs.check_gen != app.tp_gen {
+        let f = design_check(app);
+        if let Some(p) = &mut app.dialogs.preflight {
+            p.1 = f;
+        }
+    }
+    let findings = app.dialogs.preflight.as_ref().map(|p| p.1.clone()).unwrap_or_default();
+    let blocked = findings.iter().any(|f| f.level == Level::Block);
+    let worries = findings.iter().any(|f| f.level >= Level::Warn);
+    let (mut save, mut cancel) = (false, false);
+    let mut select: Option<Vec<Id>> = None;
+    let mut fix: Option<Fix> = None;
+    egui::Modal::new(egui::Id::NULL.with("preflight")).show(ctx, |ui| {
+        ui.set_max_width(520.0);
+        ui.label(RichText::new(if blocked { "Fix this before cutting" } else if worries { "Before you save the G-code" } else { "Ready to save" }).size(17.0).strong());
+        ui.add_space(4.0);
+        ui.label(RichText::new(if blocked {
+            "This program would be unsafe to run. Fix the red items (Show me selects the shapes):"
+        } else if worries {
+            "These look like mistakes. Check them, or save anyway if they're on purpose:"
+        } else {
+            "No problems left."
+        }).color(theme::TEXT_DIM));
+        ui.add_space(6.0);
+        egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+            for f in findings.iter().filter(|f| f.level >= Level::Warn) {
+                let (s, x) = finding_row(ui, f);
+                if s.is_some() {
+                    select = s;
+                }
+                if x.is_some() {
+                    fix = x;
+                }
+            }
+            let info = findings.iter().filter(|f| f.level == Level::Info).count();
+            if info > 0 {
+                egui::CollapsingHeader::new(RichText::new(format!("{info} note(s)")).small()).show(ui, |ui| {
+                    for f in findings.iter().filter(|f| f.level == Level::Info) {
+                        let (s, _) = finding_row(ui, f);
+                        if s.is_some() {
+                    select = s;
+                }
+                    }
+                });
+            }
+        });
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if !blocked {
+                let label = if worries { "Save anyway" } else { "Save G-code" };
+                if ui.button(RichText::new(label).strong()).clicked() {
+                    save = true;
+                }
+            }
+            if ui.button("Cancel").clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                cancel = true;
+            }
+        });
+        ui.label(RichText::new("Always test a new program on scrap first.").small().color(theme::TEXT_DIM));
+    });
+    if let Some(f) = fix {
+        apply_fix(app, &f);
+    }
+    if let Some(s) = select {
+        app.sel = s;
+        app.left_tab = crate::app::LeftTab::Objects;
+        app.dialogs.preflight = None;
+        app.zoom_to_selection();
+        return;
+    }
+    if cancel {
+        app.dialogs.preflight = None;
+    }
+    if save {
+        app.dialogs.preflight = None;
+        app.save_gcode_now(dry);
+    }
+}
+
 fn machine_window(app: &mut App, ctx: &egui::Context) {
     let mut open = app.dialogs.machine_open;
+    if !open {
+        return;
+    }
     let posts: Vec<String> = app.lib.posts.iter().map(|p| p.name.clone()).collect();
+    // The job's machine, to follow it if it's renamed here.
+    let job_name = app.doc.machine.clone();
+    let job_idx = app.lib.machines.iter().position(|m| m.name == job_name);
+    let n_before = app.lib.machines.len();
     egui::Window::new("Machines").open(&mut open).default_width(420.0).show(ctx, |ui| {
         let d = &mut app.dialogs;
         if d.machine_sel >= app.lib.machines.len() {
@@ -1331,9 +1422,19 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
                 app.lib.machines.push(m);
                 d.machine_sel = app.lib.machines.len() - 1;
             }
-            if app.lib.machines.len() > 1 && ui.button("Delete").clicked() {
-                app.lib.machines.remove(d.machine_sel);
-                d.machine_sel = 0;
+            if app.lib.machines.len() > 1 {
+                // Two clicks: the first one asks.
+                let ask = egui::Id::NULL.with("machine_del_ask");
+                let asking = ui.ctx().data(|m| m.get_temp::<usize>(ask)) == Some(d.machine_sel);
+                if asking {
+                    if ui.button(RichText::new("Really delete?").color(theme::WARN)).on_hover_text("This removes the machine from your list. It can't be undone.").clicked() {
+                        app.lib.machines.remove(d.machine_sel);
+                        d.machine_sel = 0;
+                        ui.ctx().data_mut(|m| m.remove::<usize>(ask));
+                    }
+                } else if ui.button("Delete").clicked() {
+                    ui.ctx().data_mut(|m| m.insert_temp(ask, d.machine_sel));
+                }
             }
         });
         let Some(m) = app.lib.machines.get_mut(d.machine_sel) else { return };
@@ -1465,7 +1566,25 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
                 Err(e) => e,
             };
         }
+        if !d.post_msg.is_empty() {
+            ui.label(RichText::new(&d.post_msg).small().color(theme::TEXT_DIM));
+        }
     });
+    // The job's machine was renamed: keep the job on it (not silently on the first machine).
+    if let Some(i) = job_idx {
+        if app.lib.machines.len() == n_before {
+            if let Some(m) = app.lib.machines.get(i)
+                && m.name != job_name
+                && app.doc.machine == job_name
+            {
+                app.doc.machine = m.name.clone();
+            }
+        } else if !app.lib.machines.iter().any(|m| m.name == app.doc.machine) {
+            let first = app.machine().name;
+            app.doc.machine = first.clone();
+            app.status(format!("The job's machine was deleted: now using {first}"));
+        }
+    }
     app.dialogs.machine_open = open;
 }
 
@@ -1860,4 +1979,28 @@ fn misc_windows(app: &mut App, ctx: &egui::Context) {
         ui.label(RichText::new("Always test new programs on scrap first.").color(theme::WARN));
     });
     app.dialogs.about_open = open;
+
+    // An opened project was set up for another machine: say so, offer to switch back.
+    if let Some(mine) = app.dialogs.machine_notice.clone() {
+        let theirs = app.doc.machine.clone();
+        let mut close = false;
+        egui::Window::new("Different machine").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 120.0]).show(ctx, |ui| {
+            ui.label(format!("This project is set up for \"{theirs}\"."));
+            ui.label(format!("You were using \"{mine}\". The machine decides the G-code (post), the bed size and the torch height moves."));
+            ui.horizontal(|ui| {
+                if ui.button(RichText::new(format!("Use {mine}")).strong()).clicked() {
+                    app.checkpoint();
+                    app.doc.machine = mine.clone();
+                    app.status(format!("Machine: {mine}"));
+                    close = true;
+                }
+                if ui.button(format!("Keep {theirs}")).clicked() {
+                    close = true;
+                }
+            });
+        });
+        if close {
+            app.dialogs.machine_notice = None;
+        }
+    }
 }

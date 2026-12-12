@@ -72,8 +72,19 @@ fn yes() -> bool {
 /// put bend lines on BEND_UP / BEND_DOWN / BEND / BEND_EXTENT layers.)
 pub fn is_reference_layer_name(name: &str) -> bool {
     let n = name.to_ascii_uppercase();
-    const KEYS: [&str; 14] = ["BEND", "NOTE", "HARDWARE", "FORM_UP", "FORM_DOWN", "CENTER", "CENTRE", "CONSTRUCTION", "DIM", "ANNOT", "TITLE", "EXTENT", "TANGENT", "DEFPOINTS"];
-    KEYS.iter().any(|k| n.contains(k))
+    if n.contains("FORM_UP") || n.contains("FORM_DOWN") {
+        return true;
+    }
+    const KEYS: [&str; 12] = ["BEND", "NOTE", "HARDWARE", "CENTER", "CENTRE", "CONSTRUCTION", "DIM", "ANNOT", "TITLE", "EXTENT", "TANGENT", "DEFPOINTS"];
+    // Whole words (or a key plus a usual ending): "Dimensions", "CENTER_LINES", "BendLines" are
+    // reference layers; "DIMPLE", "Centerpiece" and "TITLE_PLATE"-style part names are not.
+    const ENDINGS: [&str; 12] = ["", "S", "LINE", "LINES", "ENSION", "ENSIONS", "ATION", "ATIONS", "BLOCK", "BLOCKS", "MARK", "MARKS"];
+    n.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .any(|t| {
+            let t = t.trim_end_matches(|c: char| c.is_ascii_digit());
+            KEYS.iter().any(|k| t.strip_prefix(k).is_some_and(|rest| ENDINGS.contains(&rest)))
+        })
 }
 
 /// Parametric description of a drawn shape, kept so the properties panel can edit it.
@@ -592,6 +603,16 @@ impl Document {
 
 #[cfg(test)]
 mod off_bed_tests {
+    #[test]
+    fn reference_layer_names_are_words() {
+        for n in ["BEND_UP", "Bend Lines", "BendLines", "CENTER_LINES", "Centerline", "Dimensions", "DIM", "DIM2", "Notes", "TITLE_BLOCK", "TitleBlock", "ANNOTATIONS", "DEFPOINTS", "FORM_DOWN", "construction"] {
+            assert!(is_reference_layer_name(n), "{n}");
+        }
+        for n in ["0", "Cut", "DIMPLE", "Centerpiece", "Outline", "Parts", "Notched", "Bender bracket", "Holes"] {
+            assert!(!is_reference_layer_name(n), "{n}");
+        }
+    }
+
     use super::*;
 
     #[test]

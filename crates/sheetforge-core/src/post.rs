@@ -255,18 +255,27 @@ impl Post {
         let comment = |t: &str| -> String {
             // Nothing that could end the comment early or start a new block: brackets become
             // [ ], comment/program characters and control characters (newlines) are dropped.
+            // Plain ASCII only: some controllers choke on anything else in a comment.
             let safe: String = t
                 .chars()
                 .filter(|c| !c.is_control() && !matches!(c, ';' | '%'))
                 .map(|c| match c {
                     '(' => '[',
                     ')' => ']',
-                    c => c,
+                    '·' | '–' | '—' => '-',
+                    '×' => 'x',
+                    '″' | '“' | '”' => '"',
+                    c if c.is_ascii() => c,
+                    _ => '?',
                 })
                 .collect();
             self.comment.replace("{text}", &safe)
         };
         base.insert("comment_filename", Val::Str(comment(input.filename)));
+        // What the program is for, so the right file goes on the right sheet.
+        let doc = input.doc;
+        let thick = crate::library::thickness_name(&doc.sheet.material, doc.sheet.thickness).unwrap_or_else(|| format!("{} {}", units.fmt(doc.sheet.thickness), units.suffix()));
+        base.insert("job_comment", Val::Str(comment(&format!("{} {} - {}", doc.sheet.material, thick, crate::util::now_string()))));
 
         em.push_block(&expand(&self.header, &base, d));
 
@@ -291,7 +300,8 @@ impl Post {
             let t = &op.tool;
             let mut v = base.clone();
             v.insert("op_name", Val::Str(op.name.clone()));
-            v.insert("op_comment", Val::Str(comment(&op.name)));
+            // The cutter's amps are set by hand on the machine: say what they should be.
+            v.insert("op_comment", Val::Str(comment(&format!("{} - {} - set cutter to {:.0} A", op.name, t.name, t.amps))));
             v.insert("tool_name", Val::Str(t.name.clone()));
             v.insert("amps", Val::Num(t.amps));
             v.insert("cut_index", Val::Num((ci + 1) as f64));
@@ -529,6 +539,7 @@ header = """
 (v1.6-sc)
 (SheetForge {app_version})
 {comment_filename}
+{job_comment}
 G90 G94
 G17
 {units_code} (Units: {units_name})
@@ -578,6 +589,7 @@ extension = "ngc"
 decimals = 4
 header = """
 {comment_filename}
+{job_comment}
 {units_code} G40 G49 G80 G90 G92.1 G94 G97
 G64 P{blend_tol}
 """
@@ -606,6 +618,7 @@ extension = "nc"
 decimals = 3
 header = """
 {comment_filename}
+{job_comment}
 {units_code}
 G90 G94 G17
 M5
@@ -638,6 +651,7 @@ extension = "tap"
 decimals = 4
 header = """
 {comment_filename}
+{job_comment}
 {units_code}
 G90 G94 G17 G40 G49
 """
