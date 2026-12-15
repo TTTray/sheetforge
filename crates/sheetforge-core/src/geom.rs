@@ -566,8 +566,12 @@ impl Contour {
     }
     pub fn transform(&mut self, xf: &Xform) {
         if !xf.is_similarity() && self.verts.iter().any(|v| v.b != 0.0) {
-            // Arcs do not survive non-uniform scaling: flatten them first, then refit.
-            let pts = self.flatten(0.01);
+            // Arcs do not survive non-uniform scaling: flatten them first, then refit. Flatten
+            // finely enough for the size it will be after the transform (a block in inches
+            // scaled to mm), so the refit still finds the arcs.
+            let s = xf.uniform_scale();
+            let ftol = if s.is_finite() && s > 1e-12 { (0.004 / s).max(1e-6) } else { 0.004 };
+            let pts = self.flatten(ftol);
             let pts: Vec<V2> = if self.closed { pts[..pts.len() - 1].to_vec() } else { pts };
             let pts: Vec<V2> = pts.into_iter().map(|p| xf.apply(p)).collect();
             *self = crate::curves::fit_arcs(&pts, self.closed, 0.01);
@@ -954,7 +958,9 @@ impl Xform {
     pub fn is_similarity(&self) -> bool {
         let sx = v2(self.a, self.b).len();
         let sy = v2(self.c, self.d).len();
-        (sx - sy).abs() < 1e-9 * sx.max(1.0) && v2(self.a, self.b).dot(v2(self.c, self.d)).abs() < 1e-9 * sx.max(1.0)
+        // Close enough that an arc stays an arc to well under a micron (x scale 1.0 against
+        // 0.9999999 from a CAD round-off is still a similarity).
+        (sx - sy).abs() < 1e-6 * sx.max(1e-9) && v2(self.a, self.b).dot(v2(self.c, self.d)).abs() < 1e-6 * sx.max(1e-9) * sy.max(1e-9)
     }
     pub fn uniform_scale(&self) -> f64 {
         self.det().abs().sqrt()

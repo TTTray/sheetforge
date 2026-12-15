@@ -252,14 +252,17 @@ fn execute_inner(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> R
             d.units = doc.units;
             d.machine = doc.machine.clone();
             d.sheet = doc.sheet.clone();
-            d.operations.push(doc.operations.first().cloned().unwrap_or_default());
+            // Keep the operation that cuts the parts out (not an etch that happens to be first).
+            let main = doc.operations.iter().find(|o| o.side != CutSide::OnLine).or(doc.operations.first()).cloned().unwrap_or_default();
+            d.operations.push(main);
             d.upgrade();
             *doc = d;
             Ok(json!({"ok": true}))
         }
         "set_sheet" => {
             if let Some(un) = s(p, "units") {
-                doc.units = if un.starts_with('m') { Units::Mm } else { Units::Inch };
+                let un = un.trim().to_ascii_lowercase();
+                doc.units = if un.starts_with('m') { Units::Mm } else if un.starts_with("in") || un == "\"" { Units::Inch } else { return Err(format!("units: \"in\" or \"mm\" (got \"{un}\")")) };
             }
             let u = doc.units;
             if let Some(w) = num(p, "width") {
@@ -1215,7 +1218,7 @@ fn execute_inner(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> R
             Ok(json!({"ok": true}))
         }
         "list_library" => Ok(json!({
-            "machines": ctx.machines.iter().map(|m| json!({"name": m.name, "post": m.post, "bed": [round(m.units.from_mm(m.bed_w)), round(m.units.from_mm(m.bed_h))], "thc": m.has_thc})).collect::<Vec<_>>(),
+            "machines": ctx.machines.iter().map(|m| json!({"name": m.name, "post": m.post, "bed": [round(u.from_mm(m.bed_w)), round(u.from_mm(m.bed_h))], "has_z": m.has_z, "thc": m.has_thc})).collect::<Vec<_>>(),
             "posts": ctx.posts.iter().map(|p| p.name.clone()).collect::<Vec<_>>(),
             "cut_chart": ctx.tools.iter().map(|t| json!({"name": t.name, "amps": t.amps, "kerf": round(u.from_mm(t.kerf)), "feed": round(u.from_mm(t.feed))})).collect::<Vec<_>>(),
         })),

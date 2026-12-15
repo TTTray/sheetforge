@@ -104,13 +104,10 @@ pub fn outline_px(g: &Gray, threshold: u8, speckle: usize, corner: i32, adaptive
     let mut out = vec![];
     for (_, cs) in imp.layers {
         for c in cs {
-            let c = c.transformed(&Xform::scale(k, k));
-            let b = c.bbox();
-            // Drop the background rectangle vtracer emits around the whole canvas.
-            if b.w() > g.w as f64 * 0.995 && b.h() > g.h as f64 * 0.995 {
-                continue;
-            }
-            out.push(c);
+            // Everything vtracer's black-and-white mode returns is dark area (it never adds a
+            // background rectangle), so a shape filling the whole picture, like a sign's border
+            // frame cropped tight, is real and stays.
+            out.push(c.transformed(&Xform::scale(k, k)));
         }
     }
     Ok(out)
@@ -437,7 +434,10 @@ fn piece_report(cs: &[Contour], parent: &[Option<usize>]) -> Option<(usize, usiz
 /// Trace an image per `o`. Output in mm, one layer per tone/mode.
 pub fn trace(img: &image::RgbaImage, o: &RasterOpts) -> Result<Imported, String> {
     let g = prepare(img, o.invert, o.quality, 4000);
-    let speck = ((o.speckle as f64) * o.quality.scale()).round() as usize;
+    // The scale actually used: big pictures are capped at 4000 px, so the quality's nominal
+    // scale would over-filter them (dots and small holes vanish).
+    let real = g.w as f64 / img.width().max(1) as f64;
+    let speck = ((o.speckle as f64) * real).round().max(1.0) as usize;
     let mut out = Imported::default();
     // 1. Trace in picture pixels.
     let mut px_layers: Vec<(String, Vec<Contour>)> = vec![];
@@ -898,6 +898,17 @@ pub fn find_paper(img: &image::RgbaImage) -> Option<[V2; 4]> {
 
 #[cfg(test)]
 mod straighten_tests {
+    #[test]
+    fn a_frame_touching_the_picture_edges_is_kept() {
+        let (w, h) = (200usize, 120usize);
+        let frame = Gray { w, h, px: (0..w * h).map(|k| { let (x, y) = (k % w, k / w); if x < 10 || y < 10 || x >= 190 || y >= 110 { 0.0 } else { 255.0 } }).collect() };
+        let cs = outline_px(&frame, 128, 4, 60, false).unwrap();
+        // The outside of the frame and its window: a ring, not just a hole.
+        assert_eq!(cs.len(), 2, "{:?}", cs.iter().map(|c| c.bbox()).collect::<Vec<_>>());
+        let dot = Gray { w, h, px: (0..w * h).map(|k| { let (x, y) = ((k % w) as i64, (k / w) as i64); if (x - 100).pow(2) + (y - 60).pow(2) < 100 { 0.0 } else { 255.0 } }).collect() };
+        assert_eq!(outline_px(&dot, 128, 4, 60, false).unwrap().len(), 1, "no background rectangle");
+    }
+
     use super::*;
 
     #[test]

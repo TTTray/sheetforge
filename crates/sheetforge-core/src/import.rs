@@ -67,8 +67,22 @@ impl Default for ImportOpts {
 
 /// Join open contours whose endpoints meet into longer chains; close chains that loop.
 pub fn chain(open: Vec<Contour>, tol: f64) -> Vec<Contour> {
-    let mut pieces: Vec<Option<Contour>> = open.into_iter().map(Some).collect();
     let key = |p: V2| ((p.x / tol).round() as i64, (p.y / tol).round() as i64);
+    // The same line or arc drawn twice (common in downloaded DXFs) would join to itself and
+    // fold the outline back on itself: keep one copy.
+    let mut seen = std::collections::HashSet::new();
+    let open: Vec<Contour> = open
+        .into_iter()
+        .filter(|c| {
+            if c.closed || c.verts.is_empty() {
+                return true;
+            }
+            let (a, b) = (key(c.start()), key(c.end()));
+            let k = (a.min(b), a.max(b), c.verts.len(), (c.length() / tol).round() as i64);
+            seen.insert(k)
+        })
+        .collect();
+    let mut pieces: Vec<Option<Contour>> = open.into_iter().map(Some).collect();
     // Endpoint index: grid cell -> list of (piece index, is_end)
     let mut grid: HashMap<(i64, i64), Vec<(usize, bool)>> = HashMap::new();
     for (i, p) in pieces.iter().enumerate() {
@@ -132,10 +146,15 @@ pub fn chain(open: Vec<Contour>, tol: f64) -> Vec<Contour> {
             prev.verts.extend(cur.verts);
             cur = prev;
         }
-        // Loops of 3+ vertices, or a 2-vertex chain whose arc comes back to its start.
+        // Loops of 3+ vertices, or a 2-vertex chain whose arc comes back to its start, that
+        // enclose something (A→B→A folded back on itself is not a closed shape).
         if (cur.verts.len() > 2 || (cur.verts.len() == 2 && cur.verts[0].b.abs() > 0.0)) && cur.start().near(cur.end(), tol) {
-            cur.verts.pop();
-            cur.closed = true;
+            let mut c = cur.clone();
+            c.verts.pop();
+            c.closed = true;
+            if c.area().abs() > tol * tol {
+                cur = c;
+            }
         }
         out.push(cur);
     }
@@ -319,6 +338,12 @@ fn dxf_entity(
     };
     // Arcs whose extrusion points down are mirrored in X.
     let ocs = |n: &dxf::Vector| if n.z < 0.0 { Xform::scale(-1.0, 1.0) } else { Xform::IDENTITY };
+    // Curves are fitted before the block/unit scale is applied: fit to the tolerance as it will
+    // be in mm, not in drawing units (an inch drawing would be 25× coarser).
+    let fit_tol = {
+        let det = (xf.a * xf.d - xf.b * xf.c).abs().sqrt();
+        if det.is_finite() && det > 1e-12 { opts.tol / det } else { opts.tol }
+    };
     match &e.specific {
         T::Line(l) => add(Contour::line(p(&l.p1), p(&l.p2)), loose, out),
         T::Circle(c) => add(Contour::circle(p(&c.center), c.radius).transformed(&ocs(&c.normal)), loose, out),
@@ -348,15 +373,23 @@ fn dxf_entity(
             add(c, loose, out)
         }
         T::Polyline(pl) => {
-            let verts: Vec<Vertex> = pl.vertices().map(|v| Vertex { p: v2(v.location.x, v.location.y), b: v.bulge }).collect();
+            // Meshes are 3D surfaces, not outlines; a spline-fit polyline's frame points aren't on
+            // the curve (they'd make a zigzag).
+            if pl.is_polyface_mesh() || pl.is_3d_polygon_mesh() {
+                *skipped.entry("3D mesh").or_default() += 1;
+                return;
+            }
+            let verts: Vec<Vertex> = pl.vertices().filter(|v| !v.is_spline_frame_control_point() && !v.is_polyface_mesh_vertex()).map(|v| Vertex { p: v2(v.location.x, v.location.y), b: v.bulge }).collect();
             let mut c = Contour::new(verts, pl.is_closed()).transformed(&ocs(&pl.normal));
             c.cleanup(1e-9);
             add(c, loose, out)
         }
         T::Ellipse(el) => {
             let c = p(&el.center);
+            // Centre and major axis are already in world coordinates; the minor axis is
+            // normal × major, which turns the other way when the normal points down.
             let major = v2(el.major_axis.x, el.major_axis.y);
-            let minor = major.perp() * el.minor_axis_ratio;
+            let minor = if el.normal.z < 0.0 { -major.perp() } else { major.perp() } * el.minor_axis_ratio;
             let (t0, t1) = (el.start_parameter, el.end_parameter);
             if !t0.is_finite() || !t1.is_finite() || t0.abs() > 1e6 || t1.abs() > 1e6 {
                 *skipped.entry("broken ellipse").or_default() += 1;
@@ -381,14 +414,14 @@ fn dxf_entity(
                 })
                 .collect();
             let pts = if full { pts[..n].to_vec() } else { pts };
-            add(fit_arcs(&pts, full, opts.tol).transformed(&ocs(&el.normal)), loose, out)
+            add(fit_arcs(&pts, full, fit_tol), loose, out)
         }
         T::Spline(sp) => {
             let pts = spline_points(sp);
             if pts.len() >= 2 {
                 let closed = sp.is_closed() || (pts.len() > 3 && pts[0].near(*pts.last().unwrap(), 1e-6));
                 let pts = if closed && pts[0].near(*pts.last().unwrap(), 1e-6) { pts[..pts.len() - 1].to_vec() } else { pts };
-                add(fit_arcs(&pts, closed, opts.tol), loose, out)
+                add(fit_arcs(&pts, closed, fit_tol), loose, out)
             }
         }
         T::Solid(s) => {
@@ -399,7 +432,12 @@ fn dxf_entity(
             if depth > 16 {
                 return;
             }
-            if let Some(b) = blocks.get(&ins.name) {
+            // Block names aren't case-sensitive in DXF.
+            let b = blocks.get(&ins.name).or_else(|| blocks.iter().find(|(k, _)| k.eq_ignore_ascii_case(&ins.name)).map(|(_, v)| v));
+            if b.is_none() {
+                *skipped.entry("insert of a missing block").or_default() += 1;
+            }
+            if let Some(b) = b {
                 let local = Xform::translate(p(&ins.location))
                     .then_after(&Xform::rotate(ins.rotation.to_radians()))
                     .then_after(&Xform::scale(ins.x_scale_factor, ins.y_scale_factor))
@@ -622,14 +660,8 @@ pub fn trace_image(img: &image::RgbaImage, t: &TraceOpts) -> Result<Imported, St
         let s = t.width_mm / (w as f64 * px_mm);
         imp.transform(&Xform::scale(s, s));
     }
-    // vtracer emits a full-canvas background rectangle in some modes; drop shapes covering the image.
-    let full_w = t.width_mm;
-    for (_, cs) in &mut imp.layers {
-        cs.retain(|c| {
-            let b = c.bbox();
-            !(b.w() > full_w * 0.995 && b.h() > full_w * (h as f64 / w as f64) * 0.995)
-        });
-    }
+    // (Black-and-white tracing returns only dark areas: a shape as big as the picture, like a
+    // border frame cropped tight, is real and kept.)
     for l in &mut imp.layers {
         l.0 = "Traced".into();
     }
@@ -852,6 +884,48 @@ pub fn parse_gcode(text: &str) -> GcodePreview {
 
 #[cfg(test)]
 mod tests {
+    fn dxf_text(entities: &[&[(i32, &str)]], insunits: i32) -> Vec<u8> {
+        let mut t = format!("0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n{insunits}\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n");
+        for e in entities {
+            for (c, v) in e.iter() {
+                t.push_str(&format!("{c}\n{v}\n"));
+            }
+        }
+        t.push_str("0\nENDSEC\n0\nEOF\n");
+        t.into_bytes()
+    }
+
+    #[test]
+    fn dxf_review_fixes() {
+        let opts = ImportOpts { unitless_scale: 1.0, ..Default::default() };
+        // Ellipse with its normal pointing down: stays at +X (centre and axis are world coords).
+        let el: &[(i32, &str)] = &[(0, "ELLIPSE"), (8, "0"), (10, "100"), (20, "0"), (30, "0"), (11, "10"), (21, "0"), (31, "0"), (210, "0"), (220, "0"), (230, "-1"), (40, "0.5"), (41, "0"), (42, "6.283185307179586")];
+        let imp = import_dxf_bytes(&dxf_text(&[el], 4), &opts).unwrap();
+        let bb = imp.bbox();
+        assert!((bb.center().x - 100.0).abs() < 0.01 && (bb.w() - 20.0).abs() < 0.05 && (bb.h() - 10.0).abs() < 0.05, "{bb:?}");
+        // A rectangle of lines with its bottom edge drawn twice: still one closed outline.
+        let l = |x1: &'static str, y1: &'static str, x2: &'static str, y2: &'static str| -> Vec<(i32, &'static str)> { vec![(0, "LINE"), (8, "0"), (10, x1), (20, y1), (30, "0"), (11, x2), (21, y2), (31, "0")] };
+        let lines = [l("0", "0", "50", "0"), l("0", "0", "50", "0"), l("50", "0", "50", "30"), l("50", "30", "0", "30"), l("0", "30", "0", "0")];
+        let refs: Vec<&[(i32, &str)]> = lines.iter().map(|v| v.as_slice()).collect();
+        let imp = import_dxf_bytes(&dxf_text(&refs, 4), &opts).unwrap();
+        let cs: Vec<&crate::geom::Contour> = imp.layers.iter().flat_map(|(_, c)| c.iter()).collect();
+        assert_eq!(cs.len(), 1, "{cs:?}");
+        assert!(cs[0].closed && (cs[0].area().abs() - 1500.0).abs() < 1e-6);
+        // Paper space (a title block on a layout) isn't imported.
+        let mut ps = l("0", "0", "10", "10");
+        ps.push((67, "1"));
+        let imp = import_dxf_bytes(&dxf_text(&[ps.as_slice(), lines[2].as_slice()], 4), &opts).unwrap();
+        assert_eq!(imp.layers.iter().map(|(_, c)| c.len()).sum::<usize>(), 1);
+        // Unitless but marked metric ($MEASUREMENT 1): millimetres, no guess.
+        let mut t = String::from_utf8(dxf_text(&[lines[2].as_slice()], 0)).unwrap();
+        t = t.replace("0\nENDSEC\n0\nSECTION\n2\nENTITIES", "9\n$MEASUREMENT\n70\n1\n0\nENDSEC\n0\nSECTION\n2\nENTITIES");
+        let imp = import_dxf_bytes(t.as_bytes(), &ImportOpts { unitless_scale: 25.4, ..Default::default() }).unwrap();
+        assert!(!imp.units_guessed);
+        assert!((imp.bbox().h() - 30.0).abs() < 1e-6, "{:?}", imp.bbox());
+        let imp = import_dxf_bytes(&dxf_text(&[lines[2].as_slice()], 0), &ImportOpts { unitless_scale: 25.4, ..Default::default() }).unwrap();
+        assert!(imp.units_guessed);
+    }
+
     use super::*;
 
     #[test]

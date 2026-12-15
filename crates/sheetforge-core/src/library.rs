@@ -500,16 +500,44 @@ pub fn load_parts(config: &std::path::Path) -> Vec<LibraryPart> {
     v
 }
 
+/// The file that holds the part named exactly `name`, if there is one (file names are a
+/// simplified form of the name, so "Bracket A" and "bracket_a" could share one).
+fn part_file(config: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    let rd = std::fs::read_dir(parts_dir(config)).ok()?;
+    rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "sfpart")).find(|p| {
+        std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<LibraryPart>(&t).ok()).is_some_and(|lp| lp.name == name)
+    })
+}
+
 pub fn save_part(config: &std::path::Path, part: &LibraryPart) -> Result<std::path::PathBuf, String> {
+    if part.name.trim().is_empty() {
+        return Err("give the part a name".into());
+    }
     let dir = parts_dir(config);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(file_name_for(&part.name));
-    std::fs::write(&path, serde_json::to_string_pretty(part).unwrap()).map_err(|e| e.to_string())?;
+    // The same name: replace that part. Otherwise a file name nobody else uses (never
+    // overwrite a different part whose name simplifies to the same file name).
+    let path = match part_file(config, &part.name) {
+        Some(p) => p,
+        None => {
+            let base = file_name_for(&part.name);
+            let stem = base.trim_end_matches(".sfpart").to_string();
+            let mut path = dir.join(&base);
+            let mut k = 2;
+            while path.exists() {
+                path = dir.join(format!("{stem}-{k}.sfpart"));
+                k += 1;
+            }
+            path
+        }
+    };
+    crate::util::write_atomic(&path, serde_json::to_string_pretty(part).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
 pub fn delete_part(config: &std::path::Path, name: &str) -> Result<(), String> {
-    std::fs::remove_file(parts_dir(config).join(file_name_for(name))).map_err(|e| e.to_string())
+    let path = part_file(config, name).ok_or_else(|| format!("no saved part named \"{name}\""))?;
+    std::fs::remove_file(path).map_err(|e| e.to_string())
 }
 
 /// A piece of leftover sheet kept for later jobs.
@@ -600,5 +628,28 @@ mod chart_tests {
         assert_eq!(thickness_name("Mild steel", 0.0598 * IN).as_deref(), Some("16 ga"));
         assert_eq!(thickness_name("Mild steel", 0.25 * IN).as_deref(), Some("1/4\""));
         assert_eq!(thickness_name("Mild steel", 2.0), None);
+    }
+}
+
+#[cfg(test)]
+mod part_file_tests {
+    use super::*;
+
+    #[test]
+    fn similar_part_names_never_overwrite_each_other() {
+        let dir = std::env::temp_dir().join(format!("sf-parts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = LibraryPart { name: "Bracket A".into(), contours: vec![crate::geom::Contour::rect(crate::geom::v2(0.0, 0.0), crate::geom::v2(1.0, 1.0))], notes: String::new() };
+        let mut b = a.clone();
+        b.name = "bracket_a".into();
+        save_part(&dir, &a).unwrap();
+        save_part(&dir, &b).unwrap();
+        let names: Vec<String> = load_parts(&dir).into_iter().map(|p| p.name).collect();
+        assert!(names.contains(&"Bracket A".to_string()) && names.contains(&"bracket_a".to_string()), "{names:?}");
+        delete_part(&dir, "bracket_a").unwrap();
+        let names: Vec<String> = load_parts(&dir).into_iter().map(|p| p.name).collect();
+        assert_eq!(names, vec!["Bracket A".to_string()]);
+        assert!(save_part(&dir, &LibraryPart { name: "  ".into(), ..a }).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

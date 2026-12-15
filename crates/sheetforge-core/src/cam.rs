@@ -641,6 +641,12 @@ struct Item {
     lead: Option<Lead>,
 }
 
+/// "12.50, 4.25 in": a position in the drawing's units, for messages.
+fn at_text(u: crate::doc::Units, p: V2) -> String {
+    let d = if u == crate::doc::Units::Inch { 2 } else { 1 };
+    format!("{:.*}, {:.*} {}", d, u.from_mm(p.x), d, u.from_mm(p.y), u.suffix())
+}
+
 /// Generate the full toolpath for every enabled operation.
 pub fn generate(doc: &Document) -> Toolpath {
     let mut tp = Toolpath::default();
@@ -995,12 +1001,12 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
             if area < 1e-6 {
                 // A figure-8 / bow-tie loop has no area: say so instead of dropping it silently.
                 if bbox.w() > 0.1 && bbox.h() > 0.1 {
-                    tp.warnings.push(format!("A shape near {:.1}, {:.1} crosses itself (figure 8) and wasn't cut: redraw it or use Modify ▸ Union", bbox.center().x, bbox.center().y));
+                    tp.warnings.push(format!("A shape near {} crosses itself (figure 8) and wasn't cut: redraw it or use Modify ▸ Union", at_text(doc.units, bbox.center())));
                 }
                 continue;
             }
             if self_crosses(&poly) {
-                tp.warnings.push(format!("A shape near {:.1}, {:.1} crosses itself: only part of it may be cut correctly. Redraw it or use Modify ▸ Union to clean it up", bbox.center().x, bbox.center().y));
+                tp.warnings.push(format!("A shape near {} crosses itself: only part of it may be cut correctly. Redraw it or use Modify ▸ Union to clean it up", at_text(doc.units, bbox.center())));
             }
             let hint = e.start_hints.iter().map(|h| (*h, c.distance(*h))).filter(|(_, d)| *d < 6.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0);
             items.push(Item { entity: e.id, contour: c, poly, bbox, area, parent: None, depth: 0, children: vec![], hint, lead: e.lead_in });
@@ -1110,7 +1116,7 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
         }
     }
 
-    let ctx = Ctx { op, oi, items: &items, thickness: doc.sheet.thickness, no_lead: std::cell::Cell::new(0) };
+    let ctx = Ctx { op, oi, items: &items, thickness: doc.sheet.thickness, units: doc.units, no_lead: std::cell::Cell::new(0) };
 
     // Open paths first (etching / marking happens before parts can move).
     let mut open_left: Vec<usize> = (0..opens.len()).collect();
@@ -1337,6 +1343,7 @@ struct Ctx<'a> {
     thickness: f64,
     /// Cuts where no lead-in fitted, so the torch pierces right on the outline.
     no_lead: std::cell::Cell<usize>,
+    units: crate::doc::Units,
 }
 
 /// Per-cut handling resolved from the hole size groups.
@@ -1525,7 +1532,8 @@ impl Ctx<'_> {
             }
         }
         if comp.is_empty() {
-            tp.warnings.push(format!("A shape ({:.2} × {:.2} mm near {:.1}, {:.1}) could not be cut", item.bbox.w(), item.bbox.h(), item.bbox.center().x, item.bbox.center().y));
+            let u = self.units;
+            tp.warnings.push(format!("A shape ({} × {} {} near {}) could not be cut", u.fmt(item.bbox.w()), u.fmt(item.bbox.h()), u.suffix(), at_text(u, item.bbox.center())));
             adjust(tp, AdjustKind::Skipped, &treat.group);
             return;
         }
