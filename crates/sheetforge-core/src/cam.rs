@@ -1486,6 +1486,13 @@ impl Ctx<'_> {
         let adjust = |tp: &mut Toolpath, kind_adj: AdjustKind, group: &str| {
             tp.adjusted.push(Adjustment { op: self.oi, entity: item.entity, at: item.bbox.center(), size, kind: kind_adj, group: group.to_string(), bbox: item.bbox });
         };
+        // A whole part smaller than the kerf (a speck left by tracing or an SVG export) can't be
+        // cut out: the torch would burn it away, and the compensated loop plus leads draws a
+        // little hook on whatever it sits on. Leave it, and say so.
+        if kind == CutKind::Outer && item.bbox.w().max(item.bbox.h()) < op.tool.kerf {
+            adjust(tp, AdjustKind::Skipped, "Specks smaller than the kerf");
+            return;
+        }
         match treat.action {
             HoleAction::Skip => {
                 adjust(tp, AdjustKind::Skipped, &treat.group);
@@ -2288,6 +2295,23 @@ mod tests {
             let on_earlier = cl.cuts.iter().take_while(|o| !std::ptr::eq(*o, c)).any(|o| o.segs().iter().any(|s| s.closest(start).1 < 0.05));
             assert!(on_earlier, "piece at {start:?} doesn't start in a kerf");
         }
+    }
+
+    #[test]
+    fn speck_smaller_than_kerf_is_reported_not_cut() {
+        // A traced flag left a 0.01 mm closed speck on its own edge: it was cut first as a tiny
+        // loop with a lead-in arc (a little "P" hooked onto the outline).
+        let mut d = Document::default();
+        let l = d.default_layer();
+        let sq = |x: f64, y: f64, s: f64| Contour::polyline(&[V2 { x, y }, V2 { x: x + s, y }, V2 { x: x + s, y: y + s }, V2 { x, y: y + s }], true);
+        d.add_entity(l, vec![sq(0.0, 0.0, 100.0)], None);
+        let speck = d.add_entity(l, vec![sq(30.0, -0.005, 0.01)], None);
+        d.operations.push(Operation::default());
+        let tp = generate(&d);
+        assert_eq!(tp.cuts.len(), 1, "only the real part is cut");
+        assert!(tp.cuts.iter().all(|c| c.entity != speck));
+        let a = tp.adjusted.iter().find(|a| a.entity == speck).expect("the speck is reported");
+        assert_eq!(a.kind, AdjustKind::Skipped);
     }
 
     #[test]
