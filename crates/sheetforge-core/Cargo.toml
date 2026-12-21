@@ -18,6 +18,10 @@ vtracer = "1.0"
 i_overlay = "9"
 rhai = "1"
 web-time = "1"
+# The sketch constraint solver (MIT OR Apache-2.0), without its solid kernel so it builds for the web.
+solidcraft-sketch = { git = "https://github.com/tangency-labs/solidcraft", rev = "75a885cfed9db1a3775320622175425a588d5440", default-features = false }
+# Only for the solver's 2D vector type, which it doesn't re-export.
+solidcraft-math = { git = "https://github.com/tangency-labs/solidcraft", rev = "75a885cfed9db1a3775320622175425a588d5440" }
 # The control-port secret comes from the OS's secure random source.
 getrandom = "0.4"
 
