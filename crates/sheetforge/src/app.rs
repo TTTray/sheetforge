@@ -63,13 +63,13 @@ pub enum LeftTab {
 /// Frame interval for animations (simulation playback): 30 fps.
 pub const ANIM_FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Ribbon {
+    #[default]
     Draw,
+    Sketch,
     Modify,
     Cam,
-    Make,
-    /// 3D digital-twin simulation of the real program.
     Simulate,
 }
 
@@ -158,6 +158,10 @@ pub struct App {
     pub input_waiter: Option<(std::sync::mpsc::Sender<Result<serde_json::Value, String>>, u32)>,
     pub recent: Vec<String>,
     pub node: crate::sketch_ui::NodeState,
+    /// Node editing of plain shapes (Modify tab).
+    pub nodes: crate::node_edit::NodeEdit,
+    /// The tab to go back to when the open sketch is finished.
+    pub sketch_from: Ribbon,
     pub inbox: Option<PathBuf>,
     pub underlay_tex: Option<(String, egui::TextureHandle, [usize; 2])>,
     /// A reference picture that couldn't be loaded (not retried every frame).
@@ -367,6 +371,8 @@ impl App {
             input_waiter: None,
             recent: vec![],
             node: Default::default(),
+            nodes: Default::default(),
+            sketch_from: Ribbon::Draw,
             inbox: Some(default_inbox()),
             underlay_tex: None,
             underlay_failed: None,
@@ -494,6 +500,7 @@ impl App {
 
     fn push_step(&mut self, step: UndoStep) {
         self.undo_serial += 1;
+        self.nodes.stale = true;
         self.undo.push(step);
         if self.undo.len() > Self::UNDO_LIMIT {
             let extra = self.undo.len() - Self::UNDO_LIMIT;
@@ -538,7 +545,6 @@ impl App {
         self.sel.clear();
         self.gcode_preview = None;
         self.sketch_edit = None;
-        self.node.target = None;
         self.dialogs.script_last_group = None;
         self.ix.align_refs.clear();
         if self.tool == Tool::Points {
@@ -557,7 +563,6 @@ impl App {
             self.path = path;
             self.saved_doc = *saved;
             self.sketch_edit = None;
-            self.node.target = None;
             self.dialogs.script_last_group = None;
             self.gcode_preview = None;
         }
@@ -568,6 +573,7 @@ impl App {
     pub fn checkpoint_coalesce(&mut self, key: &str, before: Document) {
         if self.last_checkpoint.0 == key && self.time - self.last_checkpoint.1 < 1.0 {
             self.last_checkpoint.1 = self.time;
+            self.nodes.stale = true;
             return;
         }
         self.push_undo(before);
@@ -581,13 +587,11 @@ impl App {
         if self.sketch_edit.is_some_and(|id| self.doc.entity(id).is_none()) {
             self.sketch_edit = None;
         }
-        if self.node.target.is_some_and(|id| self.doc.entity(id).is_none()) {
-            self.node.target = None;
-        }
         // Anything the script window made may be gone (or its id reused by something else).
         if self.dialogs.script_last_group.is_some_and(|g| !self.doc.groups.iter().any(|x| x.id == g)) {
             self.dialogs.script_last_group = None;
         }
+        self.nodes.reset();
         self.node.sel.clear();
         self.node.drag = None;
         self.node.hover = None;
@@ -1036,12 +1040,12 @@ impl App {
                 }
                 if icons::big_button(ui, Icon::Gear, "Make a part", false, "Flanges, gears, signs, mandalas…").clicked() {
                     self.dialogs.generator_open = true;
-                    self.ribbon = Ribbon::Make;
+                    self.set_ribbon(Ribbon::Draw);
                 }
                 if icons::big_button(ui, Icon::Text, "Sign / name", false, "Make a name sign: text, border, bridges and mounting holes").clicked() {
                     self.ensure_fonts();
                     self.makers.sign_open = true;
-                    self.ribbon = Ribbon::Make;
+                    self.set_ribbon(Ribbon::Draw);
                 }
                 if icons::big_button(ui, Icon::Open, "Open project", false, "Open a .sfg project").clicked() {
                     self.open_dialog();
@@ -1641,7 +1645,7 @@ impl App {
             }
         }
         // Alt+1…5 switch ribbon tabs (works in every tab, Simulate included).
-        for (k, r) in [(Key::Num1, Ribbon::Draw), (Key::Num2, Ribbon::Modify), (Key::Num3, Ribbon::Cam), (Key::Num4, Ribbon::Make), (Key::Num5, Ribbon::Simulate)] {
+        for (k, r) in [(Key::Num1, Ribbon::Draw), (Key::Num2, Ribbon::Sketch), (Key::Num3, Ribbon::Modify), (Key::Num4, Ribbon::Cam), (Key::Num5, Ribbon::Simulate)] {
             if ctx.input_mut(|i| i.consume_shortcut(&KeyboardShortcut::new(Modifiers::ALT, k))) {
                 self.set_ribbon(r);
             }
@@ -1658,7 +1662,13 @@ impl App {
             return;
         }
         if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::A))) {
-            self.select_all();
+            if self.sketch_edit.is_some() {
+                self.select_all_curves();
+            } else if self.node_mode() && !self.sel.is_empty() {
+                self.node_op(crate::node_edit::NodeOp::SelectAll);
+            } else {
+                self.select_all();
+            }
         }
         if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::D))) {
             self.duplicate_selection();
@@ -1677,10 +1687,10 @@ impl App {
             self.rotate_selection(90.0);
         }
         let pressed = |k: Key| ctx.input(|i| i.key_pressed(k) && i.modifiers.is_none());
-        if (pressed(Key::Delete) || pressed(Key::Backspace)) && !self.node_mode() {
+        if (pressed(Key::Delete) || pressed(Key::Backspace)) && !self.node_mode() && !self.sketch_select_mode() {
             self.delete_selection();
         }
-        if pressed(Key::Escape) && !self.node_mode() {
+        if pressed(Key::Escape) && !self.node_mode() && !self.sketch_select_mode() {
             // One Esc does one thing: here it's eaten so the sketch doesn't also close this frame.
             ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
             self.ix.align_refs.clear();
@@ -1774,7 +1784,9 @@ impl App {
         if ctx.input(|i| i.key_pressed(Key::ArrowDown)) {
             d.y -= step;
         }
-        if d != V2::ZERO && !self.sel.is_empty() {
+        if d != V2::ZERO && self.node_mode() && !self.nodes.sel.is_empty() {
+            self.nudge_nodes(d);
+        } else if d != V2::ZERO && !self.sel.is_empty() && self.sketch_edit.is_none() {
             let before = self.doc.clone();
             let ids = self.sel.clone();
             self.doc.transform_entities(&ids, &Xform::translate(d), self.fonts.as_deref());
@@ -1783,11 +1795,19 @@ impl App {
     }
 
     pub fn set_tool(&mut self, t: Tool) {
-        if t == Tool::Points && self.node.target.is_none() {
-            self.node.target = self.sel.first().copied();
+        if t == Tool::Points && self.sketch_edit.is_none() {
+            self.ribbon = Ribbon::Modify;
+        } else if self.ribbon == Ribbon::Modify && !matches!(t, Tool::Select | Tool::Pan | Tool::Points | Tool::Trim | Tool::Measure | Tool::StartPoint) {
+            // Drawing something new: the Draw tab has those tools.
+            self.ribbon = Ribbon::Draw;
+        } else if self.ribbon == Ribbon::Sketch && self.sketch_edit.is_none() && t.sketches() {
+            self.start_sketch();
         }
-        if t != Tool::Points && self.sketch_edit.is_none() {
+        if self.sketch_edit.is_none() {
             self.node.sel.clear();
+        }
+        if t != Tool::Points {
+            self.nodes.sel.clear();
         }
         self.tool = t;
         self.ix.pts.clear();
@@ -1823,12 +1843,32 @@ impl App {
         }
     }
 
-    /// Switch ribbon tab. Entering Simulate leaves sketches and drawing tools and frames the table.
+    /// Switch ribbon tab. Sketch picks up a selected sketch, Modify opens the selected shapes'
+    /// nodes, Simulate frames the table.
     pub fn set_ribbon(&mut self, r: Ribbon) {
-        if r == Ribbon::Simulate && self.ribbon != Ribbon::Simulate {
-            if self.sketch_edit.is_some() {
-                self.exit_sketch();
+        if r == self.ribbon {
+            return;
+        }
+        // Leaving the Sketch tab finishes the sketch; leaving Modify puts the nodes away.
+        if self.sketch_edit.is_some() && r != Ribbon::Sketch {
+            self.exit_sketch();
+        }
+        if self.tool == Tool::Points && r != Ribbon::Modify {
+            self.set_tool(Tool::Select);
+        }
+        if r == Ribbon::Modify {
+            self.set_tool(Tool::Points);
+        }
+        if r == Ribbon::Sketch {
+            self.sketch_from = self.ribbon;
+            // A sketch is already picked: carry on with it.
+            if let [id] = self.sel[..]
+                && self.sketch_of(id).is_some()
+            {
+                self.enter_sketch(id);
             }
+        }
+        if r == Ribbon::Simulate {
             self.set_tool(Tool::Select);
             self.sim.active = false;
             self.twin.track = None;
@@ -1841,13 +1881,13 @@ impl App {
         self.ribbon = r;
     }
 
-    /// The Draw / Modify / Cut / Make / Simulate buttons.
+    /// The Draw / Sketch / Modify / Cut / Simulate buttons.
     fn ribbon_tabs(&mut self, ui: &mut egui::Ui) {
         let tabs = [
-            (Ribbon::Draw, "Draw", "1", "Draw and bring art in: open, import, save, lines, shapes, text, constraint sketches, and Trace (pictures to cut paths)."),
-            (Ribbon::Modify, "Modify", "2", "Change shapes you already have: rotate, mirror, array, offset, corners, union/subtract, weld letters, join open paths, bridges, backing plate, centre on the sheet."),
-            (Ribbon::Cam, "Cut (CAM)", "3", "How it gets cut: toolpath and metal preview, hole preview, start points, nesting, the design check, machine, posts, cut chart and kerf wizard. Then Save .nc for the table."),
-            (Ribbon::Make, "Make", "4", "Ready-made parts and makers: sign, monogram, stacked layers, text on a curve, flanges, gussets, brackets, gears, sprockets, mandalas, bolt circles, pattern fill and scripts."),
+            (Ribbon::Draw, "Draw", "1", "Draw and bring art in: open, import, save, lines, shapes, text, Trace (pictures to cut paths), and Make a part (signs, flanges, gears, brackets…)."),
+            (Ribbon::Sketch, "Sketch", "2", "Precise sketching with dimensions and constraints: draw it roughly, then type the sizes. Lines, arcs, circles, slots, fillets, trim, offset, mirror."),
+            (Ribbon::Modify, "Modify", "3", "Fix and change shapes you already have: edit nodes, find problems (little loops, specks, gaps), rotate, mirror, array, offset, corners, combine, bridges."),
+            (Ribbon::Cam, "Cut (CAM)", "4", "How it gets cut: toolpath and metal preview, hole preview, start points, nesting, the design check, machine, posts, cut chart and kerf wizard. Then Save .nc for the table."),
             (Ribbon::Simulate, "Simulate", "5", "Watch a 3D model of your table run the real G-code: probing, pierces, cut heights, THC, with a timeline and run time."),
         ];
         let w = if self.narrow(ui.ctx()) { 76.0 } else { 96.0 };
@@ -1938,7 +1978,6 @@ impl App {
                 Ribbon::Draw => {
                     let tools = [
                         (Tool::Select, Icon::Select, "Select", "Select & move (V)"),
-                        (Tool::Points, Icon::Polyline, "Points", "Edit points on any shape: drag, bend, add, delete (N)"),
                         (Tool::Pan, Icon::Pan, "Pan", "Pan view (H, or middle/right drag)"),
                         (Tool::Line, Icon::Line, "Line", "Line (L)"),
                         (Tool::Polyline, Icon::Polyline, "Polyline", "Polyline (P)"),
@@ -1950,7 +1989,7 @@ impl App {
                         (Tool::Slot, Icon::Slot, "Slot", "Slot (K)"),
                         (Tool::Ellipse, Icon::Ellipse, "Ellipse", "Ellipse (E)"),
                         (Tool::Text, Icon::Text, "Text", "Text from any system font (T)"),
-                        (Tool::Trim, Icon::Explode, "Trim", "Trim lines/arcs back to where they cross (X)"),
+                        (Tool::Trim, Icon::Scissors, "Trim", "Trim lines/arcs back to where they cross (X)"),
                         (Tool::Measure, Icon::Measure, "Measure", "Measure distance (M)"),
                     ];
                     for (t, i, l, tip) in tools {
@@ -1962,86 +2001,13 @@ impl App {
                         }
                     }
                     group_sep(ui);
-                    if icons::big_button(ui, Icon::Measure, "Sketch", self.sketch_edit.is_some(), "New constraint sketch (dimensions, tangent, horizontal…)").clicked() {
-                        if self.sketch_edit.is_some() {
-                            self.exit_sketch();
-                        } else if !self.sel.is_empty() {
-                            self.convert_selection_to_sketch();
-                        } else {
-                            self.new_sketch();
-                        }
-                    }
                     if icons::big_button(ui, Icon::Image, "Trace", false, "Trace an image into cut paths").clicked() {
                         self.pick_file(crate::files::Pick::Trace, &[("Images", crate::files::IMAGES)]);
                     }
+                    self.make_menu(ui);
                 }
-                Ribbon::Modify => {
-                    let has = !self.sel.is_empty();
-                    ui.add_enabled_ui(has, |ui| {
-                        if icons::big_button(ui, Icon::Rotate, "Rotate 90", false, "Rotate selection 90° CCW (Ctrl+R)").clicked() {
-                            self.rotate_selection(90.0);
-                        }
-                        if icons::big_button(ui, Icon::Mirror, "Mirror H", false, "Mirror left/right").clicked() {
-                            self.mirror_selection(true);
-                        }
-                        if icons::big_button(ui, Icon::Mirror, "Mirror V", false, "Mirror top/bottom").clicked() {
-                            self.mirror_selection(false);
-                        }
-                        if icons::big_button(ui, Icon::Array, "Array", false, "Linear / grid / circular copies").clicked() {
-                            self.dialogs.array_open = true;
-                        }
-                        if icons::big_button(ui, Icon::Offset, "Offset", false, "Offset outlines in or out").clicked() {
-                            self.dialogs.offset_open = true;
-                        }
-                        if icons::big_button(ui, Icon::Polygon, "Corners", false, "Fillet / chamfer corners, simplify dense paths").clicked() {
-                            self.dialogs.corner_open = true;
-                        }
-                    });
-                    group_sep(ui);
-                    ui.add_enabled_ui(self.sel.len() >= 2, |ui| {
-                        use sheetforge_core::geom::BoolOp;
-                        if icons::big_button(ui, Icon::Union, "Union", false, "Merge closed shapes").clicked() {
-                            self.boolean_selection(BoolOp::Union);
-                        }
-                        if icons::big_button(ui, Icon::Subtract, "Subtract", false, "Cut later shapes out of the first").clicked() {
-                            self.boolean_selection(BoolOp::Subtract);
-                        }
-                        if icons::big_button(ui, Icon::Intersect, "Intersect", false, "Keep the overlap").clicked() {
-                            self.boolean_selection(BoolOp::Intersect);
-                        }
-                        if icons::big_button(ui, Icon::Union, "Weld", false, "Merge overlapping shapes (script letters, layered art) so overlaps aren't cut through").clicked() {
-                            self.weld_selection();
-                        }
-                    });
-                    group_sep(ui);
-                    ui.add_enabled_ui(has, |ui| {
-                        if icons::big_button(ui, Icon::Join, "Join", false, "Join open paths whose ends touch").clicked() {
-                            self.join_selection(0.1);
-                        }
-                        if icons::big_button(ui, Icon::Explode, "Explode", false, "Split into separate shapes").clicked() {
-                            self.explode_selection();
-                        }
-                        if icons::big_button(ui, Icon::Check, "Dedupe", false, "Remove shapes stacked on top of identical ones (they'd be cut twice)").clicked() {
-                            let ids = self.sel.clone();
-                            self.checkpoint();
-                            let n = self.doc.remove_duplicates(&ids);
-                            self.sel.retain(|id| self.doc.entity(*id).is_some());
-                            self.status(format!("Removed {n} duplicate shape(s)"));
-                        }
-                        if icons::big_button(ui, Icon::Offset, "Plate", false, "Backing plate: one solid outline around the selected art").clicked() {
-                            self.dialogs.plate_open = true;
-                        }
-                        if icons::big_button(ui, Icon::Bridge, "Bridges", false, "Add stencil bridges so floating centres stay attached").clicked() {
-                            self.dialogs.bridge_open = true;
-                        }
-                        if icons::big_button(ui, Icon::Fit, "To origin", false, "Move selection to the sheet corner").clicked() {
-                            self.align_selection("origin");
-                        }
-                        if icons::big_button(ui, Icon::Fit, "Center", false, "Center selection on the sheet").clicked() {
-                            self.align_selection("center");
-                        }
-                    });
-                }
+                Ribbon::Sketch => self.sketch_ribbon(ui),
+                Ribbon::Modify => self.modify_ribbon(ui),
                 Ribbon::Cam => {
                     // In the order a job goes: settings, nest, check, watch it, save the file.
                     if icons::big_button(ui, Icon::Sliders, "Cut settings", self.left_tab == LeftTab::Operations && self.show_left, "This job's cut settings: cut chart (amps, speed, kerf), leads, hole sizes").clicked() {
@@ -2118,47 +2084,161 @@ impl App {
                     }
                 }
                 Ribbon::Simulate => {}
-                Ribbon::Make => {
-                    if icons::big_button(ui, Icon::Gcode, "Script", self.dialogs.script_open, "Generative art with a few lines of script (spirals, halftones, rose curves…)").clicked() {
-                        self.dialogs.script_open = true;
-                    }
-                    if icons::big_button(ui, Icon::Array, "Pattern fill", self.dialogs.pattern_open, "Fill the selected shape with a grid of holes (grilles, lightening, decoration)").clicked() {
-                        self.dialogs.pattern_open = true;
-                    }
-                    group_sep(ui);
-                    if icons::big_button(ui, Icon::Text, "Sign", self.makers.sign_open, "Sign maker: one or two lines of text, cut out of a plate or as connected letters, with a border and mounting holes").clicked() {
-                        self.makers.one_open(|m| &mut m.sign_open);
-                    }
-                    if icons::big_button(ui, Icon::Circle, "Monogram", self.makers.mono_open, "Monogram maker: a big initial in a ring with a name banner").clicked() {
-                        self.makers.one_open(|m| &mut m.mono_open);
-                    }
-                    if icons::big_button(ui, Icon::Offset, "Stack", self.makers.stack_open, "Stacked layers: turn the selected art into 2-3 layers that bolt together with spacers").clicked() {
-                        self.makers.one_open(|m| &mut m.stack_open);
-                    }
-                    if icons::big_button(ui, Icon::Arc, "Text on curve", self.makers.path_open, "Put text along the selected line, arc, circle or outline").clicked() {
-                        self.makers.one_open(|m| &mut m.path_open);
-                    }
-                    group_sep(ui);
-                    let gens = [
-                        ("Flange", Icon::Circle),
-                        ("Gusset", Icon::Polygon),
-                        ("Bracket", Icon::Rect),
-                        ("Gear", Icon::Gear),
-                        ("Sprocket", Icon::Gear),
-                        ("Mandala", Icon::Star),
-                        ("Bolt circle", Icon::Circle),
-                        ("Kerf test", Icon::Measure),
-                    ];
-                    for (name, icon) in gens {
-                        let sel = self.dialogs.generator_open && self.dialogs.generator.kind == name;
-                        if icons::big_button(ui, icon, name, sel, &format!("Parametric {name} generator")).clicked() {
-                            self.dialogs.generator_open = true;
-                            self.dialogs.generator.kind = name.to_string();
-                        }
-                    }
-                }
             }
         });
+        });
+    }
+
+    /// Make a part: every maker and generator, with what it's for.
+    fn make_menu(&mut self, ui: &mut egui::Ui) {
+        let b = icons::big_button(ui, Icon::Gear, "Make a part ▾", false, "Ready-made parts: signs, monograms, flanges, gussets, brackets, gears, patterns, scripts…");
+        egui::Popup::menu(&b).width(330.0).show(|ui| {
+            egui::ScrollArea::vertical().max_height(560.0).show(ui, |ui| {
+                let row = |ui: &mut egui::Ui, icon: Icon, name: &str, what: &str| -> bool {
+                    let (rect, resp) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 27.0), egui::Sense::click());
+                    if resp.hovered() {
+                        ui.painter().rect_filled(rect, 4.0, theme::PANEL_HI);
+                    }
+                    icons::paint(ui.painter(), egui::Rect::from_center_size(rect.left_center() + egui::vec2(15.0, 0.0), egui::vec2(21.0, 21.0)), icon, theme::ACCENT);
+                    ui.painter().text(rect.left_center() + egui::vec2(32.0, 0.0), egui::Align2::LEFT_CENTER, name, egui::FontId::proportional(13.0), theme::TEXT);
+                    ui.painter().text(rect.left_center() + egui::vec2(122.0, 0.0), egui::Align2::LEFT_CENTER, what, egui::FontId::proportional(11.5), theme::TEXT_DIM);
+                    if resp.clicked() {
+                        ui.close();
+                    }
+                    resp.clicked()
+                };
+                theme::section_label(ui, "Signs and art");
+                if row(ui, Icon::Text, "Sign", "Text cut from a plate, or joined letters") {
+                    self.ensure_fonts();
+                    self.makers.one_open(|m| &mut m.sign_open);
+                }
+                if row(ui, Icon::Circle, "Monogram", "Big initial in a ring with a name") {
+                    self.ensure_fonts();
+                    self.makers.one_open(|m| &mut m.mono_open);
+                }
+                if row(ui, Icon::Arc, "Text on curve", "Follows the selected line or arc") {
+                    self.makers.one_open(|m| &mut m.path_open);
+                }
+                if row(ui, Icon::Offset, "Stacked layers", "Selected art as 2-3 bolted layers") {
+                    self.makers.one_open(|m| &mut m.stack_open);
+                }
+                let mut gen_row = |ui: &mut egui::Ui, icon: Icon, name: &str, what: &str| {
+                    if row(ui, icon, name, what) {
+                        self.dialogs.generator_open = true;
+                        self.dialogs.generator.kind = name.to_string();
+                    }
+                };
+                gen_row(ui, Icon::Star, "Mandala", "Round repeating pattern");
+                theme::section_label(ui, "Metal parts");
+                gen_row(ui, Icon::Circle, "Flange", "Ring with a bolt pattern");
+                gen_row(ui, Icon::Polygon, "Gusset", "Corner brace");
+                gen_row(ui, Icon::Rect, "Bracket", "Plate with holes and slots");
+                gen_row(ui, Icon::Gear, "Gear", "Spur gear by teeth and pitch");
+                gen_row(ui, Icon::Gear, "Sprocket", "For roller chain");
+                gen_row(ui, Icon::Circle, "Bolt circle", "Just the holes");
+                theme::section_label(ui, "Patterns and tests");
+                gen_row(ui, Icon::Measure, "Kerf test", "Measure your real cut width");
+                if row(ui, Icon::Array, "Pattern fill", "Fill the selected shape with holes") {
+                    self.dialogs.pattern_open = true;
+                }
+                if row(ui, Icon::Gcode, "Script", "Art from a few lines of code") {
+                    self.dialogs.script_open = true;
+                }
+            });
+        });
+    }
+
+    /// Modify: nodes and repairs first, then moving, combining and the plasma extras.
+    fn modify_ribbon(&mut self, ui: &mut egui::Ui) {
+        let sep = |ui: &mut egui::Ui| {
+            ui.add_space(4.0);
+            ui.separator();
+            ui.add_space(4.0);
+        };
+        if icons::big_button(ui, Icon::Nodes, "Edit nodes", self.tool == Tool::Points, "Click a shape to see its nodes, then drag, delete, join or bend them. Right-click for more (N)").clicked() {
+            self.set_tool(Tool::Points);
+        }
+        if icons::big_button(ui, Icon::Select, "Move shapes", self.tool == Tool::Select, "Select, move, scale and turn whole shapes (V)").clicked() {
+            self.set_tool(Tool::Select);
+        }
+        if icons::big_button(ui, Icon::Inspect, "Find problems", self.nodes.problems.is_some(), "Track down little loops, specks, spikes, doubled nodes and gaps, and fix them with a click").clicked() {
+            if self.nodes.problems.is_some() && self.tool == Tool::Points {
+                self.nodes.problems = None;
+            } else {
+                self.start_problems();
+            }
+        }
+        if icons::big_button(ui, Icon::Scissors, "Trim", self.tool == Tool::Trim, "Trim lines/arcs back to where they cross (X)").clicked() {
+            self.set_tool(Tool::Trim);
+        }
+        sep(ui);
+        let has = !self.sel.is_empty();
+        ui.add_enabled_ui(has, |ui| {
+            if icons::big_button(ui, Icon::Rotate, "Rotate 90", false, "Rotate selection 90° CCW (Ctrl+R)").clicked() {
+                self.rotate_selection(90.0);
+            }
+            if icons::big_button(ui, Icon::Mirror, "Mirror H", false, "Mirror left/right").clicked() {
+                self.mirror_selection(true);
+            }
+            if icons::big_button(ui, Icon::Mirror, "Mirror V", false, "Mirror top/bottom").clicked() {
+                self.mirror_selection(false);
+            }
+            if icons::big_button(ui, Icon::Array, "Array", false, "Linear / grid / circular copies").clicked() {
+                self.dialogs.array_open = true;
+            }
+            if icons::big_button(ui, Icon::Offset, "Offset", false, "Offset outlines in or out").clicked() {
+                self.dialogs.offset_open = true;
+            }
+            if icons::big_button(ui, Icon::Polygon, "Corners", false, "Fillet / chamfer every corner, simplify dense paths").clicked() {
+                self.dialogs.corner_open = true;
+            }
+        });
+        sep(ui);
+        let b = icons::big_button(ui, Icon::Union, "Combine ▾", false, "Union, subtract, intersect, weld, join, explode, remove duplicates");
+        egui::Popup::menu(&b).show(|ui| {
+            use sheetforge_core::geom::BoolOp;
+            let two = self.sel.len() >= 2;
+            let item = |ui: &mut egui::Ui, on: bool, label: &str, tip: &str| ui.add_enabled(on, egui::Button::new(label)).on_hover_text(tip).on_disabled_hover_text(format!("{tip}\n\nSelect the shapes first")).clicked();
+            if item(ui, two, "Union", "Merge closed shapes into one") {
+                self.boolean_selection(BoolOp::Union);
+            }
+            if item(ui, two, "Subtract", "Cut later shapes out of the first") {
+                self.boolean_selection(BoolOp::Subtract);
+            }
+            if item(ui, two, "Intersect", "Keep the overlap") {
+                self.boolean_selection(BoolOp::Intersect);
+            }
+            if item(ui, two, "Weld overlaps", "Merge overlapping shapes (script letters, layered art) so overlaps aren't cut through") {
+                self.weld_selection();
+            }
+            ui.separator();
+            if item(ui, has, "Join open paths", "Join open paths whose ends touch") {
+                self.join_selection(0.1);
+            }
+            if item(ui, has, "Explode", "Split into separate shapes") {
+                self.explode_selection();
+            }
+            if item(ui, has, "Remove duplicates", "Remove shapes stacked on top of identical ones (they'd be cut twice)") {
+                let ids = self.sel.clone();
+                self.checkpoint();
+                let n = self.doc.remove_duplicates(&ids);
+                self.sel.retain(|id| self.doc.entity(*id).is_some());
+                self.status(format!("Removed {n} duplicate shape(s)"));
+            }
+        });
+        ui.add_enabled_ui(has, |ui| {
+            if icons::big_button(ui, Icon::Offset, "Plate", false, "Backing plate: one solid outline around the selected art").clicked() {
+                self.dialogs.plate_open = true;
+            }
+            if icons::big_button(ui, Icon::Bridge, "Bridges", false, "Add stencil bridges so floating centres stay attached").clicked() {
+                self.dialogs.bridge_open = true;
+            }
+            if icons::big_button(ui, Icon::Fit, "To origin", false, "Move selection to the sheet corner").clicked() {
+                self.align_selection("origin");
+            }
+            if icons::big_button(ui, Icon::Fit, "Center", false, "Center selection on the sheet").clicked() {
+                self.align_selection("center");
+            }
         });
     }
 

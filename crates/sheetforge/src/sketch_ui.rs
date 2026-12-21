@@ -1,27 +1,19 @@
-//! Point editing and sketch mode.
-//!
-//! * **Points tool** (N): click any shape to show its nodes. Drag nodes, drag the round
-//!   mid-segment handles to bend a segment into an arc (drag back to straighten it), double-click
-//!   a segment to add a node, Delete removes selected nodes. Exact X/Y in the side panel.
-//! * **Sketch mode**: shapes converted to a sketch keep their points shared between lines and
-//!   arcs and are held by constraints (horizontal, tangent, equal…) and dimensions. Dragging a
-//!   point re-solves the sketch. All the normal draw tools add geometry to the open sketch.
+//! Sketch mode (the Sketch tab): points shared between lines, arcs and circles, held by
+//! constraints (horizontal, tangent, equal…) and dimensions. Dragging a point re-solves the
+//! sketch. All the normal draw tools add geometry to the open sketch. Editing the nodes of
+//! plain shapes lives in `node_edit`.
 
 use crate::app::{App, len_edit};
 use crate::canvas::Tool;
 use crate::theme;
-use egui::{Color32, Pos2, Rect, RichText, Shape, Stroke, pos2, vec2};
+use egui::{Color32, Pos2, Rect, RichText, Shape, Stroke, vec2};
 use sheetforge_core::Id;
 use sheetforge_core::doc::Prim;
-use sheetforge_core::geom::{Seg, V2, Vertex, v2};
+use sheetforge_core::geom::{Seg, V2, v2};
 use sheetforge_core::sketch::{Constraint, Curve, SolveReport, Sketch};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NodeRef {
-    /// Plain path vertex (contour, vertex).
-    Vert(usize, usize),
-    /// Plain path segment mid handle (contour, segment).
-    Mid(usize, usize),
     /// Sketch point.
     Pt(usize),
     /// Sketch curve.
@@ -30,7 +22,6 @@ pub enum NodeRef {
 
 #[derive(Default)]
 pub struct NodeState {
-    pub target: Option<Id>,
     pub sel: Vec<NodeRef>,
     pub drag: Option<NodeRef>,
     pub hover: Option<NodeRef>,
@@ -95,29 +86,16 @@ fn label_rect(text: &str, pos: Pos2) -> Rect {
 const PINK: Color32 = Color32::from_rgb(236, 112, 190);
 
 impl App {
-    pub fn node_mode(&self) -> bool {
-        self.tool == Tool::Points || (self.sketch_edit.is_some() && self.tool == Tool::Select)
-    }
-
-    fn node_target(&self) -> Option<Id> {
-        self.sketch_edit.or(self.node.target)
+    /// Picking and dragging points of the open sketch.
+    pub fn sketch_select_mode(&self) -> bool {
+        self.sketch_edit.is_some() && matches!(self.tool, Tool::Select | Tool::Points)
     }
 
     /// Drop picked points and segments that no longer exist: the shape was simplified,
     /// trimmed, undone or replaced since they were picked.
     pub fn prune_nodes(&mut self) {
-        let (verts, pts, cvs, ks): (Vec<usize>, usize, usize, usize) = match self.node_target().and_then(|id| self.doc.entity(id)) {
-            Some(e) => {
-                let v = e.contours.iter().map(|c| c.verts.len()).collect();
-                match &e.prim {
-                    Some(Prim::Sketch(s)) => (v, s.points.len(), s.curves.len(), s.constraints.len()),
-                    _ => (v, 0, 0, 0),
-                }
-            }
-            None => (vec![], 0, 0, 0),
-        };
+        let (pts, cvs, ks) = self.sketch_edit.and_then(|id| self.sketch_of(id)).map_or((0, 0, 0), |s| (s.points.len(), s.curves.len(), s.constraints.len()));
         let ok = |r: &NodeRef| match *r {
-            NodeRef::Vert(c, v) | NodeRef::Mid(c, v) => verts.get(c).is_some_and(|&n| v < n),
             NodeRef::Pt(i) => i < pts,
             NodeRef::Cv(i) => i < cvs,
         };
@@ -142,7 +120,7 @@ impl App {
 
     /// Run `f` on the sketch being edited, then re-solve and rebuild its contours.
     pub(crate) fn with_sketch(&mut self, drag: Option<(usize, V2)>, f: impl FnOnce(&mut Sketch)) {
-        let Some(id) = self.node_target() else { return };
+        let Some(id) = self.sketch_edit else { return };
         let Some(e) = self.doc.entity_mut(id) else { return };
         let Some(Prim::Sketch(s)) = &mut e.prim else { return };
         f(s);
@@ -157,8 +135,11 @@ impl App {
         if self.sketch_of(id).is_none() {
             return;
         }
+        if self.ribbon != crate::app::Ribbon::Sketch {
+            self.sketch_from = self.ribbon;
+            self.ribbon = crate::app::Ribbon::Sketch;
+        }
         self.sketch_edit = Some(id);
-        self.node.target = Some(id);
         self.node.sel.clear();
         self.sel = vec![id];
         if !matches!(self.tool, Tool::Select | Tool::Line | Tool::Polyline | Tool::Rect | Tool::Circle | Tool::Arc | Tool::Slot) {
@@ -174,6 +155,18 @@ impl App {
         self.end_chain();
         if let Some(id) = self.sketch_edit.take() {
             self.sel = vec![id];
+            // Nothing drawn: don't leave an empty sketch lying about.
+            if self.sketch_of(id).is_some_and(|s| s.curves.is_empty()) {
+                self.doc.remove_entities(&[id]);
+                self.sel.clear();
+            }
+        }
+        self.tool = Tool::Select;
+        if self.ribbon == crate::app::Ribbon::Sketch {
+            self.ribbon = if self.sketch_from == crate::app::Ribbon::Sketch { crate::app::Ribbon::Draw } else { self.sketch_from };
+            if self.ribbon == crate::app::Ribbon::Modify {
+                self.tool = Tool::Points;
+            }
         }
         self.node.sel.clear();
         self.node.drag = None;
@@ -199,6 +192,48 @@ impl App {
         let id = self.doc.add_entity(ents[0].layer, contours, Some(Prim::Sketch(sk)));
         self.doc.entity_mut(id).unwrap().group = ents[0].group;
         self.enter_sketch(id);
+    }
+
+    /// An empty sketch to draw into (a drawing tool was picked with no sketch open).
+    pub fn start_sketch(&mut self) {
+        self.checkpoint();
+        let layer = self.active_layer();
+        let id = self.doc.add_entity(layer, vec![], Some(Prim::Sketch(Sketch::default())));
+        self.enter_sketch(id);
+    }
+
+    pub fn select_all_curves(&mut self) {
+        let n = self.sketch_edit.and_then(|id| self.sketch_of(id)).map_or(0, |s| s.curves.len());
+        self.node.sel = (0..n).map(NodeRef::Cv).collect();
+    }
+
+    /// The side panel on the Sketch tab with nothing open.
+    fn sketch_home(&mut self, ui: &mut egui::Ui) {
+        crate::theme::section_label(ui, "Sketch");
+        ui.label(RichText::new("Draw the shape roughly, then pin it down: click Dimension and type the sizes, and add constraints (level, tangent, equal…). Blue lines can still move; white ones are fully pinned.").color(theme::TEXT_DIM));
+        ui.add_space(6.0);
+        let w = ui.available_width();
+        if ui.add_sized([w, 30.0], egui::Button::new(RichText::new("New sketch").strong())).clicked() {
+            self.new_sketch();
+        }
+        if ui.add_enabled_ui(!self.sel.is_empty(), |ui| ui.add_sized([w, 28.0], egui::Button::new("Turn the selected shapes into a sketch"))).inner.on_disabled_hover_text("Select a shape first").clicked() {
+            self.convert_selection_to_sketch();
+        }
+        let u = self.doc.units;
+        let list: Vec<(Id, String)> = self.doc.entities.iter().filter(|e| matches!(e.prim, Some(Prim::Sketch(_)))).map(|e| (e.id, format!("Sketch {} · {} × {} {}", e.id, u.fmt(e.bbox().w().max(0.0)), u.fmt(e.bbox().h().max(0.0)), u.suffix()))).collect();
+        if !list.is_empty() {
+            ui.add_space(8.0);
+            crate::theme::section_label(ui, "Sketches in this drawing");
+            for (id, name) in list {
+                if ui.selectable_label(self.sel.contains(&id), name).on_hover_text("Open it").clicked() {
+                    self.enter_sketch(id);
+                }
+            }
+        }
+    }
+
+    pub fn sketch_ribbon(&mut self, ui: &mut egui::Ui) {
+        self.sketch_bar(ui);
     }
 
     pub fn new_sketch(&mut self) {
@@ -266,10 +301,9 @@ impl App {
     // ----------------------------------------------------------------------------------- hits
 
     pub fn node_hit(&self, screen: Pos2) -> Option<NodeRef> {
-        let id = self.node_target()?;
+        let id = self.sketch_edit?;
         let e = self.doc.entity(id)?;
         let v = &self.view;
-        let near = |p: V2, px: f32| v.w2s(p).distance(screen) <= px;
         if let Some(Prim::Sketch(s)) = &e.prim {
             // Points first (on top), then curves.
             let mut best: Option<(f32, NodeRef)> = None;
@@ -291,20 +325,6 @@ impl App {
             }
             return best.map(|b| b.1);
         }
-        for (ci, c) in e.contours.iter().enumerate() {
-            for (vi, vt) in c.verts.iter().enumerate() {
-                if near(vt.p, 8.0) {
-                    return Some(NodeRef::Vert(ci, vi));
-                }
-            }
-        }
-        for (ci, c) in e.contours.iter().enumerate() {
-            for si in 0..c.seg_count() {
-                if near(c.seg(si).at(0.5), 7.0) {
-                    return Some(NodeRef::Mid(ci, si));
-                }
-            }
-        }
         None
     }
 
@@ -314,7 +334,6 @@ impl App {
         self.prune_nodes();
         let mods = ui.input(|i| i.modifiers);
         self.node.hover = pointer.and_then(|p| self.node_hit(p));
-        let sketch = self.node_target().and_then(|id| self.sketch_of(id)).is_some();
 
         if resp.drag_started_by(egui::PointerButton::Primary)
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
@@ -342,7 +361,7 @@ impl App {
             self.node_move(h, target);
         }
         if resp.drag_stopped() {
-            if self.node.drag.take().is_some() && sketch {
+            if self.node.drag.take().is_some() {
                 self.with_sketch(None, |_| {});
             }
         }
@@ -382,16 +401,8 @@ impl App {
                     }
                 }
                 None => {
-                    if self.sketch_edit.is_some() {
-                        if !mods.shift {
-                            self.node.sel.clear();
-                        }
-                    } else {
-                        // Pick another shape to edit.
-                        let hit = self.pick(p, self.tol());
-                        self.node.target = hit;
+                    if !mods.shift {
                         self.node.sel.clear();
-                        self.sel = hit.into_iter().collect();
                     }
                 }
             }
@@ -403,139 +414,75 @@ impl App {
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 if !self.node.sel.is_empty() {
                     self.node.sel.clear();
-                } else if self.sketch_edit.is_some() {
-                    self.exit_sketch();
                 } else {
-                    self.set_tool(Tool::Select);
+                    self.exit_sketch();
                 }
             }
         }
     }
 
     fn node_move(&mut self, h: NodeRef, target: V2) {
-        let Some(id) = self.node_target() else { return };
         match h {
             NodeRef::Pt(pi) => {
                 self.with_sketch(Some((pi, target)), |_| {});
-            }
-            NodeRef::Vert(ci, vi) => {
-                if let Some(e) = self.doc.entity_mut(id)
-                    && let Some(c) = e.contours.get_mut(ci)
-                {
-                    e.prim = None;
-                    c.verts[vi].p = target;
-                }
-            }
-            NodeRef::Mid(ci, si) => {
-                if let Some(e) = self.doc.entity_mut(id)
-                    && let Some(c) = e.contours.get_mut(ci)
-                {
-                    e.prim = None;
-                    let n = c.verts.len();
-                    let a = c.verts[si].p;
-                    let b = c.verts[(si + 1) % n].p;
-                    c.verts[si].b = bulge_through(a, b, target, self.view.scale);
-                }
             }
             NodeRef::Cv(_) => {}
         }
     }
 
     fn node_insert(&mut self, screen: Pos2) {
-        let Some(id) = self.node_target() else { return };
+        let Some(id) = self.sketch_edit else { return };
         let w = self.view.s2w(screen);
-        if self.sketch_of(id).is_some() {
-            // Split the nearest line in two at the click.
-            let Some(s) = self.sketch_of(id) else { return };
-            let best = s
-                .curves
-                .iter()
-                .enumerate()
-                .filter(|(_, c)| matches!(c, Curve::Line { .. }))
-                .map(|(i, c)| (i, curve_distance(s, c, w)))
-                .min_by(|a, b| a.1.total_cmp(&b.1));
-            if let Some((ci, d)) = best
-                && d * self.view.scale < 8.0
-            {
-                self.checkpoint();
-                self.with_sketch(None, |s| {
-                    if let Curve::Line { a, b } = s.curves[ci] {
-                        let pa = s.points[a].p;
-                        let pb = s.points[b].p;
-                        let t = ((w - pa).dot(pb - pa) / (pb - pa).len2().max(1e-12)).clamp(0.05, 0.95);
-                        let m = s.add_point(pa.lerp(pb, t));
-                        s.constraints.retain(|k| !k.curves().contains(&ci));
-                        s.curves[ci] = Curve::Line { a, b: m };
-                        s.curves.push(Curve::Line { a: m, b });
-                    }
-                });
-            }
-            return;
+        // Split the nearest line in two at the click.
+        let Some(s) = self.sketch_of(id) else { return };
+        let best = s
+            .curves
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| matches!(c, Curve::Line { .. }))
+            .map(|(i, c)| (i, curve_distance(s, c, w)))
+            .min_by(|a, b| a.1.total_cmp(&b.1));
+        if let Some((ci, d)) = best
+            && d * self.view.scale < 8.0
+        {
+            self.checkpoint();
+            self.with_sketch(None, |s| {
+                if let Curve::Line { a, b } = s.curves[ci] {
+                    let pa = s.points[a].p;
+                    let pb = s.points[b].p;
+                    let t = ((w - pa).dot(pb - pa) / (pb - pa).len2().max(1e-12)).clamp(0.05, 0.95);
+                    let m = s.add_point(pa.lerp(pb, t));
+                    s.constraints.retain(|k| !k.curves().contains(&ci));
+                    s.curves[ci] = Curve::Line { a, b: m };
+                    s.curves.push(Curve::Line { a: m, b });
+                }
+            });
         }
-        let Some(e) = self.doc.entity(id) else { return };
-        let mut best: Option<(usize, usize, f64, f64)> = None;
-        for (ci, c) in e.contours.iter().enumerate() {
-            if let Some((si, t, d)) = c.closest(w)
-                && best.is_none_or(|b| d < b.3)
-            {
-                best = Some((ci, si, t, d));
-            }
-        }
-        let Some((ci, si, t, d)) = best else { return };
-        if d * self.view.scale > 8.0 {
-            return;
-        }
-        self.checkpoint();
-        let e = self.doc.entity_mut(id).unwrap();
-        e.prim = None;
-        let c = &mut e.contours[ci];
-        let seg = c.seg(si);
-        let (b1, b2) = seg.split_bulges(t);
-        c.verts[si].b = b1;
-        c.verts.insert(si + 1, Vertex { p: seg.at(t), b: b2 });
-        self.node.sel = vec![NodeRef::Vert(ci, si + 1)];
-        self.status("Point added".into());
     }
 
     pub fn node_delete(&mut self) {
-        let Some(id) = self.node_target() else { return };
+        if self.sketch_edit.is_none() {
+            return;
+        }
         // A drag in progress points at what's about to be removed.
         self.node.drag = None;
         self.checkpoint();
-        if self.sketch_of(id).is_some() {
-            let mut pts: Vec<usize> = self.node.sel.iter().filter_map(|r| if let NodeRef::Pt(i) = r { Some(*i) } else { None }).collect();
-            let mut cvs: Vec<usize> = self.node.sel.iter().filter_map(|r| if let NodeRef::Cv(i) = r { Some(*i) } else { None }).collect();
-            pts.sort_unstable();
-            cvs.sort_unstable();
-            self.with_sketch(None, move |s| {
-                for ci in cvs.into_iter().rev() {
-                    if ci < s.curves.len() {
-                        s.remove_curve(ci);
-                    }
-                }
-                for pi in pts.into_iter().rev() {
-                    if pi < s.points.len() {
-                        s.remove_point(pi);
-                    }
-                }
-            });
-        } else {
-            let mut verts: Vec<(usize, usize)> = self.node.sel.iter().filter_map(|r| if let NodeRef::Vert(c, v) = r { Some((*c, *v)) } else { None }).collect();
-            verts.sort_unstable();
-            if let Some(e) = self.doc.entity_mut(id) {
-                e.prim = None;
-                for (ci, vi) in verts.into_iter().rev() {
-                    let Some(c) = e.contours.get_mut(ci) else { continue };
-                    if c.verts.len() <= 2 {
-                        continue;
-                    }
-                    let n = c.verts.len();
-                    let prev = (vi + n - 1) % n;
-                    c.verts[prev].b = 0.0;
-                    c.verts.remove(vi);
+        let mut pts: Vec<usize> = self.node.sel.iter().filter_map(|r| if let NodeRef::Pt(i) = r { Some(*i) } else { None }).collect();
+        let mut cvs: Vec<usize> = self.node.sel.iter().filter_map(|r| if let NodeRef::Cv(i) = r { Some(*i) } else { None }).collect();
+        pts.sort_unstable();
+        cvs.sort_unstable();
+        self.with_sketch(None, move |s| {
+            for ci in cvs.into_iter().rev() {
+                if ci < s.curves.len() {
+                    s.remove_curve(ci);
                 }
             }
-        }
+            for pi in pts.into_iter().rev() {
+                if pi < s.points.len() {
+                    s.remove_point(pi);
+                }
+            }
+        });
         self.node.sel.clear();
     }
 
@@ -765,7 +712,7 @@ impl App {
     // ----------------------------------------------------------------------------------- drawing
 
     pub fn draw_nodes(&self, p: &egui::Painter) {
-        let Some(id) = self.node_target() else { return };
+        let Some(id) = self.sketch_edit else { return };
         let Some(e) = self.doc.entity(id) else { return };
         let v = &self.view;
         let sel = |r: NodeRef| self.node.sel.contains(&r);
@@ -834,22 +781,6 @@ impl App {
                 let fill = if pt.fixed { theme::ORANGE } else if sel(r) { PINK } else { theme::PANEL };
                 p.rect_filled(rect, 1.0, fill);
                 p.rect_stroke(rect, 1.0, Stroke::new(if hov(r) { 2.0 } else { 1.2 }, if sel(r) { PINK } else { theme::ACCENT }), egui::StrokeKind::Middle);
-            }
-            return;
-        }
-        for (ci, c) in e.contours.iter().enumerate() {
-            for si in 0..c.seg_count() {
-                let r = NodeRef::Mid(ci, si);
-                let m = v.w2s(c.seg(si).at(0.5));
-                p.circle_filled(m, if hov(r) { 4.5 } else { 3.5 }, if sel(r) { PINK } else { theme::PANEL_HI });
-                p.circle_stroke(m, if hov(r) { 4.5 } else { 3.5 }, Stroke::new(1.0, theme::TEXT_DIM));
-            }
-            for (vi, vt) in c.verts.iter().enumerate() {
-                let r = NodeRef::Vert(ci, vi);
-                let q = v.w2s(vt.p);
-                let rect = Rect::from_center_size(q, vec2(8.0, 8.0));
-                p.rect_filled(rect, 1.0, if sel(r) { PINK } else { theme::PANEL });
-                p.rect_stroke(rect, 1.0, Stroke::new(if hov(r) { 2.0 } else { 1.3 }, if sel(r) { PINK } else { theme::ACCENT }), egui::StrokeKind::Middle);
             }
         }
     }
@@ -965,9 +896,8 @@ impl App {
     /// Side panel while point-editing or sketching.
     pub fn node_panel(&mut self, ui: &mut egui::Ui) {
         self.prune_nodes();
-        let Some(id) = self.node_target() else {
-            ui.heading("Points");
-            ui.label(RichText::new("Click a shape to show its points.\n\n• Drag a square to move a point\n• Drag a round handle to bend a segment into an arc (drag back to straighten)\n• Double-click a segment to add a point\n• Delete removes selected points\n• Convert to sketch for constraints & dimensions").color(theme::TEXT_DIM));
+        let Some(id) = self.sketch_edit else {
+            self.sketch_home(ui);
             return;
         };
         let u = self.doc.units;
@@ -1067,84 +997,6 @@ impl App {
             }
             return;
         }
-        ui.heading("Points");
-        let Some(e) = self.doc.entity(id).cloned() else { return };
-        let n: usize = e.contours.iter().map(|c| c.verts.len()).sum();
-        ui.label(RichText::new(format!("{n} points in {} path(s)", e.contours.len())).color(theme::TEXT_DIM));
-        match self.node.sel.first().copied() {
-            Some(NodeRef::Vert(ci, vi)) => {
-                let p = e.contours[ci].verts[vi].p;
-                let mut q = p;
-                ui.horizontal(|ui| {
-                    len_edit(ui, "X", &mut q.x, u);
-                    len_edit(ui, "Y", &mut q.y, u);
-                });
-                if q != p {
-                    let before = self.doc.clone();
-                    if let Some(e) = self.doc.entity_mut(id) {
-                        e.prim = None;
-                        e.contours[ci].verts[vi].p = q;
-                    }
-                    self.checkpoint_coalesce("nodexy", before);
-                }
-                ui.horizontal(|ui| {
-                    let rid = egui::Id::NULL.with("corner_r");
-                    let mut r: f64 = ui.ctx().data_mut(|d| *d.get_temp_mut_or_insert_with(rid, || 0.25 * 25.4));
-                    len_edit(ui, "R", &mut r, u);
-                    ui.ctx().data_mut(|d| d.insert_temp(rid, r));
-                    for (label, chamfer) in [("Fillet", false), ("Chamfer", true)] {
-                        if ui.button(label).on_hover_text("Round off / cut off this corner").clicked() {
-                            self.checkpoint();
-                            if let Some(e) = self.doc.entity_mut(id) {
-                                e.prim = None;
-                                e.contours[ci] = sheetforge_core::curves::fillet_vertex(&e.contours[ci], vi, r, chamfer);
-                            }
-                            self.node.sel.clear();
-                        }
-                    }
-                });
-                if ui.button("Delete point").clicked() {
-                    self.node_delete();
-                }
-            }
-            Some(NodeRef::Mid(ci, si)) => {
-                let b = e.contours[ci].verts[si].b;
-                ui.horizontal(|ui| {
-                    if ui.selectable_label(b == 0.0, "Straight").clicked() && b != 0.0 {
-                        self.checkpoint();
-                        if let Some(e) = self.doc.entity_mut(id) {
-                            e.prim = None;
-                            e.contours[ci].verts[si].b = 0.0;
-                        }
-                    }
-                    if ui.selectable_label(b != 0.0, "Arc").clicked() && b == 0.0 {
-                        self.checkpoint();
-                        if let Some(e) = self.doc.entity_mut(id) {
-                            e.prim = None;
-                            e.contours[ci].verts[si].b = 0.25;
-                        }
-                    }
-                });
-                if b != 0.0 {
-                    let mut sweep = (4.0 * b.atan()).to_degrees();
-                    if ui.add(egui::DragValue::new(&mut sweep).speed(1.0).range(-359.0..=359.0).suffix("° sweep")).changed() {
-                        let before = self.doc.clone();
-                        if let Some(e) = self.doc.entity_mut(id) {
-                            e.contours[ci].verts[si].b = (sweep.to_radians() / 4.0).tan();
-                        }
-                        self.checkpoint_coalesce("sweep", before);
-                    }
-                }
-            }
-            _ => {
-                ui.label(RichText::new("Click a point or a round segment handle.").color(theme::TEXT_DIM));
-            }
-        }
-        ui.add_space(8.0);
-        if ui.button("Convert to sketch (constraints)").clicked() {
-            self.sel = vec![id];
-            self.convert_selection_to_sketch();
-        }
     }
 }
 
@@ -1213,7 +1065,7 @@ fn curve_points(s: &Sketch, c: &Curve, v: &crate::canvas::View) -> Vec<Pos2> {
 }
 
 /// Bulge of the arc from `a` to `b` whose middle passes near `m` (straight when close to the chord).
-fn bulge_through(a: V2, b: V2, m: V2, scale: f64) -> f64 {
+pub(crate) fn bulge_through(a: V2, b: V2, m: V2, scale: f64) -> f64 {
     let d = b - a;
     let half = d.len() / 2.0;
     if half < 1e-9 {
@@ -1225,9 +1077,4 @@ fn bulge_through(a: V2, b: V2, m: V2, scale: f64) -> f64 {
     }
     // Positive bulge (CCW) puts the arc on the right of the chord.
     (-h / half).clamp(-20.0, 20.0)
-}
-
-#[allow(dead_code)]
-fn _unused(_: Pos2) -> Pos2 {
-    pos2(0.0, 0.0)
 }

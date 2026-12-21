@@ -77,6 +77,10 @@ pub enum Tool {
 }
 
 impl Tool {
+    /// Tools that put geometry into a sketch.
+    pub fn sketches(self) -> bool {
+        matches!(self, Tool::Line | Tool::Polyline | Tool::Rect | Tool::Circle | Tool::Arc | Tool::Slot | Tool::Polygon | Tool::Ellipse | Tool::Star)
+    }
     pub fn label(self) -> &'static str {
         match self {
             Tool::Select => "Select",
@@ -93,7 +97,7 @@ impl Tool {
             Tool::Text => "Text",
             Tool::Measure => "Measure",
             Tool::StartPoint => "Start point",
-            Tool::Points => "Points",
+            Tool::Points => "Nodes",
             Tool::Trim => "Trim",
         }
     }
@@ -113,7 +117,7 @@ impl Tool {
             Tool::Text => "Click to place text, then edit it in Properties",
             Tool::Measure => "Click two points to measure",
             Tool::StartPoint => "Click on a shape's edge to start (pierce) its cut there · right-click a shape to clear",
-            Tool::Points => "Click a shape · drag points · drag round handles to bend · double-click to add a point · Del removes",
+            Tool::Points => "Click a shape to see its nodes · drag to move · round handles bend · right-click for more",
             Tool::Trim => "Click the piece of a line/arc to remove — it's cut back to where other shapes cross it",
         }
     }
@@ -406,12 +410,15 @@ impl App {
         if resp.drag_started_by(egui::PointerButton::Primary)
             && touching
             && !gesture
-            && self.tool == Tool::Select
             && !self.ix.touch_box
-            && self.sketch_edit.is_none()
             && let Some(o) = ui.input(|i| i.pointer.press_origin())
-            && self.handle_at(o).is_none()
-            && self.pick(o, self.tol()).is_none_or(|id| !self.sel.contains(&id))
+            && if self.node_mode() {
+                self.node_hit_at(o).is_none()
+            } else if self.sketch_select_mode() {
+                self.node_hit(o).is_none()
+            } else {
+                self.tool == Tool::Select && self.handle_at(o).is_none() && self.pick(o, self.tol()).is_none_or(|id| !self.sel.contains(&id))
+            }
         {
             self.ix.touch_pan = true;
         }
@@ -444,7 +451,7 @@ impl App {
         let view = self.view;
 
         // Snapping for drawing tools.
-        let drawing = !matches!(self.tool, Tool::Select | Tool::Pan);
+        let drawing = !matches!(self.tool, Tool::Select | Tool::Pan) && (!self.node_mode() || self.nodes.dragging());
         self.ix.snap = None;
         if let Some(p) = pointer.filter(|_| hovering && !panning)
             && (drawing || self.ix.drag_move.is_some()) {
@@ -461,6 +468,11 @@ impl App {
             }
 
         if self.tool == Tool::Select && self.sketch_edit.is_none() {
+            if resp.secondary_clicked()
+                && let Some(p) = pointer
+            {
+                self.nodes.menu_at = self.view.s2w(p);
+            }
             if resp.secondary_clicked()
                 && let Some(p) = pointer
                 && let Some(id) = self.pick(p, self.tol())
@@ -486,6 +498,8 @@ impl App {
         }
         if !panning {
             if self.node_mode() {
+                self.node_edit_input(ui, &resp, pointer);
+            } else if self.sketch_select_mode() {
                 self.node_input(ui, &resp, pointer);
             } else {
                 match self.tool {
@@ -517,13 +531,16 @@ impl App {
                 painter.text(r.left_top() + vec2(0.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("Inside {name} · Esc to leave"), egui::FontId::proportional(11.0), theme::PURPLE);
             }
         }
-        if self.show_toolpath && self.sketch_edit.is_none() {
+        if self.show_toolpath && self.sketch_edit.is_none() && !self.node_mode() {
             self.draw_toolpath(&painter);
         }
-        if self.show_holes && self.sketch_edit.is_none() {
+        if self.show_holes && self.sketch_edit.is_none() && !self.node_mode() {
             self.draw_hole_preview(&painter);
         }
-        if self.node_mode() || self.sketch_edit.is_some() {
+        if self.node_mode() {
+            self.draw_node_edit(&painter);
+        }
+        if self.sketch_edit.is_some() {
             self.draw_nodes(&painter);
             self.dim_editor(ui);
         }
@@ -635,6 +652,16 @@ impl App {
             return;
         }
         ui.label(egui::RichText::new(format!("{} selected", self.sel.len())).small().color(theme::TEXT_DIM));
+        // Straight to the nodes, with the bit under the pointer already picked.
+        if ui.button(egui::RichText::new("Edit nodes here").strong()).on_hover_text("Show this shape's nodes to move, delete, join or bend them (Modify tab)").clicked() {
+            self.edit_nodes_here();
+            ui.close();
+        }
+        if ui.button("Open in Sketch").on_hover_text("Edit it with dimensions and constraints").clicked() {
+            self.convert_selection_to_sketch();
+            ui.close();
+        }
+        ui.separator();
         let items: [(&str, fn(&mut App)); 13] = [
             ("Duplicate", |a| a.duplicate_selection()),
             ("Copy", |a| a.copy()),
@@ -674,16 +701,6 @@ impl App {
         }
         if ui.button("Stencil bridges…").clicked() {
             self.dialogs.bridge_open = true;
-            ui.close();
-        }
-        ui.separator();
-        if ui.button("Edit points").clicked() {
-            self.node.target = self.sel.first().copied();
-            self.set_tool(Tool::Points);
-            ui.close();
-        }
-        if ui.button("Convert to sketch (constraints)").clicked() {
-            self.convert_selection_to_sketch();
             ui.close();
         }
     }
@@ -1330,6 +1347,7 @@ impl App {
                     *best = Some((p, k, d));
                 }
             };
+            let dragging = self.nodes.dragging();
             for e in &self.doc.entities {
                 if self.ix.drag_move.is_some() && self.sel.contains(&e.id) {
                     continue;
@@ -1337,11 +1355,20 @@ impl App {
                 if !e.bbox().expand(tol).contains(w) {
                     continue;
                 }
-                for c in &e.contours {
-                    if !c.closed && let Some(l) = c.verts.last() {
+                for (ci, c) in e.contours.iter().enumerate() {
+                    let n = c.verts.len();
+                    // Nodes being dragged don't snap to themselves or the lines they carry.
+                    let moving = |i: usize| dragging && self.nodes.moving(e.id, ci, i % n);
+                    if !c.closed && !moving(n.saturating_sub(1)) && let Some(l) = c.verts.last() {
                         consider(l.p, SnapKind::End, &mut best);
                     }
-                    for s in c.segs() {
+                    for (si, s) in c.segs().enumerate() {
+                        if moving(si) || moving(si + 1) {
+                            if !moving(si) {
+                                consider(s.start(), SnapKind::End, &mut best);
+                            }
+                            continue;
+                        }
                         consider(s.start(), SnapKind::End, &mut best);
                         consider(s.at(0.5), SnapKind::Mid, &mut best);
                         if let Seg::Arc { c, .. } = s {

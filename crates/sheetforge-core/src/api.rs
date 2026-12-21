@@ -102,6 +102,8 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "delete", description: "Delete shapes by id. To delete every shape, pass all: true instead of ids.", schema: || obj(json!({"ids": {"type": "array", "items": {"type": "integer"}}, "all": {"type": "boolean"}}), &[]) },
         CommandInfo { name: "join", description: "Join open paths whose ends touch (within tolerance, doc units) into longer paths / closed loops. ids omitted = all.", schema: || obj(json!({"ids": {"type": "array"}, "tolerance": {"type": "number"}}), &[]) },
         CommandInfo { name: "trim", description: "Trim at a point: removes the piece of the nearest line/arc around x,y back to where other shapes cross it (like CAD trim). Coordinates in doc units.", schema: || obj(json!({"x": {"type": "number"}, "y": {"type": "number"}}), &["x", "y"]) },
+        CommandInfo { name: "find_problems", description: "Look for bits that will cut badly: little loops, big self-crossings, doubled nodes, tiny jogs, spikes, specks and small gaps. ids omitted = everything visible. Lists each with its shape, place and size.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
+        CommandInfo { name: "fix_problems", description: "Fix what find_problems found (loops removed, nodes merged, specks deleted, gaps closed). Big crossings may be on purpose, so they're only reported. Text shapes are left alone. kind: loop, doubled, tiny, spike, speck or gap (omitted = all).", schema: || obj(json!({"ids": {"type": "array"}, "kind": {"type": "string"}}), &[]) },
         CommandInfo { name: "remove_duplicates", description: "Delete shapes stacked exactly on top of others (common in downloaded DXFs; they'd be cut twice). ids omitted = all.", schema: || obj(json!({"ids": {"type": "array"}}), &[]) },
         CommandInfo { name: "set_lead", description: "Give shapes their own lead-in (overrides the operation's): kind arc|line|none|default, length in doc units (arc radius or line length). start = [x,y] sets where the cut starts (nearest point on the outline); start=false clears it.", schema: || obj(json!({"ids": {"type": "array"}, "kind": {"type": "string", "enum": ["arc", "line", "none", "default"]}, "length": {"type": "number"}, "start": {}}), &["ids"]) },
         CommandInfo { name: "make_sign", description: "Make a sign ready to cut as one piece. style cutout (letters cut out of a plate, bridges added) | connected (the letters are the sign, joined by rails and an optional frame). border none|plain|rounded|double. line1, line2 (optional), font, bold, size (cap height of line 1, doc units), line2_scale (0.15-1), margin, web (frame/rail/bridge width), holes (0/2/4), hole_d, top_rail. Placed beside what's on the sheet; returns ids and notes.", schema: || obj(json!({"line1": {"type": "string"}, "line2": {"type": "string"}, "font": {"type": "string"}, "bold": {"type": "boolean"}, "size": {"type": "number"}, "line2_scale": {"type": "number"}, "style": {"type": "string", "enum": ["cutout", "connected"]}, "border": {"type": "string", "enum": ["none", "plain", "rounded", "double"]}, "margin": {"type": "number"}, "web": {"type": "number"}, "holes": {"type": "integer"}, "hole_d": {"type": "number"}, "top_rail": {"type": "boolean"}}), &["line1"]) },
@@ -193,7 +195,7 @@ pub fn machine_of<'a>(doc: &Document, ctx: &'a ApiCtx) -> Option<&'a Machine> {
 /// Run one API command. All or nothing: a command that fails leaves the drawing exactly as it
 /// was (no half-made operation, no stray layer).
 pub fn execute(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> Result<Value, String> {
-    const READ_ONLY: [&str; 12] = ["summary", "list_shapes", "list_operations", "list_library", "list_parts", "list_remnants", "design_check", "preview_svg", "sketch_info", "post_gcode", "toolpath", "job_sheet"];
+    const READ_ONLY: [&str; 13] = ["find_problems", "summary", "list_shapes", "list_operations", "list_library", "list_parts", "list_remnants", "design_check", "preview_svg", "sketch_info", "post_gcode", "toolpath", "job_sheet"];
     if READ_ONLY.contains(&method) {
         return execute_inner(doc, ctx, method, p);
     }
@@ -613,6 +615,30 @@ fn execute_inner(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> R
                 doc.remove_entities(&[id]);
             }
             Ok(json!({"pieces_left": n}))
+        }
+        "find_problems" | "fix_problems" => {
+            use crate::nodes::{self, ProblemKind as K};
+            let ids = p.get("ids").filter(|v| v.is_array()).map(|_| ids(doc, p));
+            let lim = nodes::ProblemLimits::default();
+            let un = |v: f64| (u.from_mm(v) * 1e4).round() / 1e4;
+            let mut out = json!({});
+            if method == "fix_problems" {
+                let kind = match s(p, "kind") {
+                    None => None,
+                    Some("loop") => Some(K::Loop),
+                    Some("doubled") => Some(K::Doubled),
+                    Some("tiny") => Some(K::Tiny),
+                    Some("spike") => Some(K::Spike),
+                    Some("speck") => Some(K::Speck),
+                    Some("gap") => Some(K::Gap),
+                    Some(k) => return Err(format!("unknown kind \"{k}\": loop, doubled, tiny, spike, speck or gap")),
+                };
+                out["fixed"] = json!(nodes::fix_all(doc, ids.as_deref(), &lim, kind));
+            }
+            let left = nodes::find_problems(doc, ids.as_deref(), &lim);
+            out["count"] = json!(left.len());
+            out["problems"] = left.iter().take(200).map(|q| json!({"kind": q.kind.label(), "shape": q.entity, "x": un(q.at.x), "y": un(q.at.y), "size": un(q.size), "fix": q.kind.fix_label(), "safe_to_fix": q.kind.auto()})).collect();
+            Ok(out)
         }
         "remove_duplicates" => {
             let ids = ids(doc, p);
@@ -1762,6 +1788,20 @@ pub fn preview_svg(doc: &Document, with_tp: bool) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn problems_through_the_api() {
+        let ctx = ApiCtx { fonts: None, config_dir: None, machines: &[], posts: &[], tools: &[] };
+        let mut doc = Document::default();
+        let layer = doc.layers[0].id;
+        doc.add_entity(layer, vec![crate::Contour::rect(v2(0.0, 0.0), v2(50.0, 50.0))], None);
+        doc.add_entity(layer, vec![crate::Contour::rect(v2(60.0, 0.0), v2(60.01, 0.01))], None);
+        let r = execute(&mut doc, &ctx, "find_problems", &json!({})).unwrap();
+        assert_eq!((r["count"].as_u64(), r["problems"][0]["kind"].as_str()), (Some(1), Some("Speck")), "{r}");
+        assert_eq!(execute(&mut doc, &ctx, "fix_problems", &json!({"kind": "loop"})).unwrap()["fixed"], 0);
+        let r = execute(&mut doc, &ctx, "fix_problems", &json!({})).unwrap();
+        assert_eq!((r["fixed"].as_u64(), r["count"].as_u64(), doc.entities.len()), (Some(1), Some(0), 1), "{r}");
+    }
 
     #[test]
     fn api_end_to_end() {

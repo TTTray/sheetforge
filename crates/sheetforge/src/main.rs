@@ -7,6 +7,7 @@ mod dialogs;
 mod files;
 mod icons;
 mod makers_ui;
+mod node_edit;
 mod panels;
 mod sketch_ui;
 mod theme;

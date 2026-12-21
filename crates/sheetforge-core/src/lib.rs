@@ -13,6 +13,7 @@ pub mod import;
 pub mod library;
 pub mod makers;
 pub mod nest;
+pub mod nodes;
 pub mod post;
 pub mod raster;
 pub mod script;

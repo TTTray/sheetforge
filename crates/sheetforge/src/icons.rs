@@ -52,6 +52,28 @@ pub enum Icon {
     BoxSelect,
     /// Three sliders: settings.
     Sliders,
+    Nodes,
+    Scissors,
+    Inspect,
+    Pencil,
+    Dimension,
+    Extend,
+    Break,
+    Fillet,
+    Spline,
+    Dashed,
+    ConHorizontal,
+    ConVertical,
+    ConParallel,
+    ConPerp,
+    ConTangent,
+    ConEqual,
+    ConCoincident,
+    ConMidpoint,
+    ConSymmetric,
+    ConConcentric,
+    ConCollinear,
+    ConFix,
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
@@ -309,6 +331,122 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             p.rect_stroke(Rect::from_min_max(at(0.38, 0.05), at(0.62, 0.35)), 1.0, s, egui::StrokeKind::Middle);
             p.line_segment([at(0.5, 0.35), at(0.5, 0.5)], Stroke::new(2.0, crate::theme::ORANGE));
         }
+        Icon::Nodes => {
+            let pts = [at(0.05, 0.85), at(0.3, 0.2), at(0.95, 0.35)];
+            p.add(Shape::line(vec![pts[0], pts[1], pts[2]], s));
+            for q in pts {
+                p.rect_filled(Rect::from_center_size(q, vec2(w * 0.24, w * 0.24)), 1.0, crate::theme::PANEL);
+                p.rect_stroke(Rect::from_center_size(q, vec2(w * 0.22, w * 0.22)), 1.0, s, egui::StrokeKind::Middle);
+            }
+        }
+        Icon::Scissors => {
+            p.line_segment([at(0.28, 0.72), at(0.85, 0.02)], s);
+            p.line_segment([at(0.72, 0.72), at(0.15, 0.02)], s);
+            p.circle_stroke(at(0.2, 0.84), w * 0.14, s);
+            p.circle_stroke(at(0.8, 0.84), w * 0.14, s);
+        }
+        Icon::Inspect => {
+            p.circle_stroke(at(0.42, 0.42), w * 0.36, s);
+            p.line_segment([at(0.68, 0.68), at(1.0, 1.0)], Stroke::new(2.4, c));
+            p.line_segment([at(0.42, 0.22), at(0.42, 0.46)], Stroke::new(1.8, crate::theme::ORANGE));
+            p.circle_filled(at(0.42, 0.6), w * 0.05, crate::theme::ORANGE);
+        }
+        Icon::Pencil => {
+            p.add(Shape::closed_line(vec![at(0.02, 0.98), at(0.1, 0.68), at(0.76, 0.02), at(0.98, 0.24), at(0.32, 0.9)], s));
+            p.line_segment([at(0.62, 0.16), at(0.84, 0.38)], thin);
+        }
+        Icon::Dimension => {
+            p.line_segment([at(0.0, 0.05), at(0.0, 0.6)], thin);
+            p.line_segment([at(1.0, 0.05), at(1.0, 0.6)], thin);
+            p.line_segment([at(0.0, 0.32), at(1.0, 0.32)], s);
+            for (x, d) in [(0.0, 0.18), (1.0, -0.18)] {
+                p.line_segment([at(x, 0.32), at(x + d, 0.2)], s);
+                p.line_segment([at(x, 0.32), at(x + d, 0.44)], s);
+            }
+            p.line_segment([at(0.0, 0.9), at(1.0, 0.9)], Stroke::new(2.4, c));
+        }
+        Icon::Extend => {
+            p.line_segment([at(0.0, 0.5), at(0.45, 0.5)], Stroke::new(2.4, c));
+            p.extend(Shape::dashed_line(&[at(0.45, 0.5), at(0.9, 0.5)], thin, 2.5, 2.0));
+            p.line_segment([at(0.95, 0.05), at(0.95, 0.95)], s);
+        }
+        Icon::Break => {
+            p.line_segment([at(0.0, 0.5), at(0.36, 0.5)], s);
+            p.line_segment([at(0.64, 0.5), at(1.0, 0.5)], s);
+            p.line_segment([at(0.44, 0.75), at(0.56, 0.25)], thin);
+            for x in [0.36, 0.64] {
+                p.circle_filled(at(x, 0.5), w * 0.08, c);
+            }
+        }
+        Icon::Fillet => {
+            let mut pts = vec![at(0.05, 1.0)];
+            pts.extend(circle_pts(at(0.55, 0.55), w * 0.5, PI, PI / 2.0, 10));
+            pts.push(at(1.0, 0.05));
+            p.add(Shape::line(pts, s));
+            p.extend(Shape::dashed_line(&[at(0.05, 0.5), at(0.05, 0.05), at(0.5, 0.05)], thin, 2.5, 2.0));
+        }
+        Icon::Spline => {
+            let pts: Vec<Pos2> = (0..=16).map(|i| i as f32 / 16.0).map(|t| at(t, 0.5 - 0.38 * (t * TAU).sin())).collect();
+            p.add(Shape::line(pts, s));
+            for (x, y) in [(0.0, 0.5), (0.25, 0.12), (0.75, 0.88), (1.0, 0.5)] {
+                p.circle_filled(at(x, y), w * 0.08, c);
+            }
+        }
+        Icon::Dashed => {
+            p.extend(Shape::dashed_line(&[at(0.0, 0.9), at(1.0, 0.1)], s, 4.0, 3.0));
+        }
+        Icon::ConHorizontal => {
+            p.line_segment([at(0.0, 0.5), at(1.0, 0.5)], Stroke::new(2.2, c));
+            p.text(at(0.5, 0.2), egui::Align2::CENTER_CENTER, "H", egui::FontId::proportional(9.0), c);
+        }
+        Icon::ConVertical => {
+            p.line_segment([at(0.5, 0.0), at(0.5, 1.0)], Stroke::new(2.2, c));
+            p.text(at(0.85, 0.5), egui::Align2::CENTER_CENTER, "V", egui::FontId::proportional(9.0), c);
+        }
+        Icon::ConParallel => {
+            p.line_segment([at(0.05, 0.75), at(0.6, 0.05)], s);
+            p.line_segment([at(0.4, 0.95), at(0.95, 0.25)], s);
+        }
+        Icon::ConPerp => {
+            p.line_segment([at(0.05, 0.9), at(0.95, 0.9)], s);
+            p.line_segment([at(0.5, 0.05), at(0.5, 0.9)], s);
+            p.add(Shape::line(vec![at(0.5, 0.65), at(0.74, 0.65), at(0.74, 0.9)], thin));
+        }
+        Icon::ConTangent => {
+            p.circle_stroke(at(0.5, 0.62), w * 0.36, s);
+            p.line_segment([at(0.0, 0.25), at(1.0, 0.25)], s);
+        }
+        Icon::ConEqual => {
+            p.line_segment([at(0.15, 0.35), at(0.85, 0.35)], Stroke::new(2.4, c));
+            p.line_segment([at(0.15, 0.65), at(0.85, 0.65)], Stroke::new(2.4, c));
+        }
+        Icon::ConCoincident => {
+            p.add(Shape::line(vec![at(0.05, 0.15), at(0.5, 0.6), at(0.98, 0.35)], s));
+            p.circle_filled(at(0.5, 0.6), w * 0.13, crate::theme::ORANGE);
+        }
+        Icon::ConMidpoint => {
+            p.line_segment([at(0.0, 0.7), at(1.0, 0.7)], s);
+            p.add(Shape::closed_line(vec![at(0.5, 0.62), at(0.34, 0.3), at(0.66, 0.3)], s));
+        }
+        Icon::ConSymmetric => {
+            p.extend(Shape::dashed_line(&[at(0.5, 0.0), at(0.5, 1.0)], thin, 3.0, 2.0));
+            p.add(Shape::line(vec![at(0.32, 0.2), at(0.05, 0.5), at(0.32, 0.8)], s));
+            p.add(Shape::line(vec![at(0.68, 0.2), at(0.95, 0.5), at(0.68, 0.8)], s));
+        }
+        Icon::ConConcentric => {
+            p.circle_stroke(ctr, w * 0.46, s);
+            p.circle_stroke(ctr, w * 0.22, s);
+            p.circle_filled(ctr, w * 0.05, c);
+        }
+        Icon::ConCollinear => {
+            p.line_segment([at(0.0, 0.9), at(0.38, 0.55)], Stroke::new(2.2, c));
+            p.line_segment([at(0.62, 0.35), at(1.0, 0.0)], Stroke::new(2.2, c));
+            p.extend(Shape::dashed_line(&[at(0.38, 0.55), at(0.62, 0.35)], thin, 2.0, 2.0));
+        }
+        Icon::ConFix => {
+            p.rect_stroke(Rect::from_min_max(at(0.18, 0.45), at(0.82, 0.95)), 2.0, s, egui::StrokeKind::Middle);
+            p.add(Shape::line(circle_pts(at(0.5, 0.45), w * 0.22, 0.0, PI, 10), s));
+        }
         Icon::Bridge => {
             p.circle_stroke(ctr, w * 0.42, s);
             p.circle_stroke(ctr, w * 0.2, s);
@@ -327,6 +465,16 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             p.circle_stroke(at(0.5, 0.5), w * 0.1, thin);
         }
     }
+}
+
+/// Small icon-only button (constraints, two rows deep in the ribbon).
+pub fn small_button(ui: &mut egui::Ui, icon: Icon, selected: bool, tip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(vec2(27.0, 24.0), egui::Sense::click());
+    let hovered = resp.hovered();
+    ui.painter().rect_filled(rect, 4.0, if selected { crate::theme::ACCENT_DIM } else if hovered { crate::theme::PANEL_HI } else { Color32::TRANSPARENT });
+    let col = if selected { Color32::WHITE } else if hovered { crate::theme::HOVER } else { crate::theme::TEXT };
+    paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(20.0, 20.0)), icon, col);
+    resp.on_hover_text(tip)
 }
 
 /// Icon + label button for the ribbon.

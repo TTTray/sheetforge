@@ -484,8 +484,12 @@ impl PanelSnap {
 
 pub fn right_panel(app: &mut App, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-        if app.sketch_edit.is_some() || app.tool == crate::canvas::Tool::Points {
+        if app.sketch_edit.is_some() || app.ribbon == crate::app::Ribbon::Sketch {
             app.node_panel(ui);
+            return;
+        }
+        if app.node_mode() {
+            app.node_edit_panel(ui);
             return;
         }
         let snap = PanelSnap::take(app);

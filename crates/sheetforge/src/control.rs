@@ -302,6 +302,34 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             }
             Ok(json!({"editing": app.sketch_edit, "status": app.status_msg.0}))
         }
+        "nodes" => {
+            // Node editing: ids to open, select [[id, path, node, is_segment], …], an op to run.
+            use crate::node_edit::{NRef, NodeOp};
+            app.set_tool(crate::canvas::Tool::Points);
+            if let Some(ids) = p.get("ids").and_then(|v| v.as_array()) {
+                app.sel = ids.iter().filter_map(|v| v.as_u64()).filter(|id| app.doc.entity(*id).is_some()).collect();
+            }
+            if let Some(sel) = p.get("select").and_then(|v| v.as_array()) {
+                app.nodes.sel = sel
+                    .iter()
+                    .filter_map(|r| Some(NRef { ent: r.get(0)?.as_u64()?, c: r.get(1)?.as_u64()? as usize, i: r.get(2)?.as_u64()? as usize, seg: r.get(3).and_then(|v| v.as_bool()).unwrap_or(false) }))
+                    .collect();
+                app.prune_node_sel();
+            }
+            if let Some(r) = p.get("radius").and_then(|v| v.as_f64()) {
+                app.nodes.radius = app.doc.units.to_mm(r);
+            }
+            if p.get("problems").and_then(|v| v.as_bool()).unwrap_or(false) {
+                app.start_problems();
+            }
+            if let Some(op) = p.get("op").and_then(|v| v.as_str()) {
+                match NodeOp::from_name(op) {
+                    Some(op) => app.node_op(op),
+                    None => return Some(Err(format!("unknown node op \"{op}\""))),
+                }
+            }
+            Ok(json!({"open": app.sel, "picked": app.nodes.sel.len(), "problems": app.nodes.problems.as_ref().map(|p| p.len()), "status": app.status_msg.0}))
+        }
         "maker" => {
             // Open a maker window and optionally change its settings: window = sign | monogram | stack | text_on_curve | none.
             fn merge<T: serde::Serialize + serde::de::DeserializeOwned>(cur: &mut T, patch: Option<&Value>) -> Result<(), String> {
@@ -352,9 +380,9 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
                 "draw" => Ribbon::Draw,
                 "modify" => Ribbon::Modify,
                 "cam" | "cut" => Ribbon::Cam,
-                "make" => Ribbon::Make,
+                "sketch" => Ribbon::Sketch,
                 "simulate" | "sim" => Ribbon::Simulate,
-                _ => return Some(Err("tab: draw, modify, cam, make or simulate".into())),
+                _ => return Some(Err("tab: draw, sketch, modify, cam or simulate".into())),
             };
             app.set_ribbon(r);
             Ok(json!({"ok": true}))
