@@ -139,7 +139,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "save_part", description: "Save shapes (ids) to the user's parts library under name.", schema: || obj(json!({"ids": {"type": "array"}, "name": {"type": "string"}}), &["ids", "name"]) },
         CommandInfo { name: "sketch_from_shapes", description: "Convert shapes into one constraint sketch (points shared by lines/arcs, H/V and tangent constraints added). Returns the sketch id and its info.", schema: || obj(json!({"ids": {"type": "array"}}), &["ids"]) },
         CommandInfo { name: "sketch_info", description: "A sketch's points [x,y], curves (line a b / arc c a b / circle c r), constraints with index and value, and degrees of freedom.", schema: || obj(json!({"id": {"type": "integer"}}), &["id"]) },
-        CommandInfo { name: "sketch_constrain", description: "Add a constraint to sketch id. kind: horizontal|vertical (curve) · parallel|perpendicular|equal|tangent (curves a,b) · coincident (points a,b) · point_on_curve (point, curve) · midpoint (point, curve) · distance|hdistance|vdistance (points a,b, value) · length|radius (curve, value) · concentric|collinear (curves a,b) · diameter (curve, value) · point_line_distance (point, curve, value) · line_distance (curves a,b, value) · angle (curves a,b, value degrees; measured at the shared corner) · symmetric (points a,b, curve = mirror line) · construction (curve; toggles reference geometry that is never cut) · fix (point). Lengths in doc units. Fails (and is not added) if it conflicts.", schema: || obj(json!({"id": {"type": "integer"}, "kind": {"type": "string"}, "a": {"type": "integer"}, "b": {"type": "integer"}, "point": {"type": "integer"}, "curve": {"type": "integer"}, "value": {"type": "number"}}), &["id", "kind"]) },
+        CommandInfo { name: "sketch_constrain", description: "Add a constraint to sketch id. kind: horizontal|vertical (curve) · parallel|perpendicular|equal|tangent (curves a,b) · coincident (points a,b: the two become one point, so later point indices shift) · point_on_curve (point, curve) · midpoint (point, curve) · distance|hdistance|vdistance (points a,b, value) · length|radius (curve, value) · concentric|collinear (curves a,b) · diameter (curve, value) · point_line_distance (point, curve, value) · line_distance (curves a,b, value) · angle (curves a,b, value degrees; measured at the shared corner) · symmetric (points a,b, curve = mirror line) · construction (curve; toggles reference geometry that is never cut) · fix (point). Lengths in doc units. Fails (and is not added) if it conflicts.", schema: || obj(json!({"id": {"type": "integer"}, "kind": {"type": "string"}, "a": {"type": "integer"}, "b": {"type": "integer"}, "point": {"type": "integer"}, "curve": {"type": "integer"}, "value": {"type": "number"}}), &["id", "kind"]) },
         CommandInfo { name: "sketch_edit", description: "Edit sketch id. op: fillet (point, radius: rounds the corner where two lines meet, tangent + radius dimension) · mirror (curves [..], axis = line: copies tied by symmetry) · offset (curves [..], distance; + = outward/left, circles stay concentric). Lengths in doc units. Returns new curve indices.", schema: || obj(json!({"id": {"type": "integer"}, "op": {"type": "string", "enum": ["fillet", "mirror", "offset"]}, "point": {"type": "integer"}, "radius": {"type": "number"}, "curves": {"type": "array"}, "axis": {"type": "integer"}, "distance": {"type": "number"}}), &["id", "op"]) },
         CommandInfo { name: "sketch_set_dimension", description: "Change dimension number `index` of sketch id to value (doc units or degrees) and re-solve.", schema: || obj(json!({"id": {"type": "integer"}, "index": {"type": "integer"}, "value": {"type": "number"}}), &["id", "index", "value"]) },
         CommandInfo { name: "toolpath", description: "Generate toolpaths; returns cuts, pierces, lengths, time estimate and warnings.", schema: || obj(json!({}), &[]) },
@@ -1401,10 +1401,25 @@ fn execute_inner(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> R
                 }
                 sk.constraints.push(k);
             }
-            let r = sk.solve(None);
+            let mut r = sk.solve(None);
             if !r.converged {
                 *sk = before;
                 return Err("conflicts with the existing constraints — not applied".into());
+            }
+            // Coincident points become one point, as in the app, so the outline stays closed.
+            if method == "sketch_constrain"
+                && let Some(&K::Coincident(x, y)) = sk.constraints.last()
+            {
+                sk.constraints.pop();
+                if let Err(e) = sk.merge_points(x, y) {
+                    *sk = before;
+                    return Err(e);
+                }
+                r = sk.solve(None);
+                if !r.converged {
+                    *sk = before;
+                    return Err("conflicts with the existing constraints — not applied".into());
+                }
             }
             e.contours = sk.contours();
             Ok(json!({"dof": r.dof, "fully_constrained": r.dof == 0}))
@@ -1806,6 +1821,29 @@ mod tests {
         assert_eq!(execute(&mut doc, &ctx, "fix_problems", &json!({"kind": "loop"})).unwrap()["fixed"], 0);
         let r = execute(&mut doc, &ctx, "fix_problems", &json!({})).unwrap();
         assert_eq!((r["fixed"].as_u64(), r["count"].as_u64(), doc.entities.len()), (Some(1), Some(0), 1), "{r}");
+    }
+
+    #[test]
+    fn coincident_through_the_api_closes_the_outline() {
+        use crate::sketch::Sketch;
+        let machines = crate::library::builtin_machines();
+        let posts = crate::post::builtin_posts();
+        let tools = crate::library::builtin_tools();
+        let ctx = ApiCtx { fonts: None, config_dir: None, machines: &machines, posts: &posts, tools: &tools };
+        let mut doc = Document::default();
+        let mut sk = Sketch::default();
+        sk.add_line(crate::geom::v2(0.0, 0.0), crate::geom::v2(100.0, 0.0), 1e-6);
+        sk.add_line(crate::geom::v2(100.0, 0.0), crate::geom::v2(50.0, 80.0), 1e-6);
+        sk.add_line(crate::geom::v2(50.0, 81.0), crate::geom::v2(0.0, 0.0), 1e-6);
+        let layer = doc.layers[0].id;
+        let id = doc.add_entity(layer, sk.contours(), Some(crate::doc::Prim::Sketch(sk)));
+        execute(&mut doc, &ctx, "sketch_constrain", &json!({"id": id, "kind": "coincident", "a": 2, "b": 3})).unwrap();
+        let e = doc.entity(id).unwrap();
+        let Some(crate::doc::Prim::Sketch(sk)) = &e.prim else { panic!() };
+        assert_eq!((sk.points.len(), sk.constraints.len()), (3, 0));
+        assert!(e.contours.len() == 1 && e.contours[0].closed);
+        // The two ends of one line can't become one.
+        assert!(execute(&mut doc, &ctx, "sketch_constrain", &json!({"id": id, "kind": "coincident", "a": 0, "b": 1})).is_err());
     }
 
     #[test]
