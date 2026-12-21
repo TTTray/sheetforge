@@ -956,7 +956,7 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
                     }
                 }
                 ui.separator();
-                if ui.button("Use as reference image").on_hover_text("Put the picture behind the drawing (no tracing) and trace it by hand with Points, Polyline or Sketch").clicked() {
+                if ui.button("Use as reference image").on_hover_text("Put the picture behind the drawing (no tracing) and trace it by hand with Line, Spline or Sketch").clicked() {
                     underlay = true;
                 }
             });
@@ -1007,7 +1007,7 @@ fn trace_window(app: &mut App, ctx: &egui::Context) {
         app.underlay_failed = None;
         app.doc.underlay = Some(sheetforge_core::doc::Underlay { path, pos: v2(12.7, 12.7), width: wmm, opacity: 0.5, visible: true });
         app.dialogs.trace = None;
-        app.status("Reference image placed — trace over it with Points, Polyline or Sketch (set it up under Sheet & machine)".into());
+        app.status("Reference image placed — trace over it with Line, Spline or a sketch (set it up under Sheet & machine)".into());
         app.zoom_extents();
         return;
     }

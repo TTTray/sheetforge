@@ -261,7 +261,7 @@ pub fn job_check(doc: &Document, tp: &Toolpath, machine: Option<&Machine>, tools
     if !open.is_empty() {
         out.push(Finding::new(
             Level::Warn,
-            format!("{} open path(s) will be cut on the line with no kerf allowance (and holes inside a broken outline come out a kerf too big). If they should be closed outlines, use Modify ▸ Join.", open.len()),
+            format!("{} open path(s) will be cut on the line with no kerf allowance (and holes inside a broken outline come out a kerf too big). If they should be closed outlines, use Modify ▸ Combine ▸ Join open paths.", open.len()),
             open,
         ));
     }
@@ -289,7 +289,7 @@ pub fn job_check(doc: &Document, tp: &Toolpath, machine: Option<&Machine>, tools
     }
     dups.dedup();
     if !dups.is_empty() {
-        out.push(Finding::new(Level::Warn, format!("{} duplicate shape(s) sit exactly on top of others: they'd be cut twice. Modify ▸ Remove duplicates.", dups.len()), dups));
+        out.push(Finding::new(Level::Warn, format!("{} duplicate shape(s) sit exactly on top of others: they'd be cut twice. Modify ▸ Combine ▸ Remove duplicates.", dups.len()), dups));
     }
     // Pieces that drop free inside cut-outs (letter centres).
     {

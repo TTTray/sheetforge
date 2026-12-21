@@ -103,6 +103,8 @@ pub enum Pending {
 }
 
 pub struct App {
+    /// The strip above the drawing says what to do, so the drawing itself needn't.
+    pub hint_in_strip: bool,
     /// Waiting for the user to answer "Save changes?".
     pub pending: Option<Pending>,
     /// The user chose to quit (after saving or "Don't save"): let the window close.
@@ -384,6 +386,7 @@ impl App {
             last_inbox_poll: 0.0,
             inbox_watch: Default::default(),
             sketch_edit: None,
+            hint_in_strip: false,
             egui_ctx: cc.egui_ctx.clone(),
             show_left: true,
             show_right: true,
@@ -2304,13 +2307,14 @@ impl App {
                     }
                     ui.checkbox(&mut o.text.bold, "Bold");
                 }
-                _ => {
-                    ui.label(RichText::new(hint).color(theme::TEXT_DIM));
-                }
+                _ => {}
             }
             if matches!(self.tool, Tool::Rect | Tool::Circle | Tool::Line | Tool::Polygon | Tool::Star) {
                 ui.label(RichText::new("0 = free").small().color(theme::TEXT_DIM));
+                ui.separator();
             }
+            let hint = if self.ribbon == Ribbon::Sketch && self.tool == Tool::Select { "Press New sketch or pick a drawing tool to start one · double-click a sketch to open it".into() } else { hint };
+            ui.add(egui::Label::new(RichText::new(hint).color(theme::TEXT)).truncate());
         });
     }
 
@@ -2871,8 +2875,10 @@ impl eframe::App for App {
                 });
             }
         }
-        if self.sketch_edit.is_none() && !matches!(self.tool, Tool::Select | Tool::Pan | Tool::Points) {
-            egui::Panel::top("toolopts").frame(egui::Frame::new().fill(theme::PANEL_HI).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
+        // On a wide window it's always there, so the drawing stays put when tools change.
+        self.hint_in_strip = self.sketch_edit.is_some() || !narrow;
+        if self.sketch_edit.is_none() && (!narrow || !matches!(self.tool, Tool::Select | Tool::Pan | Tool::Points)) {
+            egui::Panel::top("toolopts").exact_size(32.0).frame(egui::Frame::new().fill(theme::PANEL_HI).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
                 self.tool_options_ui(ui);
             });
         }

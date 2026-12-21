@@ -8,10 +8,10 @@ The buttons across the top pick a set of tools (hover over any of them for a rem
 
 | Tab | What it's for |
 |---|---|
-| **Draw** | Bring art in and draw it: open, import, save, lines, shapes, text, constraint sketches, and **Trace** (pictures to cut paths). |
-| **Modify** | Change shapes you already have: rotate, mirror, array, offset, corners, union/subtract, **weld** overlapping letters, **join** open paths, **bridges**, a backing **plate**, centre on the sheet. |
+| **Draw** | Bring art in and draw it: open, import, save, lines, shapes, splines, text, and **Trace** (pictures to cut paths). **Make a part ▾** holds the ready-made things: signs, monograms, stacked layers, text on a curve, flanges, gussets, brackets, gears, sprockets, mandalas, bolt circles, pattern fill and scripts. |
+| **Sketch** | Draw it roughly, then pin it down with typed sizes and constraints, the way you would in Fusion 360 or SolidCraft, but flat. |
+| **Modify** | Fix and change shapes you already have, node by node: move, delete, join and bend nodes, and **Find problems** (little loops, specks, spikes, gaps). Also rotate, mirror, array, offset, corners, **Combine ▾** (union, subtract, weld, join, remove duplicates), **bridges**, a backing **plate**, and centre on the sheet. |
 | **Cut (CAM)** | How it gets cut: the toolpath and solid-metal preview, the hole preview, start points, **nesting**, the design **check**, your machine, posts, cut chart and kerf wizard, then **Save .nc** for the table. |
-| **Make** | Ready-made things: the sign, monogram, stacked-layer and text-on-curve makers, plus parametric flanges, gussets, brackets, gears, sprockets, mandalas, bolt circles, pattern fill and scripts. |
 | **Simulate** | A 3D model of your table running the real G-code. |
 
 On the left, **Objects** lists layers and shapes, **Operations** holds the cut settings (click an operation to edit it on the right), and **Parts** is your saved parts library. Most settings explain themselves when you hover over their name.
@@ -23,7 +23,7 @@ On the left, **Objects** lists layers and shapes, **Operations** holds the cut s
 | A DXF (Fusion, Inkscape, downloaded art) | **Import** (Ctrl+I) or drag it onto the window. Hidden layers and `Defpoints` are skipped. Sloppy files are repaired automatically. |
 | An SVG | Same as DXF. Text in the SVG is converted to outlines. |
 | A picture (PNG/JPG) | **Draw ▸ Trace** (Image to paths), see below. |
-| Nothing yet | Draw it (rectangle, circle, polygon, star, slot, text…), use **Make** for parametric parts, or write a **Script**. |
+| Nothing yet | Draw it (rectangle, circle, polygon, star, slot, text…), sketch it with sizes, use **Draw ▸ Make a part** for parametric parts, or write a **Script**. |
 | A G-code file | **Open** it to preview the toolpath (handy for checking old Fusion programs). |
 
 ### Pictures to paths
@@ -48,7 +48,7 @@ On the left, **Objects** lists layers and shapes, **Operations** holds the cut s
 
 ![Straighten a phone photo: corners found automatically (left), then traced at true size (right)](images/straighten-photo.png)
 
-**Use as reference image** puts the picture under the drawing instead (set its opacity under Sheet & machine) so you can trace over it by hand with Points, Polyline or a Sketch.
+**Use as reference image** puts the picture under the drawing instead (set its opacity under Sheet & machine) so you can trace over it by hand with Line, Spline or a sketch.
 
 Imported and generated art lands as one **group**: click it to select it all. To work on one piece without ungrouping:
 - **double-click** a shape in the group: just that shape is selected and you're *inside* the group (a dashed purple box shows it). Clicks then pick single shapes in it, Shift adds more, and dragging moves only what's selected. Click outside the group or press **Esc** to go back to the whole group.
@@ -59,43 +59,50 @@ Use **Ungroup** only when you want the pieces apart for good.
 
 **Size it:** select it, then type a width or height in **Properties** (aspect ratio stays locked), or drag a corner handle. Drag the round knob above the selection to rotate (Shift snaps to 15°).
 
-## Points and sketches (precise editing)
+## Editing nodes (Modify tab)
 
-**Points tool (N)** edits nodes on *any* shape, including imported DXF and traced art:
+On the **Modify** tab, **Edit nodes** (N) works on *any* shape, including imported DXFs and traced art:
 
-- Click a shape to show its points: squares are points, round handles sit mid-segment.
-- Drag a square to move a point. In the side panel you can type an exact X/Y.
-- Drag a round handle to bend that segment into an arc. Drag it back to straighten it, or pick *Straight / Arc* in the panel and set the sweep.
-- Double-click a segment to add a point. **Delete** removes selected points.
-- With a corner point selected, **Fillet** or **Chamfer** rounds or cuts off just that corner, at the radius you set.
+- Click a shape to see its nodes. Drag a node to move it, or type an exact X/Y in the side panel.
+- Drag the round handle in the middle of a piece to bend it into an arc.
+- Double-click a line to add a node there. **Del** removes the picked nodes or pieces.
+- Drag a box round several nodes to pick them, then delete them, line them up, merge them into one, or replace them with one straight line, one arc or a flowing curve.
+- **Right-click** a node or a piece of line for everything you can do with it: delete, break the path there, make it straight or an arc, round or cut the corner, join an open end to the nearest one.
+- **Find problems** looks for little loops, specks, spikes, doubled nodes and small gaps, rings them on the drawing and lists them. Click one to zoom to it, fix it, or press **Fix all** for the ones that are safe to fix without looking. One Ctrl+Z puts it all back.
 
-**Trim (X)**: click the piece of a line or arc you want gone. It's cut back to where other shapes cross it, with a pink preview of what will be removed. Then **Modify ▸ Join** closes the result into a cuttable outline. Overlapping rectangles become a clean plus-sign part in a few clicks.
+**Trim (X)**: click the piece of a line or arc you want gone. It's cut back to where other shapes cross it, with a pink preview of what will be removed. Then **Modify ▸ Combine ▸ Join open paths** closes the result into a cuttable outline.
 
-**Sketches** add Fusion-style constraints on top of points:
+## Sketching (Sketch tab)
 
-- **Draw ▸ Sketch** starts a new sketch, or converts the selection into one. You can also use **Convert to sketch** in the Points panel or the right-click menu.
-- In a sketch, lines and arcs share their end points. Axis-aligned lines get horizontal/vertical constraints, and smooth joins get tangency, automatically.
-- Click points or curves (Shift adds more), then a constraint on the sketch bar: **H, V, ∥ (parallel), ⊥, T (tangent), = (equal), ⦿ (coincident), Mid, Fix**.
-- **Dim** adds a dimension: a line gives its length, a circle or arc its radius, two points their distance, two lines their angle. Change any value in the side panel and the sketch re-solves.
-- **Double-click a dimension on the drawing** to type a new value right there. You can type `2.5`, `3/4`, `1 1/2`, `1-1/2`, `25mm` or `2in`.
-- **Sym** mirrors two points across a line. **Constr** turns curves into construction (reference) geometry: it's solved and shown dashed, but never cut.
-- **Fillet**: select corner points where two lines meet, set **r**, press Fillet. The lines are trimmed back and a tangent arc with a radius dimension goes in. Change the dimension later and the corner follows.
-- **Mirror**: select the curves, then the mirror line *last*, press Mirror. The copy is tied to the original with symmetry constraints, so editing one side edits both. Make the mirror line construction (**Constr**) so it isn't cut.
-- **Offset**: select curves, set the distance (+ outward, − inward), press Offset. Circles stay concentric (they share the centre point).
-- Lines you draw within 3° of level or plumb snap straight and get an H or V constraint.
-- The bar shows how many **degrees of freedom** are left. *Fully constrained* means nothing can move by accident.
-- Drag points to try the sketch: it stays solved. Constraints that conflict are refused.
-- While a sketch is open, the Line, Polyline, Rect, Circle and Arc tools draw into it.
-- **Type sizes as you draw** (like SolidCraft): after the first click, value boxes follow the cursor. Line has *Length* and *Angle*, Rect *Width* and *Height*, Circle *Ø*. Type a number (fractions and units work: `1-1/2`, `25mm`), **Tab** to the next box, **Enter** to place it. In a sketch every typed value becomes a dimension, so a rectangle typed as 6 Tab 3 Enter is already dimensioned.
-- **Line keeps going** in a sketch: each click adds the next segment from the last end. Right-click or Esc ends the chain.
-- **Tangent arcs in a chain:** press **A**, or move away from the chain's last point, come back and rest on it for a moment. The next click ends an arc tangent to the previous piece (the cursor label says *Tangent arc*). Do the same again to go back to lines.
-- **Trim** (**T** in a sketch, or the Trim button on the sketch bar): click the piece of a line, arc or circle you want gone; it's cut back to the nearest crossing or line end on each side, and the new ends stay attached to what crossed them (a pink preview shows what will go). A curve that crosses nothing is removed. Rectangle + circle on its edge, trim twice, and you have a notch.
-- **Alignment guides:** hover an end point, midpoint or centre, then move level with it or straight above/below it: a dotted guide appears and the cursor lines up exactly. The last two points you hovered count; Esc forgets them.
-- **Keys in a sketch:** **D** dimensions the selection and lets you type its value right away, **O** offsets, **T** trims (with nothing selected), and with something selected **H** horizontal, **V** vertical, **E** equal, **T** tangent, **X** construction. L, R, C, P pick the drawing tools as usual; **A** starts the Arc tool, or switches to a tangent arc mid-chain.
-- Closed profiles are shaded while you sketch, and the curves turn **white** once the sketch is fully constrained (blue while something can still move).
-- Double-click a sketch later to edit it again. **Finish sketch** (or Esc) closes it.
+Press **New sketch**, draw the shape roughly, then pin it down. **From shapes** turns the selected shapes into a sketch instead (up to 400 points; anything bigger is better edited on the Modify tab). To open a sketch again, double-click it. **Finish sketch** closes it.
 
-## Makers (Make tab)
+**Blue lines can still move, white ones are pinned.** The strip above the drawing counts what is *left to pin down* and says *Fully defined* when nothing is loose. You can finish and cut a sketch either way.
+
+![A bracket on the Sketch tab, every size pinned down](images/sketch.png)
+
+### Drawing
+- **Line** keeps going: each click adds the next piece. It ends when you close the outline, right-click or press Esc. Press **A** mid-chain (or rest on the last point for a moment) for an arc that flows on from the line.
+- **Type sizes as you draw**: boxes follow the cursor. Type a number (`6`, `1-1/2`, `25mm`), **Tab** to the next box, **Enter** to place it. In a sketch every typed value becomes a dimension.
+- The strip offers the ways to draw each shape: arcs by three points, centre or tangent; circles by centre, two or three points; rectangles by corners, centre or one side (for an angled one). Slots, polygons and splines are there too.
+- Hover an end, middle or centre, then move level with it or straight above it: a dotted guide lines you up. Ends you put on a line stay on it.
+- **Construction** (X) makes guide lines: solved and shown dashed, never cut.
+
+### Dimensions
+Press **D** or **Dimension**, click what to measure, click where the number should go, type the size, Enter.
+- One line gives its length, a circle or arc its Ø or radius, two points or a point and a line the distance, two lines the angle.
+- Double-click a size to change it, and drag its number to move it out of the way.
+- A size that already follows from the others is refused, and the status bar says so.
+
+### Constraints
+Click a constraint, then what it applies to (or pick the things first): **horizontal, vertical, coincident, tangent, equal, fix, parallel, perpendicular, midpoint, symmetric, concentric, in line**. Small symbols on the drawing show what holds what; click one and press **Del** to remove it. One that can't hold together with the rest isn't added. Drawing near level or plumb, or running smoothly into an arc, adds the constraint for you.
+
+### Changing it
+- **Drag** any point or line: the rest follows as the constraints allow. Drop an end on another to join them.
+- **Fillet** rounds a corner, **Trim** (T) removes a piece back to what crosses it, **Extend** runs an end on to the next line, **Break** splits a line, **Offset** (O) makes a copy a set distance away. Trim, Extend and Offset show what will happen before you click.
+- **Mirror**: pick what to copy, press Enter, then click the line to mirror across. The copy follows when you edit the original.
+- **Right-click** a line or point for its menu. **Esc** steps back: first the tool, then the selection.
+
+## Makers (Draw ▸ Make a part)
 
 Finished pieces in a few clicks. Every maker shows the finished metal as you change it, and everything it makes is **one piece that won't fall apart**: letter centres get bridges, loose parts are joined, and small holes get metal around them.
 
@@ -128,11 +135,11 @@ Select a line, arc, circle, spline or any outline and press **Text on curve**.
 
 ## 2. Make it cuttable
 
-- **Open paths** (yellow with end circles) get cut on the line. If they should be closed shapes, use **Modify ▸ Join**.
-- **Script or overlapping letters**: **Modify ▸ Weld**, so overlaps aren't cut through.
+- **Open paths** (yellow with end circles) get cut on the line. If they should be closed shapes, use **Modify ▸ Combine ▸ Join open paths**.
+- **Script or overlapping letters**: **Modify ▸ Combine ▸ Weld overlaps**, so overlaps aren't cut through.
 - **Letter centres that would fall out** (O, A, B, e…): **Modify ▸ Bridges**.
 - **Letters that should stay together as one sign**: **Modify ▸ Plate** wraps them in a solid backing plate.
-- **Grilles and lightening holes**: select a shape, then **Make ▸ Pattern fill**.
+- **Grilles and lightening holes**: select a shape, then **Draw ▸ Make a part ▸ Pattern fill**.
 - **Cut (CAM) ▸ Check** lists problems: open paths, features smaller than the kerf, holes smaller than the material thickness, pieces that will drop out, and shapes off the sheet or bed.
 - **Cut (CAM) ▸ Metal** previews the finished part as solid steel.
 
@@ -175,7 +182,7 @@ Run the **Kerf wizard** once with your torch and consumables, then save the resu
 - **Remnants**: after nesting, **Nest ▸ Keep leftover** saves what's left of a sheet. *Strip* is the biggest clean rectangle on the right or top (cut it off and rack it). *Hug the parts* keeps a stepped outline around what was cut, so you can put the same sheet back on the table and cut more from it. Saved remnants are under **Parts ▸ Remnants**; **Use** makes one the sheet, and nesting stays inside its outline.
   - Parts that don't fit are moved beside the last sheet (off the material), selected, so you can see them and nothing gets cut on top of a placed part.
 - The status bar shows pierces, cut length and estimated time all the time. A **⚠** there lists warnings about the drawing; hover over it to read them:
-  - an outline sitting exactly on top of another (common in downloaded DXFs): it's cut once; **Modify ▸ Dedupe** removes the copies,
+  - an outline sitting exactly on top of another (common in downloaded DXFs): it's cut once; **Modify ▸ Combine ▸ Remove duplicates** removes the copies,
   - a shape that crosses itself (a figure 8): redraw it or **Union** it,
   - parts that overlap each other,
   - cuts with no room for a lead-in (parts closer than about a kerf), which pierce right on the outline.
@@ -231,7 +238,7 @@ SheetForge also runs in a web browser on a phone, tablet or any computer, built 
 
 | Key | Action |
 |---|---|
-| Alt+1 … Alt+5 | Draw, Modify, Cut (CAM), Make, Simulate tabs |
+| Alt+1 … Alt+5 | Draw, Sketch, Modify, Cut (CAM), Simulate tabs |
 | Double-click / Alt+click | Pick one shape inside a group (Esc goes back to the whole group) |
 | V / H | Select / pan |
 | L P R C A G S K E T M | Line, polyline, rectangle, circle, arc, polygon, star, slot, ellipse, text, measure |
@@ -242,11 +249,14 @@ SheetForge also runs in a web browser on a phone, tablet or any computer, built 
 | Arrows (+Shift) | Nudge by grid (×10) |
 | F | Zoom to fit |
 | Ctrl+G | Post and preview G-code |
-| Right-click | Context menu (in Select) |
+| N | Edit nodes |
+| In a sketch: D O X T | Dimension, offset, construction, trim |
+| In a sketch, with something picked: H V E T | Horizontal, vertical, equal, tangent |
+| Right-click | Menu for what's under the cursor; ends a tool |
 
 ## Scripting
 
-**Make ▸ Script** runs Rhai scripts in your drawing units:
+**Draw ▸ Make a part ▸ Script** runs Rhai scripts in your drawing units:
 
 ```rust
 // Sunflower of holes

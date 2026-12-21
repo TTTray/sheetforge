@@ -664,8 +664,8 @@ impl App {
                 theme::TEXT_DIM,
             );
         }
-        // Hint line (a sketch says it in the strip above).
-        if self.sketch_edit.is_none() {
+        // Hint line, where the strip above doesn't say it.
+        if !self.hint_in_strip {
         let hint = self.tool_hint();
         painter.text(
             rect.left_top() + vec2(10.0, 8.0),

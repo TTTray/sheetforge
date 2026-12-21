@@ -82,11 +82,11 @@ Made to run on the old PC next to the table.
 
 ### Draw and edit
 - Line, polyline, rectangle, circle, arc, polygon, star, slot, ellipse, and **text in any system font**, including text bent around an arc.
-- **Points mode** (Torchmate-style): drag points, bend segments into arcs, add or delete points, and fillet or chamfer single corners.
-- **Constraint sketches** (Fusion-style): H/V, parallel, perpendicular, tangent, equal, coincident, midpoint, symmetric and fix constraints, plus driving dimensions you can type as `1-1/2` or `25mm`. Sketches also do **fillet**, **mirror** and **offset**, and show a live degrees-of-freedom count. SolidCraft-style drawing: **type sizes in boxes at the cursor** (Tab, Enter) and they become dimensions, lines chain (with **tangent arcs** on A or by resting on the end), **trim** pieces back to crossings, **alignment guides** from end/mid/centre points, **D** dimensions and types the value, profiles are shaded and the sketch turns white when fully constrained.
+- **Sketch tab** (like Fusion 360 or SolidCraft, in 2D): draw roughly, then pin it down. Lines with tangent arcs, three kinds of arc, circles, rectangles, slots, polygons and splines; dimensions you click, place and type (`1-1/2`, `25mm`); horizontal, vertical, parallel, perpendicular, tangent, equal, coincident, concentric, midpoint, symmetric, in-line and fix constraints; **fillet, trim, extend, break, offset and mirror** with previews; a live count of what's left to pin down, and lines that turn white once they are.
+- **Node editing on any shape** (Torchmate-style, Modify tab): drag, add, delete, merge, join and bend nodes, with a right-click menu on every node and line. **Find problems** rings little loops, specks, spikes, doubled nodes and gaps in imported art, and fixes the safe ones in one go.
 - Trim, join, booleans, offset, weld, arrays, **pattern fill** (grilles), **bridges**, **backing plates** and simplify.
 - **Makers**: a **sign maker** (cut-out or connected letters, plain/rounded/double borders, mounting holes), a **monogram maker** (initial in a ring with a name banner), **stacked layers** (2–3 layers with lined-up spacer holes for a 3D piece) and **text on a curve** (around circles, along arcs and any outline). Each one previews the finished metal and always comes out as one piece.
-- **Make**: parametric flanges, gussets, brackets, involute gears, sprockets, mandalas, bolt circles and kerf test coupons.
+- **Ready-made parts**: flanges, gussets, brackets, involute gears, sprockets, mandalas, bolt circles and kerf test coupons.
 - **Scripting**: a built-in Rhai console for generative art.
 
 ### CAM that knows plasma
@@ -188,8 +188,8 @@ Try asking:
 
 ## Thanks
 
-The sketching workflow (value boxes at the cursor, chained lines and tangent arcs, sketch trim, alignment guides, D to dimension, white when fully constrained) follows [SolidCraft](https://github.com/tangency-labs/solidcraft), an open-source parametric CAD app.
+The Sketch tab follows the workflow of [SolidCraft](https://github.com/tangency-labs/solidcraft), an open-source parametric CAD app, and uses its constraint solver (see [THIRD-PARTY.md](THIRD-PARTY.md)). SheetForge is a separate project and isn't affiliated with SolidCraft.
 
 ## License
 
-Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option.
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at your option. Code from other projects is listed in [THIRD-PARTY.md](THIRD-PARTY.md).

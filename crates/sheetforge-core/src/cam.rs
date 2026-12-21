@@ -1001,12 +1001,12 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
             if area < 1e-6 {
                 // A figure-8 / bow-tie loop has no area: say so instead of dropping it silently.
                 if bbox.w() > 0.1 && bbox.h() > 0.1 {
-                    tp.warnings.push(format!("A shape near {} crosses itself (figure 8) and wasn't cut: redraw it or use Modify ▸ Union", at_text(doc.units, bbox.center())));
+                    tp.warnings.push(format!("A shape near {} crosses itself (figure 8) and wasn't cut: redraw it or use Modify ▸ Combine ▸ Union", at_text(doc.units, bbox.center())));
                 }
                 continue;
             }
             if self_crosses(&poly) {
-                tp.warnings.push(format!("A shape near {} crosses itself: only part of it may be cut correctly. Redraw it or use Modify ▸ Union to clean it up", at_text(doc.units, bbox.center())));
+                tp.warnings.push(format!("A shape near {} crosses itself: only part of it may be cut correctly. Redraw it or use Modify ▸ Combine ▸ Union to clean it up", at_text(doc.units, bbox.center())));
             }
             let hint = e.start_hints.iter().map(|h| (*h, c.distance(*h))).filter(|(_, d)| *d < 6.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0);
             items.push(Item { entity: e.id, contour: c, poly, bbox, area, parent: None, depth: 0, children: vec![], hint, lead: e.lead_in });
@@ -1032,7 +1032,7 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
     }
     let mut items = keep;
     if dupes > 0 {
-        tp.warnings.push(format!("{dupes} outline(s) sat exactly on top of another and were cut once. Modify ▸ Dedupe removes the extra copies."));
+        tp.warnings.push(format!("{dupes} outline(s) sat exactly on top of another and were cut once. Modify ▸ Combine ▸ Remove duplicates removes the extra copies."));
     }
 
     // Containment tree: sort by area descending, then each contour's parent is the smallest
@@ -1112,7 +1112,7 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
             }
         }
         if overlaps > 0 {
-            tp.warnings.push(format!("{overlaps} pair(s) of parts overlap and will cut into each other: move them apart, nest, or Modify ▸ Union them into one part"));
+            tp.warnings.push(format!("{overlaps} pair(s) of parts overlap and will cut into each other: move them apart, nest, or Modify ▸ Combine ▸ Union them into one part"));
         }
     }
 

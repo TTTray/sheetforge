@@ -13,6 +13,11 @@ use sheetforge_core::geom::{V2, v2};
 use sheetforge_core::sketch::{Constraint, Curve, Sketch, SketchState};
 use sheetforge_core::{Id, Units};
 
+/// "1 line", "3 lines".
+pub fn count(n: usize, what: &str) -> String {
+    format!("{n} {what}{}", if n == 1 { "" } else { "s" })
+}
+
 const PINK: Color32 = Color32::from_rgb(236, 112, 190);
 /// A line that can still move.
 const FREE: Color32 = Color32::from_rgb(104, 164, 232);
@@ -562,7 +567,7 @@ impl App {
                         self.status("Offset: click the outline to copy".into());
                     }
                 } else if let Some(d) = self.offset_distance(w) {
-                    self.sketch_change(|s| s.offset_curves(&cvs, d).map(|n| format!("Offset: {} new line(s)", n.len())));
+                    self.sketch_change(|s| s.offset_curves(&cvs, d).map(|n| format!("Offset: {} added", count(n.len(), "line"))));
                     self.node.sel.clear();
                     self.node.mode = None;
                 }
@@ -580,7 +585,7 @@ impl App {
                         self.status("Mirror: the mirror line can't be one of the things being mirrored".into());
                         return;
                     }
-                    self.sketch_change(|s| s.mirror(&what, axis).map(|n| format!("Mirrored {} line(s). The copy follows when you edit.", n.len())));
+                    self.sketch_change(|s| s.mirror(&what, axis).map(|n| format!("Mirrored {}. The copy follows when you edit.", count(n.len(), "line"))));
                     self.node.mirror = None;
                     self.node.mode = None;
                     self.node.sel.clear();
@@ -690,19 +695,19 @@ impl App {
                             Err(e) => err = e,
                         }
                     }
-                    if n > 0 { Ok(format!("Rounded {n} corner(s)")) } else { Err(format!("Fillet: {err}")) }
+                    if n > 0 { Ok(format!("Rounded {}", count(n, "corner"))) } else { Err(format!("Fillet: {err}")) }
                 });
                 self.node.sel.clear();
             }
             "mirror" if cvs.len() < 2 => self.status("Mirror: pick the lines, then the mirror line last".into()),
             "mirror" => {
                 let (axis, rest) = (cvs[cvs.len() - 1], cvs[..cvs.len() - 1].to_vec());
-                self.sketch_change(|s| s.mirror(&rest, axis).map(|n| format!("Mirrored {} line(s). The copy follows when you edit.", n.len())).map_err(|e| format!("Mirror: {e}")));
+                self.sketch_change(|s| s.mirror(&rest, axis).map(|n| format!("Mirrored {}. The copy follows when you edit.", count(n.len(), "line"))).map_err(|e| format!("Mirror: {e}")));
                 self.node.sel.clear();
             }
             _ if cvs.is_empty() => self.status("Offset: pick lines, arcs or circles".into()),
             _ => {
-                self.sketch_change(|s| s.offset_curves(&cvs, d).map(|n| format!("Offset: {} new line(s)", n.len())).map_err(|e| format!("Offset: {e}")));
+                self.sketch_change(|s| s.offset_curves(&cvs, d).map(|n| format!("Offset: {} added", count(n.len(), "line"))).map_err(|e| format!("Offset: {e}")));
                 self.node.sel.clear();
             }
         }

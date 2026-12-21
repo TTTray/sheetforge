@@ -2,6 +2,7 @@
 //! right-click a node or a piece of line for everything that can be done to it, and "Find
 //! problems" to track down little loops, specks, spikes and gaps.
 
+use crate::sketch_tools::count;
 use crate::app::{App, len_edit};
 use crate::canvas::{SnapKind, Tool};
 use crate::theme;
@@ -478,7 +479,7 @@ impl App {
             }
         }
         let n = self.nodes.sel.len();
-        self.status(if n == 0 { "No nodes in that box".into() } else { format!("{n} node(s) selected: right-click for what you can do with them") });
+        self.status(if n == 0 { "No nodes in that box".into() } else { format!("{} selected: right-click for what you can do with them", count(n, "node")) });
     }
 
     // -------------------------------------------------------------------------------- the edits
@@ -564,7 +565,7 @@ impl App {
                     }
                     Some(out)
                 });
-                if n > 0 { format!("Deleted {n_sel} node(s) / segment(s)") } else { String::new() }
+                if n > 0 { format!("Deleted {}", count(n_sel, "item")) } else { String::new() }
             }
             NodeOp::Insert => {
                 let mut made = 0;
@@ -583,7 +584,7 @@ impl App {
                     }
                     Some(vec![c])
                 });
-                if made > 0 { format!("Added {made} node(s)") } else { "Pick a piece of line (or two nodes next to each other) to add a node".into() }
+                if made > 0 { format!("Added {}", count(made, "node")) } else { "Pick a piece of line (or two nodes next to each other) to add a node".into() }
             }
             NodeOp::Break => {
                 let n = self.rework(|c, nodes, segs| {
@@ -678,7 +679,7 @@ impl App {
                     }
                     Some(vec![c2])
                 });
-                if n > 0 { "Corner(s) done".into() } else { "That only works on a corner between two straight lines, and the size has to fit".into() }
+                if n > 0 { "Corner done".into() } else { "That only works on a corner between two straight lines, and the size has to fit".into() }
             }
             NodeOp::JoinMeet | NodeOp::JoinLine => self.join_picked(op == NodeOp::JoinLine),
             NodeOp::SelectAll | NodeOp::SelectPath => String::new(),
@@ -890,7 +891,7 @@ impl App {
         self.refresh_problems();
         self.show_right = true;
         let n = self.nodes.problems.as_ref().map_or(0, |p| p.len());
-        self.status(if n == 0 { "No problems found".into() } else { format!("{n} problem(s) found: they're ringed on the drawing and listed on the right") });
+        self.status(if n == 0 { "No problems found".into() } else { format!("{} found: ringed on the drawing and listed on the right", count(n, "problem")) });
     }
 
     pub fn refresh_problems(&mut self) {
@@ -925,7 +926,7 @@ impl App {
         self.nodes.current = None;
         self.refresh_problems();
         let left = self.nodes.problems.as_ref().map_or(0, |p| p.len());
-        self.status(if left == 0 { format!("Fixed {n} problem(s). Ctrl+Z puts them back.") } else { format!("Fixed {n}. {left} left to look at yourself.") });
+        self.status(if left == 0 { format!("Fixed {}. Ctrl+Z undoes it.", count(n, "problem")) } else { format!("Fixed {n}. {left} left to look at yourself.") });
     }
 
     /// Zoom in on a problem and pick the nodes involved.
@@ -1072,7 +1073,7 @@ impl App {
         } else {
             let n: usize = self.sel.iter().filter_map(|id| self.doc.entity(*id)).flat_map(|e| e.contours.iter().map(|c| c.verts.len())).sum();
             let open: usize = self.sel.iter().filter_map(|id| self.doc.entity(*id)).flat_map(|e| e.contours.iter().filter(|c| !c.closed)).count();
-            ui.label(RichText::new(format!("{} shape(s) · {n} nodes{}", self.sel.len(), if open > 0 { format!(" · {open} open path(s)") } else { String::new() })).color(theme::TEXT_DIM));
+            ui.label(RichText::new(format!("{} · {n} nodes{}", count(self.sel.len(), "shape"), if open > 0 { format!(" · {}", count(open, "open path")) } else { String::new() })).color(theme::TEXT_DIM));
             if let Some(id) = self.sketch_in_sel() {
                 ui.label(RichText::new("This shape is a sketch, held by its constraints and dimensions.").color(theme::WARN));
                 ui.horizontal(|ui| {

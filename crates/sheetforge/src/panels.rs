@@ -637,7 +637,7 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
             }
             remove = ui.button("Remove").clicked();
         });
-        ui.label(RichText::new("Trace by hand with Points, Polyline or a Sketch; the picture is never cut or exported.").small().color(theme::TEXT_DIM));
+        ui.label(RichText::new("Trace by hand with Line, Spline or a sketch; the picture is never cut or exported.").small().color(theme::TEXT_DIM));
         app.doc.underlay = if remove { None } else { Some(ul) };
     }
     // Weight & cost estimate.
@@ -833,8 +833,10 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.label(format!("{closed} closed, {open} open paths · {verts} vertices"));
     ui.label(format!("Cut length {} {}", u.fmt(perim), u.suffix()));
-    let a = sheetforge_core::geom::net_area(&outlines) / u.scale() / u.scale();
-    ui.label(format!("Net area {:.3} {}²", a, u.suffix()));
+    if closed > 0 {
+        let a = sheetforge_core::geom::net_area(&outlines) / u.scale() / u.scale();
+        ui.label(format!("Net area {:.3} {}²", a, u.suffix()));
+    }
     if open > 0 {
         ui.label(RichText::new("Open paths are cut on the line. Modify ▸ Combine ▸ Join open paths closes gaps.").small().color(theme::WARN));
     }
