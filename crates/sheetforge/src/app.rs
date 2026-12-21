@@ -1,6 +1,6 @@
 //! Application state, layout (ribbon, side panels, status bar) and actions.
 
-use crate::canvas::{Interaction, SimPlan, Tool, View};
+use crate::canvas::{ArcBy, CircleBy, Interaction, RectBy, SimPlan, Tool, View};
 use crate::icons::{self, Icon};
 use crate::theme;
 use egui::RichText;
@@ -22,7 +22,9 @@ pub struct ToolOpts {
     pub star_ratio: f64,
     pub slot_width: f64,
     pub corner_radius: f64,
-    pub from_center: bool,
+    pub rect_by: RectBy,
+    pub circle_by: CircleBy,
+    pub arc_by: ArcBy,
     /// Exact size overrides (mm). 0 = follow the cursor.
     pub exact_a: f64,
     pub exact_b: f64,
@@ -37,7 +39,9 @@ impl Default for ToolOpts {
             star_ratio: 0.45,
             slot_width: 0.5 * 25.4,
             corner_radius: 0.0,
-            from_center: false,
+            rect_by: Default::default(),
+            circle_by: Default::default(),
+            arc_by: Default::default(),
             exact_a: 0.0,
             exact_b: 0.0,
             text: TextSpec::default(),
@@ -597,6 +601,10 @@ impl App {
         self.node.hover = None;
         self.node.edit_dim = None;
         self.node.report = None;
+        self.node.state = None;
+        self.node.grab = None;
+        self.node.box_from = None;
+        self.node.mirror = None;
         self.ix.chain_last = None;
         self.ix.pending_tangent = None;
         self.ix.drag_move = None;
@@ -1711,11 +1719,15 @@ impl App {
         // Sketch keys (SolidCraft-style): D dimension, O offset, and with a selection X / H / V.
         if self.sketch_edit.is_some() {
             if pressed(Key::D) {
-                self.dimension_and_edit();
+                self.dimension_mode();
                 return;
             }
             if pressed(Key::O) {
-                self.sketch_op("offset");
+                self.set_mode(crate::sketch_ui::SkMode::Offset);
+                return;
+            }
+            if pressed(Key::X) {
+                self.toggle_construction();
                 return;
             }
             if pressed(Key::A) && self.tool == Tool::Line && self.ix.pts.len() == 1 && self.ix.chain_last.is_some() {
@@ -1728,7 +1740,7 @@ impl App {
                 return;
             }
             if !self.node.sel.is_empty() {
-                for (k, what) in [(Key::X, "construction"), (Key::H, "horizontal"), (Key::V, "vertical"), (Key::E, "equal"), (Key::T, "tangent")] {
+                for (k, what) in [(Key::H, "horizontal"), (Key::V, "vertical"), (Key::E, "equal"), (Key::T, "tangent")] {
                     if pressed(k) {
                         self.apply_constraint(what);
                         return;
@@ -1803,9 +1815,12 @@ impl App {
         } else if self.ribbon == Ribbon::Sketch && self.sketch_edit.is_none() && t.sketches() {
             self.start_sketch();
         }
-        if self.sketch_edit.is_none() {
+        if self.sketch_edit.is_none() || t != Tool::Select {
             self.node.sel.clear();
         }
+        self.node.mode = None;
+        self.node.mirror = None;
+        self.node.box_from = None;
         if t != Tool::Points {
             self.nodes.sel.clear();
         }
@@ -1983,7 +1998,8 @@ impl App {
                         (Tool::Polyline, Icon::Polyline, "Polyline", "Polyline (P)"),
                         (Tool::Rect, Icon::Rect, "Rect", "Rectangle (R)"),
                         (Tool::Circle, Icon::Circle, "Circle", "Circle (C)"),
-                        (Tool::Arc, Icon::Arc, "Arc", "Arc (A)"),
+                        (Tool::Arc, Icon::Arc, "Arc", "Arc through 3 points, round a centre, or tangent to a line's end (A)"),
+                        (Tool::Spline, Icon::Spline, "Spline", "A smooth curve through the points you click"),
                         (Tool::Polygon, Icon::Polygon, "Polygon", "Polygon (G)"),
                         (Tool::Star, Icon::Star, "Star", "Star (S)"),
                         (Tool::Slot, Icon::Slot, "Slot", "Slot (K)"),
@@ -2247,15 +2263,18 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.tool.label()).strong().color(theme::ACCENT));
             ui.separator();
+            if matches!(self.tool, Tool::Rect | Tool::Circle | Tool::Arc) && self.tool_kinds(ui) {
+                ui.separator();
+            }
+            let hint = self.tool_hint();
             let o = &mut self.tool_opts;
             match self.tool {
-                Tool::Rect => {
+                Tool::Rect if o.rect_by != RectBy::Side => {
                     len_edit(ui, "W", &mut o.exact_a, u);
                     len_edit(ui, "H", &mut o.exact_b, u);
                     len_edit(ui, "Corner R", &mut o.corner_radius, u);
-                    ui.checkbox(&mut o.from_center, "From centre");
                 }
-                Tool::Circle => {
+                Tool::Circle if o.circle_by != CircleBy::ThreePoints => {
                     len_edit(ui, "Ø", &mut o.exact_a, u);
                 }
                 Tool::Line => {
@@ -2286,7 +2305,7 @@ impl App {
                     ui.checkbox(&mut o.text.bold, "Bold");
                 }
                 _ => {
-                    ui.label(RichText::new(self.tool.hint()).color(theme::TEXT_DIM));
+                    ui.label(RichText::new(hint).color(theme::TEXT_DIM));
                 }
             }
             if matches!(self.tool, Tool::Rect | Tool::Circle | Tool::Line | Tool::Polygon | Tool::Star) {
@@ -2846,12 +2865,13 @@ impl eframe::App for App {
             if self.sketch_edit.and_then(|id| self.doc.entity(id)).is_none() {
                 self.sketch_edit = None;
             } else {
-                egui::Panel::top("sketchbar").frame(egui::Frame::new().fill(theme::hex(0x2a3a4a)).inner_margin(egui::Margin::symmetric(10, 5))).show(ui, |ui| {
-                    self.sketch_bar(ui);
+                // Always there while a sketch is open, so the drawing doesn't jump as tools change.
+                egui::Panel::top("sketchstrip").exact_size(32.0).frame(egui::Frame::new().fill(theme::PANEL_HI).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
+                    self.sketch_strip(ui);
                 });
             }
         }
-        if !matches!(self.tool, Tool::Select | Tool::Pan | Tool::Points) {
+        if self.sketch_edit.is_none() && !matches!(self.tool, Tool::Select | Tool::Pan | Tool::Points) {
             egui::Panel::top("toolopts").frame(egui::Frame::new().fill(theme::PANEL_HI).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
                 self.tool_options_ui(ui);
             });

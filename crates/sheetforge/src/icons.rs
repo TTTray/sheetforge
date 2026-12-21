@@ -395,13 +395,16 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
         Icon::Dashed => {
             p.extend(Shape::dashed_line(&[at(0.0, 0.9), at(1.0, 0.1)], s, 4.0, 3.0));
         }
+        // A level / plumb line between two dots: still readable at symbol size.
         Icon::ConHorizontal => {
-            p.line_segment([at(0.0, 0.5), at(1.0, 0.5)], Stroke::new(2.2, c));
-            p.text(at(0.5, 0.2), egui::Align2::CENTER_CENTER, "H", egui::FontId::proportional(9.0), c);
+            p.line_segment([at(0.08, 0.5), at(0.92, 0.5)], Stroke::new(1.8, c));
+            p.circle_filled(at(0.08, 0.5), w * 0.13, c);
+            p.circle_filled(at(0.92, 0.5), w * 0.13, c);
         }
         Icon::ConVertical => {
-            p.line_segment([at(0.5, 0.0), at(0.5, 1.0)], Stroke::new(2.2, c));
-            p.text(at(0.85, 0.5), egui::Align2::CENTER_CENTER, "V", egui::FontId::proportional(9.0), c);
+            p.line_segment([at(0.5, 0.08), at(0.5, 0.92)], Stroke::new(1.8, c));
+            p.circle_filled(at(0.5, 0.08), w * 0.13, c);
+            p.circle_filled(at(0.5, 0.92), w * 0.13, c);
         }
         Icon::ConParallel => {
             p.line_segment([at(0.05, 0.75), at(0.6, 0.05)], s);

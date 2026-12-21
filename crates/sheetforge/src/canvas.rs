@@ -56,6 +56,33 @@ impl View {
     }
 }
 
+/// How a rectangle is drawn.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RectBy {
+    #[default]
+    Corners,
+    Centre,
+    /// One side's two ends, then how deep: at any angle.
+    Side,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CircleBy {
+    #[default]
+    Centre,
+    TwoPoints,
+    ThreePoints,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ArcBy {
+    #[default]
+    ThreePoints,
+    Centre,
+    /// Carries on from the end of a line or arc.
+    Tangent,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
     Select,
@@ -74,12 +101,13 @@ pub enum Tool {
     StartPoint,
     Points,
     Trim,
+    Spline,
 }
 
 impl Tool {
     /// Tools that put geometry into a sketch.
     pub fn sketches(self) -> bool {
-        matches!(self, Tool::Line | Tool::Polyline | Tool::Rect | Tool::Circle | Tool::Arc | Tool::Slot | Tool::Polygon | Tool::Ellipse | Tool::Star)
+        matches!(self, Tool::Line | Tool::Polyline | Tool::Rect | Tool::Circle | Tool::Arc | Tool::Slot | Tool::Polygon | Tool::Ellipse | Tool::Star | Tool::Spline)
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -99,6 +127,7 @@ impl Tool {
             Tool::StartPoint => "Start point",
             Tool::Points => "Nodes",
             Tool::Trim => "Trim",
+            Tool::Spline => "Spline",
         }
     }
     pub fn hint(self) -> &'static str {
@@ -119,6 +148,7 @@ impl Tool {
             Tool::StartPoint => "Click on a shape's edge to start (pierce) its cut there · right-click a shape to clear",
             Tool::Points => "Click a shape to see its nodes · drag to move · round handles bend · right-click for more",
             Tool::Trim => "Click the piece of a line/arc to remove — it's cut back to where other shapes cross it",
+            Tool::Spline => "Click points for the curve to run through · click the first point to close · Enter / double-click / right-click to finish",
         }
     }
 }
@@ -136,6 +166,8 @@ pub enum SnapKind {
     End,
     Mid,
     Center,
+    /// Somewhere along a sketch line.
+    On,
     /// Lined up level or plumb with a recent end/mid/centre point (dotted guide).
     Align,
 }
@@ -163,6 +195,10 @@ pub struct Interaction {
     pub tangent_arc: bool,
     /// Rest gesture: (armed after moving away, time the cursor came back to the chain end).
     pub dwell: (bool, Option<f64>),
+    /// A tangent arc from a plain shape's end: which way that end runs.
+    pub start_dir: Option<V2>,
+    /// Sizes typed for earlier clicks of the shape being drawn.
+    pub typed: Vec<Option<f64>>,
     /// The new piece should be tangent to this curve.
     pub pending_tangent: Option<usize>,
     /// Working inside this group: clicks pick single shapes in it instead of the whole group.
@@ -452,9 +488,10 @@ impl App {
 
         // Snapping for drawing tools.
         let drawing = !matches!(self.tool, Tool::Select | Tool::Pan) && (!self.node_mode() || self.nodes.dragging());
+        let sketch_drag = matches!(self.node.drag, Some(crate::sketch_ui::NodeRef::Pt(_)));
         self.ix.snap = None;
         if let Some(p) = pointer.filter(|_| hovering && !panning)
-            && (drawing || self.ix.drag_move.is_some()) {
+            && (drawing || sketch_drag || self.ix.drag_move.is_some()) {
                 self.ix.snap = self.find_snap(p);
                 self.align(p);
             }
@@ -541,11 +578,14 @@ impl App {
             self.draw_node_edit(&painter);
         }
         if self.sketch_edit.is_some() {
+            if self.node.drag.is_none() {
+                self.sketch_state();
+            }
             self.draw_nodes(&painter);
             self.dim_editor(ui);
         }
         self.draw_preview(&painter, snapped);
-        if let Some(start) = self.ix.box_start
+        if let Some(start) = self.ix.box_start.or(self.node.box_from)
             && let Some(p) = pointer
         {
             let r = Rect::from_two_pos(start, p);
@@ -585,6 +625,10 @@ impl App {
                 SnapKind::Grid => {
                     painter.circle_filled(s, 2.5, theme::WARN);
                 }
+                SnapKind::On => {
+                    painter.line_segment([s - vec2(5.0, 5.0), s + vec2(5.0, 5.0)], st);
+                    painter.line_segment([s - vec2(5.0, -5.0), s + vec2(5.0, -5.0)], st);
+                }
                 SnapKind::Align => {
                     // Dotted guides back to the point(s) it lines up with.
                     for r in &self.ix.align_refs {
@@ -616,7 +660,9 @@ impl App {
                 theme::TEXT_DIM,
             );
         }
-        // Hint line.
+        // Hint line (a sketch says it in the strip above).
+        if self.sketch_edit.is_none() {
+        let hint = self.tool_hint();
         painter.text(
             rect.left_top() + vec2(10.0, 8.0),
             egui::Align2::LEFT_TOP,
@@ -624,11 +670,12 @@ impl App {
                 Tool::Select if self.ix.touch && self.ix.touch_box => "Drag a box to select · tap a shape to pick it · pinch to zoom",
                 Tool::Select if self.ix.touch => "Tap to pick · drag a picked shape to move it · drag empty space to pan · pinch to zoom · hold for more",
                 Tool::Pan if self.ix.touch => "Drag to pan · pinch to zoom",
-                t => t.hint(),
+                _ => &hint,
             },
             egui::FontId::proportional(11.5),
             theme::TEXT_DIM,
         );
+        }
         if self.sim.playing {
             ui.ctx().request_repaint_after(crate::app::ANIM_FRAME);
         }
@@ -1182,13 +1229,17 @@ impl App {
                 p.text(v.w2s(cur) + vec2(14.0, -14.0), egui::Align2::LEFT_BOTTOM, label, egui::FontId::proportional(12.0), theme::ACCENT);
             }
         }
+        if let Some(c) = self.preview_raw(cur) {
+            p.add(Shape::line(contour_screen(v, &c, None), st));
+        }
         self.draw_inline(p, cur);
-        if self.tool == Tool::Polyline || self.tool == Tool::Arc {
+        let steps = self.clicks_first() == 2;
+        if steps || matches!(self.tool, Tool::Polyline | Tool::Spline) {
             let mut pts: Vec<Pos2> = self.ix.pts.iter().map(|p| v.w2s(*p)).collect();
             if self.tool == Tool::Polyline {
                 pts.push(v.w2s(cur));
                 p.add(Shape::line(pts.clone(), st));
-            } else if self.ix.pts.len() == 1 {
+            } else if steps && self.ix.pts.len() == 1 && self.tool != Tool::Rect {
                 p.add(Shape::dashed_line(&[pts[0], v.w2s(cur)], Stroke::new(1.0, theme::ACCENT), 4.0, 3.0));
             }
             for q in pts {
@@ -1197,8 +1248,64 @@ impl App {
         }
     }
 
+    /// Clicks a tool takes before the one that finishes the shape.
+    fn clicks_first(&self) -> usize {
+        let o = &self.tool_opts;
+        match self.tool {
+            Tool::Rect if o.rect_by == RectBy::Side => 2,
+            Tool::Circle if o.circle_by == CircleBy::ThreePoints => 2,
+            Tool::Arc if o.arc_by != ArcBy::Tangent => 2,
+            _ => 1,
+        }
+    }
+
+    /// The second point of a line, side or slot: at the cursor unless a length or angle was typed.
+    fn typed_end(&self, a: V2, cur: V2) -> V2 {
+        let iv = self.inline_values();
+        let d = cur - a;
+        let dir = match iv[1] {
+            Some(deg) => V2::from_angle(deg.to_radians()),
+            None if d.len() > 1e-9 => d.norm(),
+            None => v2(1.0, 0.0),
+        };
+        let exact = self.tool_opts.exact_a;
+        match iv[0].or((self.tool == Tool::Line && exact > 0.0).then_some(exact)) {
+            Some(l) => a + dir * l,
+            None if iv[1].is_some() => a + dir * d.dot(dir).max(0.0),
+            None => cur,
+        }
+    }
+
+    /// Shapes that aren't one of the plain primitives: a rectangle at an angle, a spline.
+    pub fn preview_raw(&self, cur: V2) -> Option<Contour> {
+        let pts = &self.ix.pts;
+        match self.tool {
+            Tool::Rect if self.tool_opts.rect_by == RectBy::Side && pts.len() == 2 => {
+                let (a, b) = (pts[0], pts[1]);
+                let m = match self.inline_values()[0] {
+                    Some(h) => {
+                        let n = (b - a).norm().perp();
+                        a + n * if n.dot(cur - a) < 0.0 { -h } else { h }
+                    }
+                    None => cur,
+                };
+                sheetforge_core::sketch_ops::rect_from_side(a, b, m)
+            }
+            Tool::Spline if !pts.is_empty() => {
+                let mut p = pts.clone();
+                let closing = p.len() >= 3 && p[0].dist(cur) * self.view.scale < 8.0;
+                if !closing && p.last().is_some_and(|l| l.dist(cur) > 1e-6) {
+                    p.push(cur);
+                }
+                (p.len() >= 2).then(|| sheetforge_core::sketch_ops::smooth_through(&p, closing))
+            }
+            _ => None,
+        }
+    }
+
     /// The primitive the current tool would create with the given cursor position.
     pub fn preview_prim(&self, cur: V2) -> Option<Prim> {
+        use sheetforge_core::sketch_ops::arc_through;
         let pts = &self.ix.pts;
         let a = *pts.first()?;
         let o = &self.tool_opts;
@@ -1208,77 +1315,138 @@ impl App {
                 let t = self.chain_dir()?;
                 tangent_arc(a, t, cur).unwrap_or(Prim::Line { a, b: cur })
             }
-            Tool::Line => {
-                let iv = self.inline_values();
-                let d = cur - a;
-                let dir = match iv[1] {
-                    Some(deg) => V2::from_angle(deg.to_radians()),
-                    None if d.len() > 1e-9 => d.norm(),
-                    None => v2(1.0, 0.0),
-                };
-                let len = iv[0].or((o.exact_a > 0.0).then_some(o.exact_a));
-                let b = match len {
-                    Some(l) => a + dir * l,
-                    None if iv[1].is_some() => a + dir * d.dot(dir).max(0.0),
-                    None => cur,
-                };
-                Prim::Line { a, b }
+            Tool::Line => Prim::Line { a, b: self.typed_end(a, cur) },
+            Tool::Rect if o.rect_by == RectBy::Side => {
+                if pts.len() > 1 {
+                    return None;
+                }
+                Prim::Line { a, b: self.typed_end(a, cur) }
             }
             Tool::Rect => {
                 let iv = self.inline_values();
+                let half = if o.rect_by == RectBy::Centre { 0.5 } else { 1.0 };
                 let mut b = cur;
                 let (w, h) = (iv[0].unwrap_or(o.exact_a), iv[1].unwrap_or(o.exact_b));
                 if w > 0.0 {
-                    b.x = a.x + w * if cur.x < a.x { -1.0 } else { 1.0 };
+                    b.x = a.x + w * half * if cur.x < a.x { -1.0 } else { 1.0 };
                 }
                 if h > 0.0 {
-                    b.y = a.y + h * if cur.y < a.y { -1.0 } else { 1.0 };
+                    b.y = a.y + h * half * if cur.y < a.y { -1.0 } else { 1.0 };
                 }
-                if o.from_center {
-                    let d = b - a;
-                    Prim::Rect { a: a - d, b: a + d, radius: o.corner_radius }
+                // Corner rounding is a Draw setting; in a sketch it's the Fillet tool's job.
+                let radius = if self.sketch_edit.is_some() { 0.0 } else { o.corner_radius };
+                if o.rect_by == RectBy::Centre {
+                    let d = v2((b.x - a.x).abs(), (b.y - a.y).abs());
+                    Prim::Rect { a: a - d, b: a + d, radius }
                 } else {
-                    Prim::Rect { a: a.min(b), b: a.max(b), radius: o.corner_radius }
+                    Prim::Rect { a: a.min(b), b: a.max(b), radius }
                 }
             }
             Tool::Circle => {
-                let r = match self.inline_values()[0] {
-                    Some(dia) => dia / 2.0,
-                    None if o.exact_a > 0.0 => o.exact_a / 2.0,
-                    None => a.dist(cur),
+                let dia = self.inline_values()[0].or((o.exact_a > 0.0).then_some(o.exact_a));
+                let (c, r) = match o.circle_by {
+                    CircleBy::Centre => (a, dia.map_or(a.dist(cur), |d| d / 2.0)),
+                    CircleBy::TwoPoints => {
+                        let d = cur - a;
+                        let d = if d.len() > 1e-9 { d.norm() * dia.unwrap_or(d.len()) } else { d };
+                        (a + d * 0.5, d.len() / 2.0)
+                    }
+                    CircleBy::ThreePoints => {
+                        let (c, r, _, _) = arc_through(a, *pts.get(1)?, cur)?;
+                        (c, r)
+                    }
                 };
+                if !(1e-6..1e7).contains(&r) {
+                    return None;
+                }
+                Prim::Circle { c, r }
+            }
+            Tool::Polygon => {
+                let r = self.inline_values()[0].unwrap_or(if o.exact_a > 0.0 { o.exact_a } else { a.dist(cur) });
                 if r < 1e-6 {
                     return None;
                 }
-                Prim::Circle { c: a, r }
-            }
-            Tool::Polygon => {
-                let r = if o.exact_a > 0.0 { o.exact_a } else { a.dist(cur) };
                 Prim::Polygon { c: a, r, sides: o.sides, rot: (cur - a).angle() }
             }
             Tool::Star => {
                 let r = if o.exact_a > 0.0 { o.exact_a } else { a.dist(cur) };
                 Prim::Star { c: a, r_out: r, r_in: r * o.star_ratio, points: o.star_points, rot: (cur - a).angle() }
             }
-            Tool::Slot => Prim::Slot { a, b: cur, r: o.slot_width / 2.0 },
+            Tool::Slot => {
+                let b = self.typed_end(a, cur);
+                if a.dist(b) < 1e-6 {
+                    return None;
+                }
+                Prim::Slot { a, b, r: o.slot_width / 2.0 }
+            }
             Tool::Ellipse => {
                 let d = cur - a;
                 Prim::Ellipse { c: a, rx: d.x.abs().max(1e-3), ry: d.y.abs().max(1e-3), rot: 0.0 }
             }
-            Tool::Arc => {
-                if pts.len() < 2 {
-                    return None;
+            Tool::Arc => match o.arc_by {
+                ArcBy::Tangent => tangent_arc(a, self.chain_dir()?, cur)?,
+                ArcBy::ThreePoints => {
+                    let b = *pts.get(1)?;
+                    let half = a.dist(b) / 2.0;
+                    let m = (a + b) * 0.5;
+                    let n = (b - a).norm().perp();
+                    let side = if n.dot(cur - m) < 0.0 { -1.0 } else { 1.0 };
+                    let through = match self.inline_values()[0].filter(|r| *r >= half) {
+                        // A typed radius: the pointer still picks the side, and the long way round
+                        // when it's far out.
+                        Some(r) => {
+                            let s = (r * r - half * half).max(0.0).sqrt();
+                            m + n * (side * if n.dot(cur - m).abs() > half { r + s } else { r - s })
+                        }
+                        None => cur,
+                    };
+                    let (c, r, start, sweep) = arc_through(a, b, through).filter(|x| x.1 < 1e6)?;
+                    Prim::Arc { c, r, start, sweep }
                 }
-                let r = a.dist(pts[1]);
-                let start = (pts[1] - a).angle();
-                let mut sweep = (cur - a).angle() - start;
-                while sweep <= 0.0 {
-                    sweep += 2.0 * PI;
+                ArcBy::Centre => {
+                    let b = *pts.get(1)?;
+                    let start = (b - a).angle();
+                    let mut sweep = (cur - a).angle() - start;
+                    while sweep <= 0.0 {
+                        sweep += 2.0 * PI;
+                    }
+                    Prim::Arc { c: a, r: a.dist(b), start, sweep }
                 }
-                Prim::Arc { c: a, r, start, sweep }
-            }
+            },
             _ => return None,
         })
+    }
+
+    /// What to do next with the current drawing tool.
+    pub fn tool_hint(&self) -> String {
+        let o = &self.tool_opts;
+        let n = self.ix.pts.len();
+        let pick = |steps: [&str; 3]| steps[n.min(2)].to_string();
+        match self.tool {
+            Tool::Line if self.sketch_edit.is_some() => match n {
+                0 => "Click where the line starts".into(),
+                _ if self.ix.tangent_arc => "Tangent arc: click where it ends · A for a straight line".into(),
+                _ => "Click the next point · type a length · A for a tangent arc · right-click or Esc ends".into(),
+            },
+            Tool::Arc => match o.arc_by {
+                ArcBy::ThreePoints => pick(["Click where the arc starts", "Click where it ends", "Click a point it passes through, or type the radius"]),
+                ArcBy::Centre => pick(["Click the arc's centre", "Click where it starts", "Click where it ends (counter-clockwise)"]),
+                ArcBy::Tangent => pick(["Click the end of a line or arc to carry on from", "Click where the arc ends", ""]),
+            },
+            Tool::Circle => match o.circle_by {
+                CircleBy::Centre => pick(["Click the centre", "Click for the size, or type the diameter and press Enter", ""]),
+                CircleBy::TwoPoints => pick(["Click one side of the circle", "Click straight across, or type the diameter", ""]),
+                CircleBy::ThreePoints => pick(["Click a first point on the circle", "Click a second point", "Click a third point"]),
+            },
+            Tool::Rect => match o.rect_by {
+                RectBy::Corners => pick(["Click a corner", "Click the opposite corner, or type width, Tab, height, Enter", ""]),
+                RectBy::Centre => pick(["Click the middle", "Click a corner, or type width, Tab, height, Enter", ""]),
+                RectBy::Side => pick(["Click one end of a side", "Click its other end, or type the length", "Click how deep it goes, or type it"]),
+            },
+            Tool::Slot => pick(["Click the centre of one end", "Click the centre of the other end, or type the length", ""]),
+            Tool::Polygon => pick(["Click the middle", "Click a corner, or type the radius", ""]),
+            t => t.hint().into(),
+        }
     }
 
     fn constrain(&self, a: V2, b: V2) -> V2 {
@@ -1352,7 +1520,7 @@ impl App {
                 if self.ix.drag_move.is_some() && self.sel.contains(&e.id) {
                     continue;
                 }
-                if !e.bbox().expand(tol).contains(w) {
+                if self.sketch_edit == Some(e.id) || !e.bbox().expand(tol).contains(w) {
                     continue;
                 }
                 for (ci, c) in e.contours.iter().enumerate() {
@@ -1383,6 +1551,40 @@ impl App {
             for p in &self.ix.pts {
                 consider(*p, SnapKind::End, &mut best);
             }
+            // The open sketch: its points, middles, and anywhere along its lines.
+            let mut along: Option<(V2, f64)> = None;
+            if let Some(s) = self.open_sketch() {
+                let held = match self.node.drag {
+                    Some(crate::sketch_ui::NodeRef::Pt(p)) => Some(p),
+                    _ => None,
+                };
+                for (i, p) in s.points.iter().enumerate() {
+                    if held != Some(i) {
+                        consider(p.p, SnapKind::End, &mut best);
+                    }
+                }
+                for (ci, c) in s.curves.iter().enumerate() {
+                    if held.is_some_and(|h| c.points().contains(&h)) {
+                        continue;
+                    }
+                    for (n, g) in s.curve_segs(ci).iter().enumerate() {
+                        if !matches!(c, Curve::Circle { .. }) {
+                            consider(g.at(0.5), SnapKind::Mid, &mut best);
+                        } else if n == 0 {
+                            // Round a circle: right, top, left, bottom.
+                            for k in 0..4 {
+                                if let Seg::Arc { c, r, .. } = *g {
+                                    consider(c + V2::from_angle(k as f64 * PI / 2.0) * r, SnapKind::On, &mut best);
+                                }
+                            }
+                        }
+                        let (t, d) = g.closest(w);
+                        if d <= tol * 0.7 && along.is_none_or(|a| d < a.1) {
+                            along = Some((g.at(t), d));
+                        }
+                    }
+                }
+            }
             // Sheet corners, edge midpoints and centre.
             let (sw, sh) = (self.doc.sheet.w, self.doc.sheet.h);
             for (x, y, k) in (0..self.doc.sheet_count.max(1)).flat_map(|n| {
@@ -1403,6 +1605,9 @@ impl App {
             }
             if let Some((p, k, _)) = best {
                 return Some((p, k));
+            }
+            if let Some((p, _)) = along {
+                return Some((p, SnapKind::On));
             }
         }
         if self.snap_grid {
@@ -1801,11 +2006,13 @@ impl App {
                     self.ix.measure = Some((a, cur_c));
                 }
             }
-            Tool::Polyline => {
+            Tool::Polyline | Tool::Spline => {
+                let shape = |pts: &[V2], closed: bool, t: Tool| if t == Tool::Spline { sheetforge_core::sketch_ops::smooth_through(pts, closed) } else { Contour::polyline(pts, closed) };
+                let tool = self.tool;
                 if clicked {
                     if self.ix.pts.len() >= 3 && self.ix.pts[0].dist(cur) * self.view.scale < 8.0 {
                         let pts = std::mem::take(&mut self.ix.pts);
-                        self.add_shape(vec![Contour::polyline(&pts, true)], None);
+                        self.add_shape(vec![shape(&pts, true, tool)], None);
                     } else if !dbl {
                         let p = if let Some(last) = self.ix.pts.last() { self.constrain_from(*last, cur) } else { cur };
                         if self.ix.pts.last().is_none_or(|l| !l.near(p, 1e-9)) {
@@ -1815,7 +2022,7 @@ impl App {
                 }
                 if (dbl || right || finish_keys) && self.ix.pts.len() >= 2 {
                     let pts = std::mem::take(&mut self.ix.pts);
-                    self.add_shape(vec![Contour::polyline(&pts, false)], None);
+                    self.add_shape(vec![shape(&pts, false, tool)], None);
                 }
             }
             Tool::Text => {
@@ -1832,25 +2039,20 @@ impl App {
                     }
                 }
             }
-            Tool::Arc => {
-                if clicked {
-                    if self.ix.pts.len() < 2 {
-                        self.ix.pts.push(cur);
-                    } else if let Some(prim) = self.preview_prim(cur) {
-                        let cs = prim.build(None);
-                        self.add_shape(cs, Some(prim));
-                    }
-                }
-            }
             _ => {
                 if clicked {
                     if self.ix.pts.is_empty() {
+                        if self.tool == Tool::Arc && self.tool_opts.arc_by == ArcBy::Tangent && !self.start_tangent(cur) {
+                            self.status("Tangent arc: start on the end of a line or arc".into());
+                            return;
+                        }
                         self.ix.pts.push(cur);
                         // With exact sizes set, one click places the shape.
                         let o = &self.tool_opts;
                         let one_click = match self.tool {
-                            Tool::Circle | Tool::Polygon | Tool::Star => o.exact_a > 0.0,
-                            Tool::Rect => o.exact_a > 0.0 && o.exact_b > 0.0,
+                            Tool::Circle => o.exact_a > 0.0 && o.circle_by == CircleBy::Centre,
+                            Tool::Polygon | Tool::Star => o.exact_a > 0.0,
+                            Tool::Rect => o.exact_a > 0.0 && o.exact_b > 0.0 && o.rect_by != RectBy::Side,
                             _ => false,
                         };
                         if one_click
@@ -1858,13 +2060,13 @@ impl App {
                         {
                             self.place_prim(prim);
                         }
-                    } else if let Some(prim) = self.preview_prim(cur) {
-                        self.place_prim(prim);
+                    } else {
+                        self.commit(cur);
                     }
                 }
             }
         }
-        if right && self.tool != Tool::Polyline {
+        if right && !matches!(self.tool, Tool::Polyline | Tool::Spline) {
             self.ix.pts.clear();
             self.end_chain();
         }
@@ -1947,31 +2149,88 @@ impl App {
         a + V2::from_angle(ang) * d.len()
     }
 
-    /// The value boxes the current tool shows once its first point is down.
-    pub fn inline_fields(&self) -> &'static [&'static str] {
-        if self.ix.pts.len() != 1 {
-            return &[];
+    /// Take the next point of the shape being drawn, or finish it.
+    fn commit(&mut self, cur: V2) {
+        let (n, need) = (self.ix.pts.len(), self.clicks_first());
+        if n < need {
+            let a = self.ix.pts[0];
+            let cur = self.constrain(a, cur);
+            let q = if self.tool == Tool::Rect { self.typed_end(a, cur) } else { cur };
+            if q.near(a, 1e-6) {
+                return;
+            }
+            // An arc round a centre: the typed radius sets where it starts.
+            let radius = self.inline_values()[0].filter(|_| self.tool == Tool::Arc);
+            let q = radius.map_or(q, |r| a + (q - a).norm() * r);
+            self.ix.typed.push(self.inline_values()[0]);
+            self.ix.pts.push(q);
+            self.ix.inline = Default::default();
+            self.ix.inline_focus = 0;
+        } else if let Some(c) = self.preview_raw(cur) {
+            let depth = self.inline_values()[0];
+            self.ix.pending_dims = Some((self.tool, [self.ix.typed.first().copied().flatten(), depth]));
+            self.add_shape(vec![c], None);
+            self.ix.pending_dims = None;
+            self.ix.inline = Default::default();
+            self.ix.inline_focus = 0;
+            self.end_chain();
+        } else if let Some(prim) = self.preview_prim(cur) {
+            self.place_prim(prim);
         }
-        match self.tool {
-            Tool::Line if self.ix.tangent_arc => &[],
-            Tool::Line => &["Length", "Angle °"],
-            Tool::Rect => &["Width", "Height"],
-            Tool::Circle => &["Ø"],
+    }
+
+    /// Start a tangent arc at `at`: find the line or arc that ends there.
+    fn start_tangent(&mut self, at: V2) -> bool {
+        if let Some(s) = self.open_sketch() {
+            let hit = (0..s.curves.len()).rev().find(|&c| match s.curves[c] {
+                Curve::Line { a, b } | Curve::Arc { a, b, .. } => s.points[a].p.near(at, 1e-6) || s.points[b].p.near(at, 1e-6),
+                Curve::Circle { .. } => false,
+            });
+            self.ix.chain_last = hit;
+            return hit.is_some();
+        }
+        let dir = self.doc.entities.iter().flat_map(|e| &e.contours).filter(|c| !c.closed && c.verts.len() >= 2).find_map(|c| {
+            let last = c.verts.len() - 1;
+            if c.verts[0].p.near(at, 1e-6) {
+                Some(-c.seg(0).tangent(0.0).norm())
+            } else if c.verts[last].p.near(at, 1e-6) {
+                Some(c.seg(last - 1).tangent(1.0).norm())
+            } else {
+                None
+            }
+        });
+        self.ix.start_dir = dir;
+        dir.is_some()
+    }
+
+    /// The value boxes the current tool shows for its next point.
+    pub fn inline_fields(&self) -> &'static [&'static str] {
+        let o = &self.tool_opts;
+        match (self.tool, self.ix.pts.len()) {
+            (Tool::Line, 1) if self.ix.tangent_arc => &[],
+            (Tool::Line | Tool::Slot, 1) => &["Length", "Angle °"],
+            (Tool::Rect, 1) if o.rect_by == RectBy::Side => &["Length", "Angle °"],
+            (Tool::Rect, 1) => &["Width", "Height"],
+            (Tool::Rect, 2) => &["Depth"],
+            (Tool::Circle, 1) if o.circle_by != CircleBy::ThreePoints => &["Ø"],
+            (Tool::Polygon, 1) => &["Radius"],
+            (Tool::Arc, 1) if o.arc_by == ArcBy::Centre => &["Radius"],
+            (Tool::Arc, 2) if o.arc_by == ArcBy::ThreePoints => &["Radius"],
             _ => &[],
         }
     }
 
-    /// Typed values (mm; the line's angle in degrees). None = follow the cursor.
+    /// Typed values (mm; angles in degrees). None = follow the cursor.
     pub fn inline_values(&self) -> [Option<f64>; 2] {
-        let n = self.inline_fields().len();
+        let fields = self.inline_fields();
         let u = self.doc.units;
         let mut out = [None, None];
-        for (i, slot) in out.iter_mut().enumerate().take(n.min(2)) {
+        for (i, slot) in out.iter_mut().enumerate().take(fields.len().min(2)) {
             let t = self.ix.inline[i].trim();
             if t.is_empty() {
                 continue;
             }
-            *slot = if self.tool == Tool::Line && i == 1 {
+            *slot = if fields[i].starts_with("Angle") {
                 t.trim_end_matches('°').trim().parse::<f64>().ok()
             } else {
                 sheetforge_core::sketch::parse_length(t, u.scale()).filter(|v| *v > 1e-9)
@@ -1990,7 +2249,7 @@ impl App {
             Prim::Arc { c, r, start, sweep } if tool == Tool::Line => Some(c + V2::from_angle(start + sweep) * r),
             _ => None,
         };
-        if tool == Tool::Line && self.sketch_edit.is_some() && self.ix.pts.len() == 1 {
+        if matches!(tool, Tool::Line | Tool::Arc) && self.sketch_edit.is_some() && self.ix.pts.len() == 1 {
             // Joined to the previous piece: an arc is tangent to it.
             self.ix.pending_tangent = if matches!(prim, Prim::Arc { .. }) { self.ix.chain_last } else { None };
         }
@@ -2024,10 +2283,15 @@ impl App {
         self.ix.tangent_arc = false;
         self.ix.dwell = (false, None);
         self.ix.pending_tangent = None;
+        self.ix.start_dir = None;
+        self.ix.typed.clear();
     }
 
     /// Direction of travel at the end of the line chain (for a tangent arc).
     pub fn chain_dir(&self) -> Option<V2> {
+        if self.ix.start_dir.is_some() {
+            return self.ix.start_dir;
+        }
         let id = self.sketch_edit?;
         let s = self.sketch_of(id)?;
         let ci = self.ix.chain_last?;
@@ -2110,10 +2374,8 @@ impl App {
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, Event::Text(_) | Event::Key { .. })));
         }
         if place {
-            let cur = self.ix.cursor;
-            if let Some(prim) = self.preview_prim(cur) {
-                self.place_prim(prim);
-            }
+            let cur = self.ix.snap.map_or(self.ix.cursor, |s| s.0);
+            self.commit(cur);
         }
         used
     }
@@ -2130,7 +2392,13 @@ impl App {
             Some(Prim::Line { a, b }) => [u.fmt(a.dist(b)), format!("{:.1}", (b - a).angle().to_degrees())],
             Some(Prim::Rect { a, b, .. }) => [u.fmt((b.x - a.x).abs()), u.fmt((b.y - a.y).abs())],
             Some(Prim::Circle { r, .. }) => [u.fmt(r * 2.0), String::new()],
-            _ => [String::new(), String::new()],
+            Some(Prim::Slot { a, b, .. }) => [u.fmt(a.dist(b)), format!("{:.1}", (b - a).angle().to_degrees())],
+            Some(Prim::Polygon { r, .. } | Prim::Arc { r, .. }) => [u.fmt(r), String::new()],
+            _ => match self.ix.pts[..] {
+                [a] => [u.fmt(a.dist(cur)), String::new()],
+                [a, b] => [u.fmt((b - a).norm().cross(cur - a).abs()), String::new()],
+                _ => Default::default(),
+            },
         };
         // Below the cursor's coordinate readout.
         let mut pos = self.view.w2s(cur) + vec2(16.0, 36.0);
