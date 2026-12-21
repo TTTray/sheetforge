@@ -1601,8 +1601,8 @@ impl Ctx<'_> {
             } else {
                 self.choose_start(&mut path, *cursor);
             }
-            if item.hint.is_none() && kind == CutKind::Hole && !centre_ok && op.lead_in.kind != LeadKind::None {
-                self.fit_hole_start(&mut path, item, *cursor);
+            if item.hint.is_none() && kind != CutKind::Open && !centre_ok && op.lead_in.kind != LeadKind::None {
+                self.fit_start(&mut path, item, *cursor, kind);
             }
             let cut = self.build_closed(item.entity, kind, path, item, &treat, centre_ok);
             let small_enough = op.tab_max_size <= 0.0 || item.bbox.w().max(item.bbox.h()) <= op.tab_max_size;
@@ -1749,14 +1749,22 @@ impl Ctx<'_> {
 
     /// Inside narrow holes (letter strokes, slots) the lead-in must not pierce near the edge:
     /// move the start to where a full-length lead fits, preferring spots near the cursor.
-    fn fit_hole_start(&self, path: &mut Contour, item: &Item, cursor: V2) {
+    /// Move the start to where the lead-in fits (full length if anywhere, else shorter): a hole's
+    /// pierce inside the hole, an outline's out in the scrap, either way clear of its own walls.
+    /// Without this an outline starts nearest the last cut, which can be deep in a narrow tear.
+    fn fit_start(&self, path: &mut Contour, item: &Item, cursor: V2, kind: CutKind) {
         let lead = self.op.lead_in;
         let min_clear = self.op.tool.kerf.max(lead.length * 0.5);
+        let kerf = self.op.tool.kerf.max(0.1);
         let fits = |p: &Contour, len: f64| -> bool {
             let s = p.start();
             let t = p.seg(0).tangent(0.0);
             let (pierce, m) = lead_in_geom(lead.kind, len, lead.angle, s, t, self.side());
-            point_in_poly(&item.poly, pierce) && p.distance(pierce) >= min_clear.min(len * 0.9) && self.lead_clear(&m.seg(pierce), CutKind::Hole, item)
+            let side_ok = match kind {
+                CutKind::Hole => point_in_poly(&item.poly, pierce),
+                _ => !point_in_poly(&item.poly, pierce) && !self.inside_other(item, pierce) && !self.near_other(item, pierce, kerf, kind),
+            };
+            side_ok && p.distance(pierce) >= min_clear.min(len * 0.9) && self.lead_clear(&m.seg(pierce), kind, item)
         };
         if fits(path, lead.length) {
             return;
@@ -1824,7 +1832,7 @@ impl Ctx<'_> {
                 let ok = lead_clear
                     && match kind {
                         CutKind::Hole => point_in_poly(&item.poly, p) && !self.on_child(item, p) && path.distance(p) > len * 0.3 && !self.near_other(item, p, kerf, kind),
-                        CutKind::Outer => !point_in_poly(&item.poly, p) && !self.inside_other(item, p) && !self.near_other(item, p, kerf, kind),
+                        CutKind::Outer => !point_in_poly(&item.poly, p) && path.distance(p) > len * 0.3 && !self.inside_other(item, p) && !self.near_other(item, p, kerf, kind),
                         CutKind::Open => true,
                     };
                 if ok {
@@ -2312,6 +2320,37 @@ mod tests {
         assert!(tp.cuts.iter().all(|c| c.entity != speck));
         let a = tp.adjusted.iter().find(|a| a.entity == speck).expect("the speck is reported");
         assert_eq!(a.kind, AdjustKind::Skipped);
+    }
+
+    #[test]
+    fn outline_never_starts_deep_in_a_narrow_tear() {
+        // A tattered flag: a tear a bit wider than the kerf runs into the part, and the cut before
+        // the outline (a hole) ends right by the bottom of the tear. The outline used to start
+        // there, piercing in the tight slot with its lead squashed to a stub.
+        let mut d = Document::default();
+        let l = d.default_layer();
+        let op = Operation::default();
+        let k = op.tool.kerf;
+        let w = k * 1.25; // half the tear's width: the tear is 2.5 × kerf
+        let pts = [
+            V2 { x: 0.0, y: 0.0 },
+            V2 { x: 100.0, y: 0.0 },
+            V2 { x: 100.0, y: 100.0 },
+            V2 { x: 50.0 + w, y: 100.0 },
+            V2 { x: 50.0 + w, y: 70.0 },
+            V2 { x: 50.0 - w, y: 70.0 },
+            V2 { x: 50.0 - w, y: 100.0 },
+            V2 { x: 0.0, y: 100.0 },
+        ];
+        d.add_entity(l, vec![Contour::polyline(&pts, true)], None);
+        d.add_entity(l, vec![Contour::circle(V2 { x: 50.0, y: 60.0 }, 5.0)], None);
+        d.operations.push(op.clone());
+        let tp = generate(&d);
+        let outer = tp.cuts.iter().find(|c| c.kind == CutKind::Outer).expect("outline cut");
+        let p = outer.pierce;
+        assert!(p.x < 0.0 || p.x > 100.0 || p.y < 0.0 || p.y > 100.0, "outline pierce in the scrap, not down the tear: {p:?}");
+        let start = outer.moves[outer.profile_start - 1].to();
+        assert!(p.dist(start) > op.lead_in.length * 0.5, "a real lead, not a stub: {p:?} → {start:?}");
     }
 
     #[test]
