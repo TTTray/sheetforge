@@ -91,8 +91,7 @@ impl Sketch {
                 } else {
                     self.constraints.extend(add);
                 }
-                // Tangent to what follows the far end belongs to the new half.
-                self.move_tangents(ci, new, b);
+                self.hand_over(ci, new, b);
                 self.keep_construction(ci, &[new]);
                 Ok(m)
             }
@@ -105,7 +104,7 @@ impl Sketch {
                 self.curves[ci] = Curve::Arc { c, a, b: m };
                 self.curves.push(Curve::Arc { c, a: m, b });
                 let new = self.curves.len() - 1;
-                self.move_tangents(ci, new, b);
+                self.hand_over(ci, new, b);
                 self.keep_construction(ci, &[new]);
                 Ok(m)
             }
@@ -129,15 +128,21 @@ impl Sketch {
         }
     }
 
-    /// Tangencies of `from` that happen at point `at` now belong to `to`.
-    fn move_tangents(&mut self, from: usize, to: usize, at: usize) {
+    /// `from` was split and its end at point `at` now belongs to `to`: tangencies and angles with
+    /// whatever meets it there go along, and so do points lying on that part.
+    fn hand_over(&mut self, from: usize, to: usize, at: usize) {
         let ends: Vec<Option<(usize, usize)>> = (0..self.curves.len()).map(|c| self.ends_of(c)).collect();
+        let nearer: Vec<bool> = self.points.iter().map(|p| self.curve_distance(to, p.p) < self.curve_distance(from, p.p)).collect();
         for k in &mut self.constraints {
-            if let Constraint::Tangent(x, y) = k {
-                let other = if *x == from { *y } else if *y == from { *x } else { continue };
-                if ends[other].is_some_and(|(a, b)| a == at || b == at) {
-                    if *x == from { *x = to } else { *y = to }
+            match k {
+                Constraint::Tangent(x, y) | Constraint::Angle(x, y, _) => {
+                    let other = if *x == from { *y } else if *y == from { *x } else { continue };
+                    if ends[other].is_some_and(|(a, b)| a == at || b == at) {
+                        if *x == from { *x = to } else { *y = to }
+                    }
                 }
+                Constraint::PointOnCurve(p, c) if *c == from && nearer[*p] => *c = to,
+                _ => {}
             }
         }
     }
@@ -489,6 +494,20 @@ mod tests {
     }
 
     #[test]
+    fn break_keeps_angles_at_their_corner() {
+        let mut s = lines(&[(0.0, 0.0, 120.0, 0.0), (120.0, 0.0, 20.0, 80.0), (20.0, 80.0, 0.0, 0.0)]);
+        let v = s.angle_between(0, 1).unwrap();
+        s.constraints.extend([Constraint::Horizontal(0), Constraint::Angle(0, 1, v)]);
+        let was = s.clone();
+        s.break_curve(0, v2(60.0, 0.0)).unwrap();
+        assert!(s.solve(None).converged);
+        for (p, q) in was.points.iter().zip(&s.points) {
+            assert!(p.p.near(q.p, 1e-6), "{:?} {:?}", p.p, q.p);
+        }
+        assert!(s.constraints.contains(&Constraint::Angle(3, 1, v)), "{:?}", s.constraints);
+    }
+
+    #[test]
     fn chain_stops_at_junctions() {
         let s = lines(&[(0.0, 0.0, 10.0, 0.0), (10.0, 0.0, 10.0, 10.0), (10.0, 10.0, 0.0, 10.0), (50.0, 0.0, 60.0, 0.0)]);
         let mut c = s.chain(0);
@@ -535,6 +554,48 @@ mod tests {
         s.append_drawn(&[Contour::polyline(&[v2(40.0, 30.0), v2(0.0, 20.0)], false)], 0.1, 3.0);
         assert!(s.constraints.iter().any(|k| matches!(k, Constraint::PointOnCurve(_, 1))), "{:?}", s.constraints);
         assert_eq!(s.constraints.len(), 2);
+    }
+
+    #[test]
+    fn a_square_from_overlapping_constraints_holds() {
+        let mut s = lines(&[(4.0, 4.0, 140.0, 60.0), (140.0, 60.0, 120.0, 130.0), (120.0, 130.0, 30.0, 110.0), (30.0, 110.0, 4.0, 4.0)]);
+        for k in [Constraint::Horizontal(0), Constraint::Perpendicular(0, 1), Constraint::Parallel(0, 2), Constraint::Equal(1, 3), Constraint::Equal(0, 1), Constraint::Length(0, 254.0)] {
+            s.constraints.push(k);
+            assert!(s.solve(None).converged, "{k:?}");
+        }
+        for c in 0..4 {
+            let l = s.curve_segs(c)[0].length();
+            // Constraints that repeat each other stop the solver about 0.01 mm short.
+            assert!((l - 254.0).abs() < 0.02, "side {c}: {l}");
+        }
+    }
+
+    #[test]
+    fn rounded_corners_stay_alike() {
+        let rect = crate::doc::Prim::Rect { a: v2(0.0, 0.0), b: v2(300.0, 200.0), radius: 25.0 };
+        let mut s = Sketch::from_contours(&rect.build(None));
+        assert_eq!(s.constraints.iter().filter(|k| matches!(k, Constraint::Equal(..))).count(), 3);
+        let st = s.state();
+        assert!(st.converged && st.redundant.is_empty() && st.conflicting.is_empty(), "{st:?}");
+        // Where it sits, its width, its height and one corner radius.
+        assert_eq!(st.dof, 5);
+        let l = s.curves.iter().position(|c| matches!(c, Curve::Line { .. })).unwrap();
+        s.constraints.push(Constraint::Length(l, 320.0));
+        assert!(s.solve(None).converged);
+        let r: Vec<f64> = (0..s.curves.len()).filter_map(|c| s.radius_of(c)).collect();
+        assert!(r.len() == 4 && r.iter().all(|q| (q - r[0]).abs() < 1e-5), "{r:?}");
+    }
+
+    #[test]
+    fn a_long_arc_comes_in_whole() {
+        let big = crate::doc::Prim::Arc { c: v2(0.0, 0.0), r: 10.0, start: 0.0, sweep: 4.0 };
+        let mut s = Sketch::default();
+        s.append_contours(&big.build(None), 1e-6);
+        assert_eq!((s.curves.len(), s.points.len()), (1, 3), "{:?}", s.curves);
+        assert!((s.contours()[0].length() - 40.0).abs() < 1e-6);
+        let mut s = Sketch::default();
+        s.append_contours(&crate::doc::Prim::Circle { c: v2(5.0, 5.0), r: 3.0 }.build(None), 1e-6);
+        assert!(matches!(s.curves[..], [Curve::Circle { .. }]));
     }
 
     #[test]

@@ -58,6 +58,8 @@ pub struct NodeState {
     pub box_from: Option<Pos2>,
     /// Curve drag: where it was grabbed and where its points were.
     pub grab: Option<(V2, Vec<(usize, V2)>)>,
+    /// Open this sketch when the panels are done.
+    pub open_next: Option<Id>,
     /// Where the right-click menu was opened (drawing coordinates).
     pub menu_at: V2,
 }
@@ -258,7 +260,7 @@ impl App {
         let mut placed: Vec<usize> = vec![];
         let placed_ref = &mut placed;
         let tool = self.tool;
-        let centred = self.tool_opts.rect_by == RectBy::Centre;
+        let rect_by = self.tool_opts.rect_by;
         let construction = self.node.draw_construction;
         let slot_w = self.tool_opts.slot_width;
         // Lines drawn within 3° of level/plumb get H/V constraints; typed values become dimensions.
@@ -303,7 +305,11 @@ impl App {
                         s.constraints.push(Constraint::Equal(w[0], w[1]));
                     }
                 }
-                Tool::Rect if centred && new.len() == 4 => s.add_rect_centre(&new),
+                Tool::Rect if rect_by == RectBy::Centre && new.len() == 4 => s.add_rect_centre(&new),
+                Tool::Rect if new.len() == 4 && !s.constraints.iter().any(|k| matches!(k, Constraint::Horizontal(c) | Constraint::Vertical(c) if new.contains(c))) => {
+                    // At an angle: nothing says it's square yet.
+                    s.constraints.extend([Constraint::Perpendicular(new[0], new[1]), Constraint::Parallel(new[0], new[2]), Constraint::Parallel(new[1], new[3])]);
+                }
                 _ => {}
             }
             let Some((tool, v)) = dims else { return };
@@ -319,6 +325,17 @@ impl App {
                     }
                     if let Some(h) = v[1] {
                         s.constraints.push(Constraint::Length(new[1], h));
+                    }
+                }
+                // The centre line, and the circle the corners sit on, were added last.
+                Tool::Slot | Tool::Polygon => {
+                    if let (Some(l), Some(c)) = (v[0], s.curves.len().checked_sub(1).filter(|c| s.construction.contains(c))) {
+                        s.constraints.push(if tool == Tool::Slot { Constraint::Length(c, l) } else { Constraint::Diameter(c, l * 2.0) });
+                    }
+                }
+                Tool::Arc => {
+                    if let (Some(r), Some(&c)) = (v[0], new.first()) {
+                        s.constraints.push(Constraint::Radius(c, r));
                     }
                 }
                 Tool::Circle => {

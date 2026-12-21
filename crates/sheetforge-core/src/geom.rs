@@ -1004,6 +1004,20 @@ pub fn offset(c: &Contour, dist: f64) -> Vec<Contour> {
     p.parallel_offset(dist).iter().map(from_cav).collect()
 }
 
+/// Metal enclosed by these outlines: holes inside them taken off, whichever way each is drawn.
+pub fn net_area(cs: &[&Contour]) -> f64 {
+    let closed: Vec<(&Contour, BBox)> = cs.iter().filter(|c| c.closed && !c.verts.is_empty()).map(|c| (*c, c.bbox())).collect();
+    closed
+        .iter()
+        .enumerate()
+        .map(|(i, (c, bb))| {
+            let q = c.verts[0].p;
+            let inside = closed.iter().enumerate().filter(|(j, (o, ob))| *j != i && ob.contains_box(bb) && o.contains(q)).count();
+            if inside % 2 == 0 { c.area().abs() } else { -c.area().abs() }
+        })
+        .sum()
+}
+
 /// Offset a closed loop outward (away from its interior) regardless of orientation.
 pub fn offset_outward(c: &Contour, dist: f64) -> Vec<Contour> {
     if c.is_ccw() { offset(c, -dist) } else { offset(c, dist) }
@@ -1053,6 +1067,14 @@ fn _assert_traits() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn net_area_ignores_drawing_direction() {
+        let a = Contour::rect(v2(0.0, 0.0), v2(10.0, 10.0));
+        let b = Contour::rect(v2(20.0, 0.0), v2(30.0, 10.0)).reversed();
+        let hole = Contour::rect(v2(2.0, 2.0), v2(4.0, 4.0));
+        assert!((net_area(&[&a, &b, &hole]) - 196.0).abs() < 1e-9);
+    }
 
     #[test]
     fn circle_area_and_bbox() {

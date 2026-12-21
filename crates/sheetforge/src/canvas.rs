@@ -193,6 +193,7 @@ pub struct Interaction {
     /// Line chain in a sketch: the last curve placed, and whether the next piece is a tangent arc.
     pub chain_last: Option<usize>,
     pub tangent_arc: bool,
+    pub chain_len: usize,
     /// Rest gesture: (armed after moving away, time the cursor came back to the chain end).
     pub dwell: (bool, Option<f64>),
     /// A tangent arc from a plain shape's end: which way that end runs.
@@ -391,6 +392,9 @@ fn nice_step(min_world: f64) -> f64 {
 
 impl App {
     pub fn canvas_ui(&mut self, ui: &mut egui::Ui) {
+        if let Some(id) = self.node.open_next.take() {
+            self.enter_sketch(id);
+        }
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = resp.rect;
         if self.view.rect != rect {
@@ -2269,7 +2273,16 @@ impl App {
                 let ci = self.ix.chain_last?;
                 s.curves.get(ci)?.points().into_iter().filter(|&p| !matches!(s.curves[ci], Curve::Arc { c, .. } if c == p)).map(|p| s.points[p].p).min_by(|x, y| x.dist(b).total_cmp(&y.dist(b)))
             });
-            self.ix.pts = vec![solved.unwrap_or(b)];
+            let b = solved.unwrap_or(b);
+            // Closed an outline (or ran into another line's end): that chain is done.
+            let last = self.ix.chain_last;
+            let met = self.open_sketch().is_some_and(|s| s.curves.iter().enumerate().any(|(i, c)| Some(i) != last && !matches!(c, Curve::Circle { .. }) && c.points().iter().any(|&p| s.points[p].p.near(b, 1e-6) && last.and_then(|l| s.curves.get(l)).is_some_and(|l| l.points().contains(&p)) && s.centre_of(i) != Some(p))));
+            if met && self.ix.chain_len > 0 {
+                self.end_chain();
+                return;
+            }
+            self.ix.chain_len += 1;
+            self.ix.pts = vec![b];
             // The rest gesture needs the pointer to leave the new end first.
             self.ix.dwell = (false, None);
         } else {
@@ -2284,6 +2297,7 @@ impl App {
         self.ix.dwell = (false, None);
         self.ix.pending_tangent = None;
         self.ix.start_dir = None;
+        self.ix.chain_len = 0;
         self.ix.typed.clear();
     }
 

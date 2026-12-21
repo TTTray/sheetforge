@@ -444,15 +444,18 @@ impl Sketch {
     pub fn append_contours(&mut self, cs: &[Contour], tol: f64) {
         let s = self;
         for c in cs {
-            // A two-vertex loop of half circles is a circle.
-            if c.closed && c.verts.len() == 2 && (c.verts[0].b - 1.0).abs() < 1e-9 && (c.verts[1].b - 1.0).abs() < 1e-9 {
-                let ctr = (c.verts[0].p + c.verts[1].p) * 0.5;
-                s.add_circle(ctr, c.verts[0].p.dist(ctr), tol);
+            let segs = whole_arcs(c);
+            // Arcs all the way round one centre are a circle.
+            if c.closed
+                && let [crate::geom::Seg::Arc { c: ctr, r, sweep, .. }] = segs[..]
+                && (sweep.abs() - TAU).abs() < 1e-6
+            {
+                s.add_circle(ctr, r, tol);
                 continue;
             }
             let mut ids = vec![];
             let fresh = s.points.len();
-            for seg in c.segs() {
+            for &seg in &segs {
                 let id = match seg {
                     crate::geom::Seg::Line { a, b } => s.line_apart(a, b, tol, fresh),
                     crate::geom::Seg::Arc { a, b, c: ctr, sweep, .. } => {
@@ -477,6 +480,28 @@ impl Sketch {
                 s.rejoin(a, b);
             }
             s.auto_constraints(&ids, c.closed);
+            s.match_corners(&ids, &segs, c.closed);
+        }
+    }
+
+    /// Rounded corners of one outline that came in with the same radius stay the same.
+    fn match_corners(&mut self, ids: &[usize], segs: &[crate::geom::Seg], closed: bool) {
+        use crate::geom::Seg;
+        let n = segs.len();
+        let line = |i: Option<usize>| i.is_some_and(|i| matches!(segs[i], Seg::Line { .. }));
+        let mut firsts: Vec<(f64, usize)> = vec![];
+        for (i, g) in segs.iter().enumerate() {
+            let (Seg::Arc { r, sweep, .. }, id) = (g, ids[i]) else { continue };
+            let before = if i > 0 { Some(i - 1) } else { closed.then(|| n - 1) };
+            let after = if i + 1 < n { Some(i + 1) } else { closed.then_some(0) };
+            // A half turn joins two parallel lines (a slot's end): its size follows from them.
+            if sweep.abs() > std::f64::consts::PI - 0.02 || !line(before) || !line(after) {
+                continue;
+            }
+            match firsts.iter().find(|(q, _)| (q - r).abs() < 1e-4) {
+                Some(&(_, first)) => self.constraints.push(Constraint::Equal(first, id)),
+                None => firsts.push((*r, id)),
+            }
         }
     }
 
@@ -1263,6 +1288,26 @@ impl Sketch {
     }
 }
 
+/// A contour's pieces, with an arc that was stored in several pieces put back together.
+fn whole_arcs(c: &Contour) -> Vec<crate::geom::Seg> {
+    use crate::geom::Seg;
+    let mut out: Vec<Seg> = vec![];
+    for g in c.segs() {
+        if let (Some(Seg::Arc { b, c, r, sweep, .. }), Seg::Arc { b: gb, c: gc, r: gr, sweep: gs, .. }) = (out.last_mut(), g)
+            && c.near(gc, 1e-6)
+            && (*r - gr).abs() < 1e-6
+            && *sweep * gs > 0.0
+            && (*sweep + gs).abs() <= TAU + 1e-6
+        {
+            *b = gb;
+            *sweep += gs;
+            continue;
+        }
+        out.push(g);
+    }
+    out
+}
+
 fn constraint_points(k: &Constraint) -> Vec<usize> {
     match *k {
         Constraint::Coincident(a, b) | Constraint::Distance(a, b, _) | Constraint::HDistance(a, b, _) | Constraint::VDistance(a, b, _) => vec![a, b],
@@ -1485,11 +1530,11 @@ mod dof_tests {
         assert!(s.contours().is_empty(), "construction lines are never cut");
     }
     #[test]
-    fn rounded_rect_has_eight_dof() {
-        // Position (2) + width + height + 4 corner radii.
+    fn rounded_rect_has_five_dof() {
+        // Position (2) + width + height + one radius for all four corners.
         let c = Contour::rounded_rect(v2(0.0, 0.0), v2(120.0, 80.0), 15.0);
         let s = Sketch::from_contours(&[c]);
-        assert_eq!(s.dof(), 8);
+        assert_eq!(s.dof(), 5);
     }
 
     #[test]

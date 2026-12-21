@@ -798,7 +798,13 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui) {
             ui.add_space(6.0);
             section_label(ui, "Shape");
             let mut p = prim.clone();
-            prim_editor(ui, &mut p, u, fonts.as_deref());
+            if matches!(p, Prim::Sketch(_)) {
+                if ui.button(RichText::new("Edit sketch").strong()).on_hover_text("Or double-click it on the drawing").clicked() {
+                    app.node.open_next = Some(id);
+                }
+            } else {
+                prim_editor(ui, &mut p, u, fonts.as_deref());
+            }
             if p != prim {
                 let cs = p.build(fonts.as_deref());
                 if !cs.is_empty() {
@@ -811,13 +817,13 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui) {
     ui.add_space(6.0);
     section_label(ui, "Info");
     let (mut closed, mut open, mut verts) = (0, 0, 0);
-    let mut area = 0.0;
+    let mut outlines = vec![];
     let mut perim = 0.0;
     for e in app.doc.entities.iter().filter(|e| app.sel.contains(&e.id)) {
         for c in &e.contours {
             if c.closed {
                 closed += 1;
-                area += c.area();
+                outlines.push(c);
             } else {
                 open += 1;
             }
@@ -827,10 +833,10 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.label(format!("{closed} closed, {open} open paths · {verts} vertices"));
     ui.label(format!("Cut length {} {}", u.fmt(perim), u.suffix()));
-    let a = area.abs() / u.scale() / u.scale();
+    let a = sheetforge_core::geom::net_area(&outlines) / u.scale() / u.scale();
     ui.label(format!("Net area {:.3} {}²", a, u.suffix()));
     if open > 0 {
-        ui.label(RichText::new("Open paths are cut on the line. Use Modify ▸ Join to close gaps.").small().color(theme::WARN));
+        ui.label(RichText::new("Open paths are cut on the line. Modify ▸ Combine ▸ Join open paths closes gaps.").small().color(theme::WARN));
     }
     ui.add_space(6.0);
     ui.horizontal_wrapped(|ui| {
@@ -940,12 +946,10 @@ fn point_edit(ui: &mut egui::Ui, label: &str, p: &mut V2, u: Units) {
 }
 
 fn prim_editor(ui: &mut egui::Ui, p: &mut Prim, u: Units, fonts: Option<&sheetforge_core::text::FontLib>) {
-    egui::Grid::new("prim").num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
+    // The grid remembers its column widths, so each kind of shape gets its own.
+    egui::Grid::new(("prim", std::mem::discriminant(&*p))).num_columns(2).spacing([8.0, 6.0]).show(ui, |ui| {
         match p {
-            Prim::Sketch(_) => {
-                ui.label("Double-click the sketch (or use Points) to edit it.");
-                ui.end_row();
-            }
+            Prim::Sketch(_) => {}
             Prim::Line { a, b } => {
                 point_edit(ui, "Start", a, u);
                 ui.end_row();

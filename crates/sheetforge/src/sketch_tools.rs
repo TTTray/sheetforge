@@ -254,8 +254,14 @@ fn dim_draw(s: &Sketch, k: &Constraint, off: V2, px: f64) -> Option<DimDraw> {
             let e = o + u * r;
             if matches!(k, Constraint::Diameter(..)) || as_diameter(s, k) {
                 let f = o - u * r;
-                out.lines.push((f, if off.len() > r { at } else { e }));
-                out.arrows.extend([(e, u), (f, -u)]);
+                if off.len() > r {
+                    // From outside: point at the edge.
+                    out.lines.push((at, e));
+                    out.arrows.push((e, -u));
+                } else {
+                    out.lines.push((f, e));
+                    out.arrows.extend([(e, u), (f, -u)]);
+                }
             } else {
                 // From the text to the edge.
                 out.lines.push((at, e));
@@ -343,22 +349,25 @@ impl App {
     fn glyphs(&self) -> Vec<(usize, Icon, Pos2)> {
         let Some(s) = self.open_sketch().filter(|_| !self.node.hide_constraints) else { return vec![] };
         let v = &self.view;
-        let count = s.constraints.iter().filter(|k| con_icon(k).is_some()).count();
-        // Too many to read all at once: only those on what's picked or pointed at.
-        let busy = count > 90;
         let near = |c: usize| self.node.sel.contains(&NodeRef::Cv(c)) || self.node.hover == Some(NodeRef::Cv(c));
         let mut used: std::collections::HashMap<usize, f32> = Default::default();
         let mut axes: std::collections::HashSet<usize> = Default::default();
-        let mut out = vec![];
+        let mut out: Vec<(usize, Icon, Pos2)> = vec![];
+        // Where there's no room, only what's picked or pointed at shows its symbols.
+        let mut place = |i: usize, icon: Icon, at: Pos2, always: bool| {
+            if v.rect.contains(at) && (always || out.iter().all(|g| g.2.distance(at) > 15.0)) {
+                out.push((i, icon, at));
+            }
+        };
         for (i, k) in s.constraints.iter().enumerate() {
             let Some(icon) = con_icon(k) else { continue };
-            if busy && !k.curves().iter().any(|&c| near(c)) && !self.node.sel.contains(&NodeRef::Con(i)) {
-                continue;
-            }
+            let this = self.node.sel.contains(&NodeRef::Con(i)) || self.node.hover == Some(NodeRef::Con(i));
             let by_point = |p: usize| v.w2s(s.points[p].p) + vec2(13.0, 13.0);
             match *k {
-                Constraint::PointOnCurve(p, _) | Constraint::Midpoint(p, _) => out.push((i, icon, by_point(p))),
-                Constraint::HDistance(a, b, _) | Constraint::VDistance(a, b, _) | Constraint::Coincident(a, b) => out.push((i, icon, v.w2s(mid(s.points[a].p, s.points[b].p)))),
+                // Held on a construction line: the corners of a polygon on its circle.
+                Constraint::PointOnCurve(_, c) if s.construction.contains(&c) && !this && !near(c) => {}
+                Constraint::PointOnCurve(p, _) | Constraint::Midpoint(p, _) => place(i, icon, by_point(p), this),
+                Constraint::HDistance(a, b, _) | Constraint::VDistance(a, b, _) | Constraint::Coincident(a, b) => place(i, icon, v.w2s(mid(s.points[a].p, s.points[b].p)), this),
                 Constraint::Symmetric(_, _, l) if !axes.insert(l) => {}
                 _ => {
                     for c in k.curves() {
@@ -368,9 +377,13 @@ impl App {
                         let t = vec2(-n.y, n.x);
                         // Side by side along the line, centred on its middle.
                         let slot = used.entry(c).or_insert(0.0);
+                        let long = curve_seg(s, cv).map_or(s.radius_of(c).unwrap_or(0.0) * 6.0, |g| g.length()) * v.scale;
+                        if !this && !near(c) && long < (*slot as f64 + 1.0) * 18.0 + 24.0 {
+                            continue;
+                        }
                         let step = if *slot as i32 % 2 == 0 { *slot / 2.0 } else { -(*slot + 1.0) / 2.0 };
                         *slot += 1.0;
-                        out.push((i, icon, v.w2s(m) + n * 13.0 + t * (step * 18.0)));
+                        place(i, icon, v.w2s(m) + n * 13.0 + t * (step * 18.0), this || near(c));
                     }
                 }
             }
@@ -551,6 +564,7 @@ impl App {
                 } else if let Some(d) = self.offset_distance(w) {
                     self.sketch_change(|s| s.offset_curves(&cvs, d).map(|n| format!("Offset: {} new line(s)", n.len())));
                     self.node.sel.clear();
+                    self.node.mode = None;
                 }
             }
             SkMode::Mirror => match (self.node.mirror.clone(), hit) {
@@ -568,6 +582,7 @@ impl App {
                     }
                     self.sketch_change(|s| s.mirror(&what, axis).map(|n| format!("Mirrored {} line(s). The copy follows when you edit.", n.len())));
                     self.node.mirror = None;
+                    self.node.mode = None;
                     self.node.sel.clear();
                 }
                 (None, _) => self.status("Mirror: click what to mirror (or drag a box round it), then press Enter".into()),
@@ -1398,7 +1413,14 @@ impl App {
             for i in dims {
                 let k = &cons[i];
                 let r = ui.horizontal(|ui| {
-                    ui.label(RichText::new(k.label()).color(if clash.contains(&i) { theme::ERR } else { theme::TEXT }));
+                    let name = match k {
+                        Constraint::PointLineDistance(..) | Constraint::LineDistance(..) => "Distance",
+                        Constraint::HDistance(..) => "Across",
+                        Constraint::VDistance(..) => "Up",
+                        Constraint::Radius(..) if shown[i].1.starts_with('Ø') => "Diameter",
+                        k => k.label(),
+                    };
+                    ui.label(RichText::new(name).color(if clash.contains(&i) { theme::ERR } else { theme::TEXT }));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("×").on_hover_text("Delete this dimension").clicked() {
                             remove = Some(i);
@@ -1549,7 +1571,8 @@ mod tests {
         // A label by itself keeps clear of the shape: below the bottom line.
         assert!(auto_label(&s, &k, 0.1).y < 0.0);
         // Diameter: both arrow tips on the circle.
-        let d = dim_draw(&s, &Constraint::Diameter(2, 20.0), v2(20.0, 0.0), 0.1).unwrap();
+        let d = dim_draw(&s, &Constraint::Diameter(2, 20.0), v2(4.0, 0.0), 0.1).unwrap();
+        assert_eq!(d.arrows.len(), 2);
         assert!(d.arrows.iter().all(|a| (a.0.dist(v2(60.0, 60.0)) - 10.0).abs() < 1e-9));
     }
 
