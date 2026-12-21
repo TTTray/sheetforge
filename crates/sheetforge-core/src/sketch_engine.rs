@@ -11,6 +11,8 @@ use solidcraft_sketch::{Analysis, ConstraintKind as E, CurveKind, Hold};
 
 /// Residuals below this (mm) count as satisfied: the engine's own acceptance limit.
 const ACCEPT: f64 = 1e-6;
+/// Stages a dimension change too big for one solve is walked in.
+const STEPS: usize = 8;
 
 struct Bridge {
     eng: engine::Sketch,
@@ -96,6 +98,10 @@ fn translate(s: &Sketch, k: Constraint) -> Result<Vec<E>, ()> {
     }
 }
 
+fn constraint(id: String, kind: E) -> engine::Constraint {
+    engine::Constraint { id, kind, param: None, driven: false, driven_param: None, text: None, tolerance: None, role: Default::default(), count: None }
+}
+
 fn build(s: &Sketch) -> Bridge {
     let mut eng = engine::Sketch::new();
     eng.points = s.points.iter().enumerate().map(|(i, p)| point(i, p.p, p.fixed)).collect::<Vec<_>>().into();
@@ -124,7 +130,7 @@ fn build(s: &Sketch) -> Bridge {
             Ok(kinds) => {
                 for kind in kinds {
                     let id = format!("k{}", out.owner.len());
-                    out.eng.constraints.push(engine::Constraint { id, kind, param: None, driven: false, driven_param: None, text: None, tolerance: None, role: Default::default(), count: None });
+                    out.eng.constraints.push(constraint(id, kind));
                     out.owner.push(i);
                 }
             }
@@ -179,21 +185,106 @@ fn run(eng: &engine::Sketch, hold: &Hold, reference: Option<&[Vec2]>, analysis: 
     (copy, report)
 }
 
+/// Solve, and when a dimension was changed too far to get there in one jump, walk the values
+/// from what the drawing measures now to what is asked.
+fn settle(eng: &engine::Sketch, analysis: Analysis) -> (engine::Sketch, engine::SolveReport) {
+    if let Some(turned) = turn_angles(eng, analysis) {
+        return turned;
+    }
+    let first = run(eng, &Hold::default(), None, analysis);
+    if first.1.ok() || first.1.oversized.is_some() {
+        return first;
+    }
+    let now: Vec<Option<(f64, f64)>> = eng.constraints.iter().map(|c| Some((engine::measure_dimension(eng, &c.kind)?, c.kind.value()?))).collect();
+    let mut walk = eng.clone();
+    for step in 1..=STEPS {
+        let t = step as f64 / STEPS as f64;
+        for (c, v) in walk.constraints.iter_mut().zip(&now) {
+            if let Some((from, to)) = *v {
+                set_value(&mut c.kind, from + (to - from) * t);
+            }
+        }
+        let next = run(&walk, &Hold::default(), None, if step == STEPS { analysis } else { Analysis::StatusOnly });
+        if !next.1.ok() {
+            return first;
+        }
+        if step == STEPS {
+            return next;
+        }
+        walk.points = next.0.points;
+        walk.curves = next.0.curves;
+    }
+    first
+}
+
+/// An angle that is about to change turns its lines: left to itself the least movement can be to
+/// shrink one of them almost away, so first try with their lengths kept.
+fn turn_angles(eng: &engine::Sketch, analysis: Analysis) -> Option<(engine::Sketch, engine::SolveReport)> {
+    let mut lines: Vec<usize> = (0..eng.constraints.len())
+        .filter(|&i| engine::constraint_residual(eng, i).is_some_and(|r| r.abs() > ACCEPT))
+        .filter_map(|i| if let E::Angle { a, b, .. } = eng.constraints[i].kind { Some([a, b]) } else { None })
+        .flatten()
+        .collect();
+    lines.sort_unstable();
+    lines.dedup();
+    if lines.is_empty() {
+        return None;
+    }
+    let mut kept = eng.clone();
+    for l in lines {
+        let CurveKind::Line { a, b } = eng.curves.get(l)?.kind else { continue };
+        let value = eng.points.get(a)?.pos.dist(eng.points.get(b)?.pos);
+        // Not one of ours, so it takes an id no constraint of ours can have.
+        kept.constraints.push(constraint(format!("keep{l}"), E::Length { l, value }));
+    }
+    let (solved, report) = run(&kept, &Hold::default(), None, Analysis::StatusOnly);
+    if !report.ok() {
+        return None;
+    }
+    // Solve again as the sketch really is, from there, for a true report.
+    let mut from = eng.clone();
+    from.points = solved.points;
+    from.curves = solved.curves;
+    let done = run(&from, &Hold::default(), None, analysis);
+    done.1.ok().then_some(done)
+}
+
+fn set_value(k: &mut E, v: f64) {
+    match k {
+        E::Distance { value, .. }
+        | E::DistanceX { value, .. }
+        | E::DistanceY { value, .. }
+        | E::PointLineDistance { value, .. }
+        | E::Length { value, .. }
+        | E::Radius { value, .. }
+        | E::Diameter { value, .. }
+        | E::Angle { value, .. } => *value = v,
+        _ => {}
+    }
+}
+
 /// Too big for the engine to iterate on: it may still be satisfied as it stands.
 fn satisfied(eng: &engine::Sketch) -> bool {
     (0..eng.constraints.len()).all(|i| engine::constraint_residual(eng, i).is_none_or(|r| r.abs() < ACCEPT))
 }
 
-/// Whether a solve met its constraints by squeezing a line down to nothing.
-fn collapsed(before: &Sketch, after: &engine::Sketch) -> bool {
-    before.curves.iter().any(|c| match *c {
+/// Lines a solve squeezed down to nothing to meet its constraints (level and plumb at once,
+/// say). The equations hold, but the line is gone, so it counts as a conflict.
+fn squeezed(before: &Sketch, after: &engine::Sketch) -> Vec<usize> {
+    let gone = |c: &Curve| match *c {
         Curve::Line { a, b } => {
             let was = before.points[a].p.dist(before.points[b].p);
             let is = after.points.get(a).zip(after.points.get(b)).map(|(p, q)| p.pos.dist(q.pos));
             was > 1e-4 && is.is_some_and(|d| d < 1e-4)
         }
         _ => false,
-    })
+    };
+    before.curves.iter().enumerate().filter(|(_, c)| gone(c)).map(|(i, _)| i).collect()
+}
+
+/// Whether the engine's answer is one to keep.
+fn good(s: &Sketch, b: &Bridge, solved: &engine::Sketch, r: &engine::SolveReport) -> bool {
+    b.bad.is_empty() && (r.ok() && squeezed(s, solved).is_empty() || r.oversized.is_some() && satisfied(&b.eng) && arcs_consistent(s))
 }
 
 fn failed(dof: usize) -> SolveReport {
@@ -216,8 +307,8 @@ pub(crate) fn solve(s: &mut Sketch, drag: Option<(usize, V2)>) -> SolveReport {
         return SolveReport { converged: true, residual: 0.0, dof: free_dof(s), iterations: 0 };
     }
     let b = build(s);
-    let (solved, r) = run(&b.eng, &Hold::default(), None, Analysis::Freedom);
-    let converged = b.bad.is_empty() && (r.ok() || r.oversized.is_some() && satisfied(&b.eng) && arcs_consistent(s));
+    let (solved, r) = settle(&b.eng, Analysis::Freedom);
+    let converged = good(s, &b, &solved, &r);
     if converged && r.ok() {
         write_back(s, &solved);
     }
@@ -235,7 +326,7 @@ fn pull(s: &mut Sketch, p: usize, t: V2) -> SolveReport {
         let mut eng = b.eng.clone();
         eng.points.get_mut(p)?.pos = to_vec(at);
         let r = engine::solve_with(&mut eng, &hold, Some(&reference), Analysis::StatusOnly, None);
-        (r.ok() && !collapsed(s, &eng)).then_some(eng)
+        (r.ok() && squeezed(s, &eng).is_empty()).then_some(eng)
     };
     let mut found = held(t);
     if found.is_none() {
@@ -246,7 +337,7 @@ fn pull(s: &mut Sketch, p: usize, t: V2) -> SolveReport {
             let size = s.points.iter().map(|q| q.p.dist(from)).fold(0.0, f64::max);
             let step = from.dist(t).min(size * 0.25).max(0.1);
             let mut walked = base.clone();
-            if engine::move_point_towards(&mut walked, p, to_vec(t), step, None, |_, after| !collapsed(s, after)) {
+            if engine::move_point_towards(&mut walked, p, to_vec(t), step, None, |_, after| squeezed(s, after).is_empty()) {
                 base = walked;
             } else if let Some(partial) = [0.5, 0.25, 0.1].iter().find_map(|&f| held(from.lerp(t, f))) {
                 base = partial;
@@ -284,11 +375,13 @@ pub(crate) fn state(s: &Sketch) -> SketchState {
         return SketchState { converged: true, dof: free_dof(s), point_fixed, curve_fixed, conflicting: vec![], redundant: vec![] };
     }
     let b = build(s);
-    let (_, r) = run(&b.eng, &Hold::default(), None, Analysis::Full);
-    let converged = b.bad.is_empty() && (r.ok() || r.oversized.is_some() && satisfied(&b.eng) && arcs_consistent(s));
+    let (solved, r) = settle(&b.eng, Analysis::Full);
+    let converged = good(s, &b, &solved, &r);
     let mut conflicting = b.bad.clone();
     if !converged {
         conflicting.extend(b.ours(&r.failing));
+        let lost = squeezed(s, &solved);
+        conflicting.extend((0..s.constraints.len()).filter(|&i| s.constraints[i].curves().iter().any(|c| lost.contains(c))));
     }
     conflicting.sort_unstable();
     conflicting.dedup();

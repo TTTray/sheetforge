@@ -9,6 +9,12 @@ use crate::geom::{Contour, V2, Vertex, v2};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, TAU};
 
+/// Two drawn points this close are the same spot (mm).
+const EXACT: f64 = 1e-6;
+/// Crossings this close along a curve are one crossing (mm). Where a curve only touches another,
+/// the two roots come out a hair apart, and no torch can tell.
+const TOUCH: f64 = 1e-3;
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SPoint {
     pub p: V2,
@@ -209,16 +215,22 @@ impl Sketch {
     }
     /// Reuse an existing point within `tol`, else add one.
     pub fn point_at(&mut self, p: V2, tol: f64) -> usize {
-        if let Some(i) = self.points.iter().position(|q| q.p.near(p, tol)) {
-            return i;
+        self.point_apart(p, tol, self.points.len(), &[])
+    }
+    /// The nearest point within `tol`, else a new one. Points from index `fresh` on belong to the
+    /// shape being added and only join when they are the same spot: a tolerance for closing
+    /// gaps must not swallow a small shape. Points in `avoid` are the new curve's other points,
+    /// which never join each other.
+    fn point_apart(&mut self, p: V2, tol: f64, fresh: usize, avoid: &[usize]) -> usize {
+        let near = |i: usize, q: &SPoint| !avoid.contains(&i) && q.p.near(p, if i < fresh { tol } else { tol.min(EXACT) });
+        let best = self.points.iter().enumerate().filter(|(i, q)| near(*i, q)).min_by(|a, b| a.1.p.dist(p).total_cmp(&b.1.p.dist(p)));
+        match best {
+            Some((i, _)) => i,
+            None => self.add_point(p),
         }
-        self.add_point(p)
     }
     pub fn add_line(&mut self, a: V2, b: V2, tol: f64) -> usize {
-        let a = self.point_at(a, tol);
-        let b = self.point_at(b, tol);
-        self.curves.push(Curve::Line { a, b });
-        self.curves.len() - 1
+        self.line_apart(a, b, tol, self.points.len())
     }
     pub fn add_circle(&mut self, c: V2, r: f64, tol: f64) -> usize {
         let c = self.point_at(c, tol);
@@ -226,9 +238,18 @@ impl Sketch {
         self.curves.len() - 1
     }
     pub fn add_arc(&mut self, c: V2, a: V2, b: V2, tol: f64) -> usize {
-        let c = self.point_at(c, tol);
-        let a = self.point_at(a, tol);
-        let b = self.point_at(b, tol);
+        self.arc_apart(c, a, b, tol, self.points.len())
+    }
+    fn line_apart(&mut self, a: V2, b: V2, tol: f64, fresh: usize) -> usize {
+        let a = self.point_apart(a, tol, fresh, &[]);
+        let b = self.point_apart(b, tol, fresh, &[a]);
+        self.curves.push(Curve::Line { a, b });
+        self.curves.len() - 1
+    }
+    fn arc_apart(&mut self, c: V2, a: V2, b: V2, tol: f64, fresh: usize) -> usize {
+        let a = self.point_apart(a, tol, fresh, &[]);
+        let b = self.point_apart(b, tol, fresh, &[a]);
+        let c = self.point_apart(c, tol, fresh, &[a, b]);
         self.curves.push(Curve::Arc { c, a, b });
         self.curves.len() - 1
     }
@@ -424,20 +445,136 @@ impl Sketch {
                 continue;
             }
             let mut ids = vec![];
+            let fresh = s.points.len();
             for seg in c.segs() {
                 let id = match seg {
-                    crate::geom::Seg::Line { a, b } => s.add_line(a, b, tol),
+                    crate::geom::Seg::Line { a, b } => s.line_apart(a, b, tol, fresh),
                     crate::geom::Seg::Arc { a, b, c: ctr, sweep, .. } => {
                         if sweep > 0.0 {
-                            s.add_arc(ctr, a, b, tol)
+                            s.arc_apart(ctr, a, b, tol, fresh)
                         } else {
-                            s.add_arc(ctr, b, a, tol)
+                            s.arc_apart(ctr, b, a, tol, fresh)
                         }
                     }
                 };
                 ids.push(id);
             }
+            // An open path drawn back to where it began closes, if it is big enough to be one.
+            if !c.closed
+                && ids.len() >= 3
+                && let (Some(first), Some(last)) = (c.verts.first(), c.verts.last())
+                && first.p.near(last.p, tol)
+                && c.segs().map(|g| match g { crate::geom::Seg::Line { a, b } => a.dist(b), crate::geom::Seg::Arc { r, sweep, .. } => r * sweep.abs() }).sum::<f64>() > 4.0 * tol
+                && let (Some(a), Some(b)) = (s.point_index(fresh, first.p), s.point_index(fresh, last.p))
+                && a != b
+            {
+                s.rejoin(a, b);
+            }
             s.auto_constraints(&ids, c.closed);
+        }
+    }
+
+    /// A point from index `from` on at exactly `p`.
+    fn point_index(&self, from: usize, p: V2) -> Option<usize> {
+        (from..self.points.len()).find(|&i| self.points[i].p.near(p, EXACT))
+    }
+
+    /// Make every use of point `drop` use `keep` instead, and remove `drop`.
+    fn rejoin(&mut self, keep: usize, drop: usize) {
+        let swap = |i: &mut usize| {
+            if *i == drop {
+                *i = keep;
+            }
+        };
+        for c in &mut self.curves {
+            match c {
+                Curve::Line { a, b } => {
+                    swap(a);
+                    swap(b);
+                }
+                Curve::Arc { c, a, b } => {
+                    swap(c);
+                    swap(a);
+                    swap(b);
+                }
+                Curve::Circle { c, .. } => swap(c),
+            }
+        }
+        for k in &mut self.constraints {
+            remap_points(k, &swap);
+        }
+        self.remove_point(drop);
+    }
+
+    /// Join two points into one, so curves that met there chain into one outline. A fixed point
+    /// stays put. What the join makes meaningless (a distance from a point to itself) goes.
+    pub fn merge_points(&mut self, p: usize, q: usize) -> Result<usize, String> {
+        if p >= self.points.len() || q >= self.points.len() {
+            return Err("no such point".into());
+        }
+        if p == q {
+            return Ok(p);
+        }
+        let (keep, drop) = if self.points[q].fixed && !self.points[p].fixed { (q, p) } else { (p, q) };
+        if self.curves.iter().any(|c| c.points().contains(&keep) && c.points().contains(&drop)) {
+            return Err("those two points belong to one curve: joining them would flatten it".into());
+        }
+        let angles = self.angle_sides();
+        for c in &mut self.curves {
+            let swap = |i: &mut usize| {
+                if *i == drop {
+                    *i = keep;
+                }
+            };
+            match c {
+                Curve::Line { a, b } => {
+                    swap(a);
+                    swap(b);
+                }
+                Curve::Arc { c, a, b } => {
+                    swap(c);
+                    swap(a);
+                    swap(b);
+                }
+                Curve::Circle { c, .. } => swap(c),
+            }
+        }
+        for k in &mut self.constraints {
+            remap_points(k, &|i: &mut usize| {
+                if *i == drop {
+                    *i = keep;
+                }
+            });
+        }
+        let curves = &self.curves;
+        self.constraints.retain(|k| match *k {
+            Constraint::Coincident(a, b) | Constraint::Distance(a, b, _) | Constraint::HDistance(a, b, _) | Constraint::VDistance(a, b, _) | Constraint::Symmetric(a, b, _) => a != b,
+            Constraint::PointOnCurve(p, c) | Constraint::Midpoint(p, c) | Constraint::PointLineDistance(p, c, _) => !curves[c].points().contains(&p),
+            _ => true,
+        });
+        self.restate_angles(angles);
+        self.remove_point(drop);
+        Ok(if keep > drop { keep - 1 } else { keep })
+    }
+
+    /// How each Angle dimension's lines meet, to notice when an edit changes it.
+    fn angle_sides(&self) -> Vec<(usize, bool)> {
+        self.constraints.iter().enumerate().filter_map(|(i, k)| if let Constraint::Angle(a, b, _) = *k { Some((i, self.head_to_tail(a, b))) } else { None }).collect()
+    }
+
+    /// Lines that stopped or started meeting head to tail now show the other angle: restate the
+    /// dimension so the shape stays put. Call before anything shifts constraint indices.
+    fn restate_angles(&mut self, before: Vec<(usize, bool)>) {
+        // Indices shift when constraints were dropped, so match the angles up in order.
+        let now: Vec<usize> = self.constraints.iter().enumerate().filter(|(_, k)| k.is_angle()).map(|(i, _)| i).collect();
+        if now.len() != before.len() {
+            return;
+        }
+        for (i, (_, was)) in now.into_iter().zip(before) {
+            let Constraint::Angle(a, b, v) = self.constraints[i] else { continue };
+            if self.head_to_tail(a, b) != was {
+                self.constraints[i] = Constraint::Angle(a, b, 180.0 - v);
+            }
         }
     }
 
@@ -508,6 +645,7 @@ impl Sketch {
         let own: Vec<usize> = self.curves[ci].points();
         let mut out: Vec<(f64, V2, Option<usize>, Option<usize>)> = vec![];
         let tol = 1e-6 * self.points.iter().map(|p| p.p.x.abs().max(p.p.y.abs())).fold(1.0, f64::max);
+        let same = tol.max(TOUCH);
         for oj in 0..self.curves.len() {
             if oj == ci {
                 continue;
@@ -522,14 +660,20 @@ impl Sketch {
                 }
                 let q = self.points[pi].p;
                 if self.curve_distance(ci, q) < tol.max(1e-6) {
-                    out.push((self.curve_param(ci, q), q, Some(pi), None));
+                    // One cut per spot, and a real point there beats a bare crossing.
+                    let cut = (self.curve_param(ci, q), q, Some(pi), None);
+                    match out.iter_mut().find(|o| o.1.near(q, same)) {
+                        Some(o) if o.2.is_none() => *o = cut,
+                        Some(_) => {}
+                        None => out.push(cut),
+                    }
                 }
             }
             for sa in &mine {
                 for sb in self.curve_segs(oj) {
                     for (ta, _) in crate::geom::seg_intersections(sa, &sb) {
                         let q = sa.at(ta);
-                        if out.iter().any(|o| o.1.near(q, tol.max(1e-6))) {
+                        if out.iter().any(|o| o.1.near(q, same)) {
                             continue;
                         }
                         out.push((self.curve_param(ci, q), q, None, Some(oj)));
@@ -543,6 +687,10 @@ impl Sketch {
     /// The piece of curve `ci` that a trim at `w` would remove, as points for a preview.
     pub fn trim_preview(&self, w: V2, tol: f64) -> Option<Vec<V2>> {
         let (ci, lo, hi) = self.trim_span(w, tol)?;
+        // A circle touched in one place can't be trimmed, so there is nothing to show.
+        if matches!(self.curves[ci], Curve::Circle { .. }) && lo == hi {
+            return None;
+        }
         let segs = self.curve_segs(ci);
         let mut pts = vec![];
         let n = 48;
@@ -622,6 +770,10 @@ impl Sketch {
             self.remove_curve(ci);
             msg = "Removed the curve (nothing crosses it there)".to_string();
         } else {
+            // Where each tangency on this curve touches, while the curve is still whole.
+            let touches: Vec<(Constraint, Option<V2>)> = self.constraints.iter().filter(|k| matches!(k, Constraint::Tangent(x, y) if *x == ci || *y == ci)).map(|&k| (k, self.touch_point(k))).collect();
+            let angles = self.angle_sides();
+            let mut piece2 = None;
             // Constraints that would fight the shorter curve go; H/V stay.
             self.constraints.retain(|k| !matches!(k, Constraint::Length(c, _) | Constraint::Equal(c, _) | Constraint::Midpoint(_, c) if *c == ci) && !matches!(k, Constraint::Equal(_, c) if *c == ci));
             match self.curves[ci] {
@@ -638,6 +790,7 @@ impl Sketch {
                         self.curves[ci] = Curve::Line { a, b: pl };
                         self.curves.push(Curve::Line { a: ph, b });
                         let n = self.curves.len() - 1;
+                        piece2 = Some(n);
                         let copies: Vec<Constraint> = self
                             .constraints
                             .iter()
@@ -669,6 +822,7 @@ impl Sketch {
                         self.curves[ci] = Curve::Arc { c, a, b: pl };
                         self.curves.push(Curve::Arc { c, a: ph, b });
                         let n = self.curves.len() - 1;
+                        piece2 = Some(n);
                         if self.construction.contains(&ci) {
                             self.construction.push(n);
                         }
@@ -681,17 +835,15 @@ impl Sketch {
                     self.curves[ci] = Curve::Arc { c, a: ph, b: pl };
                 }
             }
-            // Tangency only makes sense while the curves still meet.
-            let keep: Vec<bool> = self.constraints.iter().map(|k| match *k {
-                Constraint::Tangent(x, y) if x == ci || y == ci => self.shared(x, y).is_some(),
-                _ => true,
-            }).collect();
-            let mut it = keep.iter();
-            self.constraints.retain(|_| *it.next().unwrap());
+            self.restate_angles(angles);
+            self.keep_tangents(ci, piece2, &touches);
             msg = "Trimmed".to_string();
         }
         // Ends that nothing uses any more go away.
-        let mut dead: Vec<usize> = old_pts.into_iter().filter(|&p| p < self.points.len() && !self.curves.iter().any(|c| c.points().contains(&p))).collect();
+        // A point only tied onto a curve goes with it; one that is dimensioned, or marks a
+        // midpoint and the like, stays.
+        let held = |s: &Sketch, p: usize| s.points[p].fixed || s.constraints.iter().any(|k| !matches!(k, Constraint::PointOnCurve(..)) && constraint_points(k).contains(&p));
+        let mut dead: Vec<usize> = old_pts.into_iter().filter(|&p| p < self.points.len() && !self.curves.iter().any(|c| c.points().contains(&p)) && !held(self, p)).collect();
         dead.sort_unstable_by(|a, b| b.cmp(a));
         dead.dedup();
         for p in dead {
@@ -699,6 +851,50 @@ impl Sketch {
         }
         self.solve(None);
         Ok(msg)
+    }
+
+    /// Where a tangency touches: the shared end, else the spot on the two curves' supports.
+    fn touch_point(&self, k: Constraint) -> Option<V2> {
+        let Constraint::Tangent(c1, c2) = k else { return None };
+        if let Some(p) = self.shared(c1, c2) {
+            return Some(self.points[p].p);
+        }
+        let round = |ci: usize| match self.curves[ci] {
+            Curve::Circle { c, r } => Some((self.points[c].p, r)),
+            Curve::Arc { c, a, .. } => Some((self.points[c].p, self.points[c].p.dist(self.points[a].p))),
+            Curve::Line { .. } => None,
+        };
+        match (round(c1), round(c2)) {
+            (Some((a, r1)), Some((b, r2))) => {
+                // From outside the spot is toward the other centre; from inside, past the smaller.
+                let d = (b - a).norm();
+                Some(if a.dist(b) >= r1.max(r2) || r1 >= r2 { a + d * r1 } else { a - d * r1 })
+            }
+            (Some((c, _)), None) | (None, Some((c, _))) => {
+                let line = if round(c1).is_some() { c2 } else { c1 };
+                let Curve::Line { a, .. } = self.curves[line] else { return None };
+                let d = self.dir(line)?.norm();
+                Some(self.points[a].p + d * d.dot(c - self.points[a].p))
+            }
+            (None, None) => None,
+        }
+    }
+
+    /// After curve `ci` was shortened (and maybe split, the rest being `rest`), keep each
+    /// tangency on whichever piece still reaches the spot where it touched.
+    fn keep_tangents(&mut self, ci: usize, rest: Option<usize>, touches: &[(Constraint, Option<V2>)]) {
+        for &(old, touch) in touches {
+            let Some(at) = self.constraints.iter().position(|&k| k == old) else { continue };
+            let Constraint::Tangent(x, y) = old else { continue };
+            let other = if x == ci { y } else { x };
+            let piece = touch.and_then(|t| [Some(ci), rest].into_iter().flatten().find(|&c| self.curve_distance(c, t) < TOUCH));
+            match piece {
+                Some(c) => self.constraints[at] = Constraint::Tangent(c, other),
+                None => {
+                    self.constraints.remove(at);
+                }
+            }
+        }
     }
 
     /// Add freshly drawn contours: like `append_contours`, but lines drawn within a few degrees of
@@ -736,8 +932,14 @@ impl Sketch {
         if r <= 0.0 {
             return Err("radius must be more than zero".into());
         }
-        let lines: Vec<usize> = self.curves.iter().enumerate().filter(|(_, c)| matches!(c, Curve::Line { a, b } if *a == pi || *b == pi)).map(|(i, _)| i).collect();
-        let others = self.curves.iter().filter(|c| !matches!(c, Curve::Line { .. }) && c.points().contains(&pi)).count();
+        // Reference lines ending here (left by an earlier corner) aren't part of the corner,
+        // unless the corner is made of reference lines.
+        let at = |construction: bool| -> Vec<usize> { (0..self.curves.len()).filter(|i| self.construction.contains(i) == construction && matches!(self.curves[*i], Curve::Line { a, b } if a == pi || b == pi)).collect() };
+        let mut lines = at(false);
+        if lines.is_empty() {
+            lines = at(true);
+        }
+        let others = self.curves.iter().enumerate().filter(|(i, c)| !self.construction.contains(i) && !matches!(c, Curve::Line { .. }) && c.points().contains(&pi)).count();
         if lines.len() != 2 || others > 0 {
             return Err("pick a corner where exactly two lines meet".into());
         }
@@ -760,27 +962,52 @@ impl Sketch {
         let t2 = p + u2 * t;
         let bis = (u1 + u2).norm();
         let c = p + bis * (r / (theta / 2.0).sin());
+        // What the person dimensioned means the sharp corner, not the shortened sides. Where
+        // anything refers to the corner or to a side's size, the corner stays as a reference
+        // point and the size moves to a reference line that still runs all the way to it.
+        let sized = |k: &Constraint, l: usize| matches!(*k, Constraint::Length(c, _) | Constraint::Radius(c, _) | Constraint::Midpoint(_, c) if c == l) || matches!(*k, Constraint::Equal(a, b) if a == l || b == l);
+        let refs: Vec<usize> = lines.iter().copied().filter(|&l| self.constraints.iter().any(|k| sized(k, l))).collect();
+        let keep_corner = !refs.is_empty()
+            || self.points[pi].fixed
+            || self.constraints.iter().any(|k| constraint_points(k).contains(&pi))
+            || self.curves.iter().enumerate().any(|(i, c)| !lines.contains(&i) && c.points().contains(&pi));
+        let angles = self.angle_sides();
         let (i1, i2, ic) = (self.add_point(t1), self.add_point(t2), self.add_point(c));
-        for (ci, ni) in [(lines[0], i1), (lines[1], i2)] {
-            if let Curve::Line { a, b } = &mut self.curves[ci] {
+        for (li, ni) in [(lines[0], i1), (lines[1], i2)] {
+            let whole = self.curves[li];
+            if let Curve::Line { a, b } = &mut self.curves[li] {
                 if *a == pi {
                     *a = ni;
                 } else {
                     *b = ni;
                 }
             }
+            if refs.contains(&li) {
+                self.curves.push(whole);
+                let r = self.curves.len() - 1;
+                self.construction.push(r);
+                for k in &mut self.constraints {
+                    *k = match *k {
+                        Constraint::Length(c, v) | Constraint::Radius(c, v) if c == li => Constraint::Length(r, v),
+                        Constraint::Midpoint(p, c) if c == li => Constraint::Midpoint(p, r),
+                        Constraint::Equal(a, b) if a == li => Constraint::Equal(r, b),
+                        Constraint::Equal(a, b) if b == li => Constraint::Equal(a, r),
+                        k => k,
+                    };
+                }
+                self.constraints.push(Constraint::PointOnCurve(ni, r));
+            } else if keep_corner {
+                self.constraints.push(Constraint::PointOnCurve(pi, li));
+            }
         }
-        // A length on a trimmed line would now fight the fillet.
-        self.constraints.retain(|k| !matches!(k, Constraint::Length(c, _) if *c == lines[0] || *c == lines[1]));
+        self.restate_angles(angles);
         let arc = if (t1 - c).cross(t2 - c) > 0.0 { Curve::Arc { c: ic, a: i1, b: i2 } } else { Curve::Arc { c: ic, a: i2, b: i1 } };
         self.curves.push(arc);
         let ai = self.curves.len() - 1;
         self.constraints.push(Constraint::Tangent(lines[0], ai));
         self.constraints.push(Constraint::Tangent(lines[1], ai));
         self.constraints.push(Constraint::Radius(ai, r));
-        // The sharp corner point is gone; anything that hung off it goes too.
-        let used = self.curves.iter().any(|c| c.points().contains(&pi));
-        if !used {
+        if !keep_corner {
             self.remove_point(pi);
         }
         self.solve(None);
@@ -1489,6 +1716,17 @@ mod engine_tests {
     }
 
     #[test]
+    fn level_and_plumb_at_once_is_a_conflict() {
+        let mut s = Sketch::default();
+        s.add_line(v2(0.0, 0.0), v2(10.0, 3.0), 1e-6);
+        s.constraints.extend([Constraint::Horizontal(0), Constraint::Vertical(0)]);
+        let before = s.clone();
+        assert!(!s.solve(None).converged);
+        assert_eq!(s, before);
+        assert_eq!(s.state().conflicting, vec![0, 1]);
+    }
+
+    #[test]
     fn new_constraint_kinds() {
         let mut s = Sketch::default();
         let a = s.add_circle(v2(0.0, 0.0), 10.0, 1e-6);
@@ -1559,5 +1797,136 @@ mod engine_tests {
                 assert!(t.elapsed().as_secs_f64() < 2.0, "{:?}", t.elapsed());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod bug_tests {
+    use super::*;
+    use crate::geom::{BBox, Contour};
+
+    fn bbox(s: &Sketch) -> BBox {
+        s.contours().iter().fold(BBox::EMPTY, |b, c| b.union(&c.bbox()))
+    }
+    fn corner(s: &Sketch, p: V2) -> usize {
+        s.points.iter().position(|q| q.p.near(p, 1e-6)).unwrap()
+    }
+    fn closed_loops(s: &Sketch) -> usize {
+        s.contours().iter().filter(|c| c.closed).count()
+    }
+
+    #[test]
+    fn k2_fillet_keeps_dimensioned_size() {
+        let mut s = Sketch::from_contours(&[Contour::rect(v2(0.0, 0.0), v2(100.0, 50.0))]);
+        let o = corner(&s, V2::ZERO);
+        s.points[o].fixed = true;
+        s.constraints.push(Constraint::Length(0, 100.0));
+        s.constraints.push(Constraint::Length(1, 50.0));
+        for p in [v2(100.0, 50.0), v2(100.0, 0.0), v2(0.0, 50.0), v2(0.0, 0.0)] {
+            let at = corner(&s, p);
+            s.fillet_point(at, 8.0).unwrap();
+            assert!(s.solve(None).converged);
+            let b = bbox(&s);
+            assert!((b.w() - 100.0).abs() < 1e-6 && (b.h() - 50.0).abs() < 1e-6, "{p:?} {b:?}");
+        }
+        assert_eq!(closed_loops(&s), 1);
+        assert_eq!(s.state().dof, 0, "{:?}", s.state());
+        // The dimensions still drive the overall size.
+        let k = s.constraints.iter().position(|k| matches!(k, Constraint::Length(_, v) if *v == 100.0)).unwrap();
+        s.constraints[k].set_value(140.0);
+        assert!(s.solve(None).converged);
+        assert!((bbox(&s).w() - 140.0).abs() < 1e-6, "{:?}", bbox(&s));
+        // A point dimension across the part means the sharp corners too.
+        let mut s = Sketch::from_contours(&[Contour::rect(v2(0.0, 0.0), v2(100.0, 50.0))]);
+        let (a, b) = (corner(&s, V2::ZERO), corner(&s, v2(100.0, 0.0)));
+        s.constraints.push(Constraint::HDistance(a, b, 100.0));
+        s.fillet_point(b, 10.0).unwrap();
+        assert!(s.solve(None).converged && (bbox(&s).w() - 100.0).abs() < 1e-6, "{:?}", bbox(&s));
+        assert!(s.constraints.iter().any(|k| matches!(k, Constraint::HDistance(..))));
+    }
+
+    #[test]
+    fn k11_angle_is_the_one_seen_at_the_corner() {
+        let h = 100.0 * 3f64.sqrt() / 2.0;
+        let mut s = Sketch::from_contours(&[Contour::polyline(&[v2(0.0, 0.0), v2(100.0, 0.0), v2(50.0, h)], true)]);
+        assert!((s.angle_between(0, 1).unwrap() - 60.0).abs() < 1e-9);
+        let before = s.points.clone();
+        s.constraints.push(Constraint::Angle(0, 1, 60.0));
+        assert!(s.solve(None).converged);
+        assert!(s.points.iter().zip(&before).all(|(a, b)| a.p.near(b.p, 1e-6)), "it already is 60");
+        for want in [90.0, 30.0, 150.0] {
+            s.constraints.last_mut().unwrap().set_value(want);
+            let r = s.solve(None);
+            assert!(r.converged, "{want} {r:?} {:?} {:?}", s.points, s.state());
+            assert!((s.angle_between(0, 1).unwrap() - want).abs() < 1e-6, "{want} {:?}", s.angle_between(0, 1));
+        }
+        // An older file measured between the directions (120 here): same shape, restated.
+        let mut old = Sketch::from_contours(&[Contour::polyline(&[v2(0.0, 0.0), v2(100.0, 0.0), v2(50.0, h)], true)]);
+        old.constraints.push(Constraint::Angle(0, 1, 120.0));
+        let text = serde_json::to_string(&old).unwrap();
+        let mut back: Sketch = serde_json::from_str(&text).unwrap();
+        let Some(&Constraint::Angle(0, 1, v)) = back.constraints.last() else { panic!() };
+        assert!((v - 60.0).abs() < 1e-9, "{v}");
+        assert!(back.solve(None).converged);
+        assert!(back.points.iter().zip(&old.points).all(|(a, b)| a.p.near(b.p, 1e-6)));
+        // Rounding the corner leaves the shape alone.
+        let at = corner(&back, v2(100.0, 0.0));
+        back.fillet_point(at, 5.0).unwrap();
+        assert!(back.solve(None).converged);
+        assert!((bbox(&back).min.x).abs() < 1e-6 && (bbox(&back).max.y - h).abs() < 6.0);
+        assert!(back.constraints.contains(&Constraint::Angle(0, 1, 120.0)), "{:?}", back.constraints);
+    }
+
+    #[test]
+    fn k12_trim_circle_touched_once() {
+        // Two lines meeting on the circle, and a line that only grazes it.
+        for lines in [vec![(v2(10.0, 0.0), v2(20.0, 5.0)), (v2(10.0, 0.0), v2(20.0, -5.0))], vec![(v2(-20.0, 10.0), v2(20.0, 10.0))]] {
+            let mut s = Sketch::default();
+            s.add_circle(V2::ZERO, 10.0, 1e-6);
+            for (a, b) in lines {
+                s.add_line(a, b, 1e-6);
+            }
+            let before = s.clone();
+            assert!(s.trim_at(v2(-10.0, 0.0), 0.5).is_err());
+            assert_eq!(s, before);
+            assert!(s.trim_preview(v2(-10.0, 0.0), 0.5).is_none());
+        }
+    }
+
+    #[test]
+    fn k14_small_shapes_survive_a_wide_merge_tolerance() {
+        let mut s = Sketch::default();
+        let a = s.add_arc(V2::ZERO, v2(0.3, 0.0), v2(0.0, 0.3), 1.0);
+        let pts = s.curves[a].points();
+        assert!(pts[0] != pts[1] && pts[1] != pts[2] && pts[0] != pts[2], "{pts:?}");
+        let mut s = Sketch::default();
+        s.append_drawn(&[Contour::rect(v2(0.0, 0.0), v2(0.5, 0.5))], 1.0, 4.0);
+        assert_eq!(s.points.len(), 4);
+        assert_eq!(closed_loops(&s), 1);
+        assert!((s.contours()[0].area().abs() - 0.25).abs() < 1e-9);
+        // A new shape still snaps onto what was there.
+        s.append_contours(&[Contour::polyline(&[v2(0.6, 0.5), v2(20.0, 20.0)], false)], 0.2);
+        assert_eq!(s.points.len(), 5);
+    }
+
+    #[test]
+    fn k15_trim_keeps_tangency_and_drops_loose_points() {
+        // A level line resting on two circles, cut in the middle: each half keeps its circle.
+        let mut s = Sketch::default();
+        let l = s.add_line(v2(0.0, 0.0), v2(100.0, 0.0), 1e-6);
+        let c1 = s.add_circle(v2(20.0, 5.0), 5.0, 1e-6);
+        let c2 = s.add_circle(v2(80.0, 5.0), 5.0, 1e-6);
+        s.add_line(v2(40.0, -10.0), v2(40.0, 10.0), 1e-6);
+        s.add_line(v2(60.0, -10.0), v2(60.0, 10.0), 1e-6);
+        s.constraints.extend([Constraint::Tangent(l, c1), Constraint::Tangent(l, c2)]);
+        s.trim_at(v2(50.0, 0.0), 1.0).unwrap();
+        let rest = s.curves.len() - 1;
+        assert!(s.constraints.contains(&Constraint::Tangent(l, c1)), "{:?}", s.constraints);
+        assert!(s.constraints.contains(&Constraint::Tangent(rest, c2)), "{:?}", s.constraints);
+        assert!(s.solve(None).converged);
+        // Cutting away the end a tangency was on drops it, and no loose point stays behind.
+        s.trim_at(v2(10.0, 0.0), 1.0).unwrap();
+        let used = |s: &Sketch, p: usize| s.curves.iter().any(|c| c.points().contains(&p)) || s.constraints.iter().any(|k| constraint_points(k).contains(&p));
+        assert!((0..s.points.len()).all(|p| used(&s, p)), "{:?}", s.points);
     }
 }
