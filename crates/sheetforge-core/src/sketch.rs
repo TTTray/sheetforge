@@ -138,6 +138,10 @@ pub struct Sketch {
     /// Curves used only as references (centre lines etc.): solved, drawn dashed, never cut.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub construction: Vec<usize>,
+    /// Where each dimension's text was put, as an offset from what it measures (same order as
+    /// `constraints`; missing or None = placed automatically). Only for show.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<Option<V2>>,
 }
 
 /// A sketch as it is stored, before older meanings are brought up to date.
@@ -148,11 +152,13 @@ struct SketchFile {
     constraints: Vec<Constraint>,
     #[serde(default)]
     construction: Vec<usize>,
+    #[serde(default)]
+    labels: Vec<Option<V2>>,
 }
 
 impl From<SketchFile> for Sketch {
     fn from(f: SketchFile) -> Sketch {
-        let mut s = Sketch { points: f.points, curves: f.curves, constraints: f.constraints, construction: f.construction };
+        let mut s = Sketch { points: f.points, curves: f.curves, constraints: f.constraints, construction: f.construction, labels: f.labels };
         if s.indices_ok() {
             s.upgrade_angles();
         }
@@ -704,8 +710,9 @@ impl Sketch {
     /// Add freshly drawn contours: like `append_contours`, but lines drawn within a few degrees of
     /// level or plumb get a Horizontal/Vertical constraint (and are straightened by the solve).
     pub fn append_drawn(&mut self, cs: &[Contour], tol: f64, snap_deg: f64) -> Vec<usize> {
-        let before = self.curves.len();
+        let (points, before) = (self.points.len(), self.curves.len());
         self.append_contours(cs, tol);
+        self.attach_new(points, before);
         let lim = snap_deg.to_radians().tan();
         for i in before..self.curves.len() {
             if let Curve::Line { a, b } = self.curves[i] {
@@ -715,6 +722,10 @@ impl Sketch {
                 }
                 let d = self.points[b].p - self.points[a].p;
                 if d.len() < 1e-6 {
+                    continue;
+                }
+                // Drawn between two points that were already there: leave it at their angle.
+                if a < points && b < points && d.x.abs().min(d.y.abs()) > 1e-6 {
                     continue;
                 }
                 if d.y.abs() <= d.x.abs() * lim {
@@ -950,6 +961,9 @@ impl Sketch {
             {
                 k.set_value(v * s);
             }
+        }
+        for l in self.labels.iter_mut().flatten() {
+            *l = xf.apply(*l) - xf.apply(V2::ZERO);
         }
         // Horizontal / vertical are about the sheet's axes, not the shape: after a quarter turn
         // they swap, after a half turn they stay, and at any other angle they no longer hold
