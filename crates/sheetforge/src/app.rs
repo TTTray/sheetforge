@@ -105,6 +105,8 @@ pub enum Pending {
 pub struct App {
     /// The strip above the drawing says what to do, so the drawing itself needn't.
     pub hint_in_strip: bool,
+    /// A phone or a narrow window: side panels lie over the drawing.
+    pub small_screen: bool,
     /// Waiting for the user to answer "Save changes?".
     pub pending: Option<Pending>,
     /// The user chose to quit (after saving or "Don't save"): let the window close.
@@ -387,6 +389,7 @@ impl App {
             inbox_watch: Default::default(),
             sketch_edit: None,
             hint_in_strip: false,
+            small_screen: false,
             egui_ctx: cc.egui_ctx.clone(),
             show_left: true,
             show_right: true,
@@ -2828,6 +2831,7 @@ impl eframe::App for App {
 
         self.touch_style(&ctx);
         let narrow = self.narrow(&ctx);
+        self.small_screen = narrow;
         // Small screen (phone, small tablet): start with the side panels folded away.
         if !self.layout_checked {
             self.layout_checked = true;

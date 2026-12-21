@@ -172,7 +172,8 @@ impl App {
         if self.tool != Tool::Select && !self.tool.sketches() {
             self.tool = Tool::Select;
         }
-        self.show_right = !self.ix.touch;
+        // On a small screen the panel would cover the drawing.
+        self.show_right = !self.small_screen;
         self.status("Sketch open. Draw it roughly, then use Dimension to type the sizes.".into());
     }
 

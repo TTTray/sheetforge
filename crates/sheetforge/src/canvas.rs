@@ -656,9 +656,10 @@ impl App {
             painter.line_segment([pos2(rect.left(), s.y), pos2(rect.right(), s.y)], st);
             painter.line_segment([pos2(s.x, rect.top()), pos2(s.x, rect.bottom())], st);
             let u = self.doc.units;
+            let left = s.x + 130.0 > rect.right();
             painter.text(
-                s + vec2(12.0, 12.0),
-                egui::Align2::LEFT_TOP,
+                s + vec2(if left { -12.0 } else { 12.0 }, 12.0),
+                if left { egui::Align2::RIGHT_TOP } else { egui::Align2::LEFT_TOP },
                 format!("{}, {}", u.fmt(snapped.x), u.fmt(snapped.y)),
                 egui::FontId::monospace(11.0),
                 theme::TEXT_DIM,
@@ -2415,7 +2416,17 @@ impl App {
             },
         };
         // Below the cursor's coordinate readout.
-        let mut pos = self.view.w2s(cur) + vec2(16.0, 36.0);
+        let at = self.view.w2s(cur);
+        let mut pos = at + vec2(16.0, 36.0);
+        // Near the right or bottom edge they go to the other side of the pointer.
+        let room = p.clip_rect();
+        let wide = if self.ix.inline.iter().all(|t| t.is_empty()) { 190.0 } else { 130.0 };
+        if pos.x + wide > room.right() {
+            pos.x = (at.x - 16.0 - wide).max(room.left() + 6.0);
+        }
+        if pos.y + 23.0 * fields.len() as f32 + 16.0 > room.bottom() {
+            pos.y = at.y - 23.0 * fields.len() as f32 - 30.0;
+        }
         for (i, name) in fields.iter().enumerate() {
             let typed = &self.ix.inline[i];
             let focus = i == self.ix.inline_focus.min(fields.len() - 1);
