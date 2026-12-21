@@ -137,7 +137,7 @@ pub fn commands() -> Vec<CommandInfo> {
         CommandInfo { name: "save_part", description: "Save shapes (ids) to the user's parts library under name.", schema: || obj(json!({"ids": {"type": "array"}, "name": {"type": "string"}}), &["ids", "name"]) },
         CommandInfo { name: "sketch_from_shapes", description: "Convert shapes into one constraint sketch (points shared by lines/arcs, H/V and tangent constraints added). Returns the sketch id and its info.", schema: || obj(json!({"ids": {"type": "array"}}), &["ids"]) },
         CommandInfo { name: "sketch_info", description: "A sketch's points [x,y], curves (line a b / arc c a b / circle c r), constraints with index and value, and degrees of freedom.", schema: || obj(json!({"id": {"type": "integer"}}), &["id"]) },
-        CommandInfo { name: "sketch_constrain", description: "Add a constraint to sketch id. kind: horizontal|vertical (curve) · parallel|perpendicular|equal|tangent (curves a,b) · coincident (points a,b) · point_on_curve (point, curve) · midpoint (point, curve) · distance|hdistance|vdistance (points a,b, value) · length|radius (curve, value) · angle (curves a,b, value degrees) · symmetric (points a,b, curve = mirror line) · construction (curve; toggles reference geometry that is never cut) · fix (point). Lengths in doc units. Fails (and is not added) if it conflicts.", schema: || obj(json!({"id": {"type": "integer"}, "kind": {"type": "string"}, "a": {"type": "integer"}, "b": {"type": "integer"}, "point": {"type": "integer"}, "curve": {"type": "integer"}, "value": {"type": "number"}}), &["id", "kind"]) },
+        CommandInfo { name: "sketch_constrain", description: "Add a constraint to sketch id. kind: horizontal|vertical (curve) · parallel|perpendicular|equal|tangent (curves a,b) · coincident (points a,b) · point_on_curve (point, curve) · midpoint (point, curve) · distance|hdistance|vdistance (points a,b, value) · length|radius (curve, value) · concentric|collinear (curves a,b) · diameter (curve, value) · point_line_distance (point, curve, value) · line_distance (curves a,b, value) · angle (curves a,b, value degrees; measured at the shared corner) · symmetric (points a,b, curve = mirror line) · construction (curve; toggles reference geometry that is never cut) · fix (point). Lengths in doc units. Fails (and is not added) if it conflicts.", schema: || obj(json!({"id": {"type": "integer"}, "kind": {"type": "string"}, "a": {"type": "integer"}, "b": {"type": "integer"}, "point": {"type": "integer"}, "curve": {"type": "integer"}, "value": {"type": "number"}}), &["id", "kind"]) },
         CommandInfo { name: "sketch_edit", description: "Edit sketch id. op: fillet (point, radius: rounds the corner where two lines meet, tangent + radius dimension) · mirror (curves [..], axis = line: copies tied by symmetry) · offset (curves [..], distance; + = outward/left, circles stay concentric). Lengths in doc units. Returns new curve indices.", schema: || obj(json!({"id": {"type": "integer"}, "op": {"type": "string", "enum": ["fillet", "mirror", "offset"]}, "point": {"type": "integer"}, "radius": {"type": "number"}, "curves": {"type": "array"}, "axis": {"type": "integer"}, "distance": {"type": "number"}}), &["id", "op"]) },
         CommandInfo { name: "sketch_set_dimension", description: "Change dimension number `index` of sketch id to value (doc units or degrees) and re-solve.", schema: || obj(json!({"id": {"type": "integer"}, "index": {"type": "integer"}, "value": {"type": "number"}}), &["id", "index", "value"]) },
         CommandInfo { name: "toolpath", description: "Generate toolpaths; returns cuts, pierces, lengths, time estimate and warnings.", schema: || obj(json!({}), &[]) },
@@ -1333,6 +1333,11 @@ fn execute_inner(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> R
                     "length" => K::Length(need(a)?, lenv()?),
                     "radius" => K::Radius(need(a)?, lenv()?),
                     "angle" => K::Angle(need(a)?, need(b)?, val.ok_or("missing value")?),
+                    "concentric" => K::Concentric(need(a)?, need(b)?),
+                    "collinear" => K::Collinear(need(a)?, need(b)?),
+                    "diameter" => K::Diameter(need(a)?, lenv()?),
+                    "point_line_distance" => K::PointLineDistance(need(gi("point"))?, need(gi("curve"))?, lenv()?),
+                    "line_distance" => K::LineDistance(need(a)?, need(b)?, lenv()?),
                     "symmetric" => K::Symmetric(need(a)?, need(b)?, need(gi("curve"))?),
                     "construction" => {
                         let ci = need(gi("curve").or(a))?;
@@ -1361,7 +1366,7 @@ fn execute_inner(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> R
                 let nc = sk.curves.len();
                 let ok_idx = match k {
                     K::Coincident(x, y) | K::Distance(x, y, _) | K::HDistance(x, y, _) | K::VDistance(x, y, _) => x < np && y < np,
-                    K::PointOnCurve(x, y) | K::Midpoint(x, y) => x < np && y < nc,
+                    K::PointOnCurve(x, y) | K::Midpoint(x, y) | K::PointLineDistance(x, y, _) => x < np && y < nc,
                     K::Symmetric(x, y, c) => x < np && y < np && c < nc,
                     _ => k.curves().iter().all(|&c| c < nc),
                 };

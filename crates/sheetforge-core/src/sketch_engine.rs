@@ -1,0 +1,314 @@
+//! The bridge to SolidCraft's sketch engine (`solidcraft-sketch`): our sketch is copied into the
+//! engine's, solved there, and the positions and radii are copied back. Points and curves map
+//! one to one. Constraints don't: some need two engine constraints, and some never reach the
+//! engine at all, so each engine constraint remembers which of ours it came from.
+
+use crate::geom::{V2, v2};
+use crate::sketch::{Constraint, Curve, SketchState, SolveReport, Sketch};
+use solidcraft_math::{Vec2, Vec2Geom};
+use solidcraft_sketch as engine;
+use solidcraft_sketch::{Analysis, ConstraintKind as E, CurveKind, Hold};
+
+/// Residuals below this (mm) count as satisfied: the engine's own acceptance limit.
+const ACCEPT: f64 = 1e-6;
+
+struct Bridge {
+    eng: engine::Sketch,
+    /// Per engine constraint: the index of ours it stands for.
+    owner: Vec<usize>,
+    /// Exact copies of an earlier constraint.
+    duplicate: Vec<usize>,
+    /// Dimensions with a value nothing can have (a negative length).
+    bad: Vec<usize>,
+}
+
+fn to_vec(p: V2) -> Vec2 {
+    Vec2::new(p.x, p.y)
+}
+
+fn point(id: usize, p: V2, fixed: bool) -> engine::SPoint {
+    engine::SPoint { id: format!("p{id}"), pos: to_vec(p), fixed, link: None, exprs: None, construction: false }
+}
+
+fn curve(id: usize, kind: CurveKind, construction: bool) -> engine::Curve {
+    engine::Curve { id: format!("c{id}"), kind, construction, reversed: false, link: None, centerline: false, fixed: false, infinite: false, spline_handle_of: None, spline_control_polygon_of: None, cut_from: None }
+}
+
+/// The engine constraints that say what `k` says. None: it doesn't apply (wrong kind of curve,
+/// or the two things are already one), so the sketch solves as if it weren't there.
+/// `Err`: the value is impossible.
+fn translate(s: &Sketch, k: Constraint) -> Result<Vec<E>, ()> {
+    let line = |c: usize| matches!(s.curves[c], Curve::Line { .. });
+    let round = |c: usize| !line(c);
+    let size = |v: f64| if v.is_finite() && v >= 0.0 { Ok(v) } else { Err(()) };
+    let lines = |a: usize, b: usize| a != b && line(a) && line(b);
+    let one = |e: E| Ok(vec![e]);
+    let none = || Ok(vec![]);
+    match k {
+        // The UI merges the points themselves, which leaves nothing to hold.
+        Constraint::Coincident(p, q) if p != q => one(E::Coincident { p, q }),
+        Constraint::Horizontal(l) if line(l) => one(E::Horizontal { l }),
+        Constraint::Vertical(l) if line(l) => one(E::Vertical { l }),
+        Constraint::Parallel(a, b) if lines(a, b) => one(E::Parallel { a, b }),
+        Constraint::Perpendicular(a, b) if lines(a, b) => one(E::Perpendicular { a, b }),
+        Constraint::Collinear(a, b) if lines(a, b) => one(E::Collinear { a, b }),
+        Constraint::Equal(a, b) if a != b && line(a) == line(b) => one(E::Equal { a, b }),
+        Constraint::Tangent(a, b) if a != b && (round(a) || round(b)) => one(E::Tangent { a, b }),
+        Constraint::Concentric(a, b) if a != b && round(a) && round(b) => one(E::Concentric { a, b }),
+        Constraint::PointOnCurve(p, c) if !s.curves[c].points().contains(&p) => one(E::PointOnCurve { p, c }),
+        Constraint::Midpoint(p, l) if line(l) && !s.curves[l].points().contains(&p) => one(E::Midpoint { p, l }),
+        Constraint::Symmetric(p, q, l) if p != q && line(l) => one(E::Symmetric { p, q, l }),
+        Constraint::Distance(p, q, v) if p != q => one(E::Distance { p, q, value: size(v)? }),
+        Constraint::HDistance(p, q, v) if p != q => one(E::DistanceX { p, q, value: size(v)? }),
+        Constraint::VDistance(p, q, v) if p != q => one(E::DistanceY { p, q, value: size(v)? }),
+        Constraint::Length(c, v) if line(c) => one(E::Length { l: c, value: size(v)? }),
+        // On an arc or circle a length has always meant the radius.
+        Constraint::Length(c, v) => one(E::Radius { c, value: size(v)? }),
+        Constraint::Radius(c, v) if line(c) => one(E::Length { l: c, value: size(v)? }),
+        Constraint::Radius(c, v) => one(E::Radius { c, value: size(v)? }),
+        Constraint::Diameter(c, v) if round(c) => one(E::Diameter { c, value: size(v)? }),
+        Constraint::PointLineDistance(p, l, v) if line(l) && !s.curves[l].points().contains(&p) => one(E::PointLineDistance { p, l, value: size(v)? }),
+        Constraint::LineDistance(a, b, v) if lines(a, b) => {
+            let value = size(v)?;
+            let Curve::Line { a: p, .. } = s.curves[b] else { return none() };
+            let mut out = vec![E::Parallel { a, b }];
+            // Lines that share the measured end can only be that far apart by coming off it.
+            if !s.curves[a].points().contains(&p) {
+                out.push(E::PointLineDistance { p, l: a, value });
+            }
+            Ok(out)
+        }
+        Constraint::Angle(a, b, deg) if lines(a, b) => {
+            if !deg.is_finite() {
+                return Err(());
+            }
+            let Some((d1, d2)) = s.dir(a).zip(s.dir(b)) else { return none() };
+            // Between two lines the angle is 0 to 180: 270 means 90, 200 means 160.
+            let want = deg.abs().rem_euclid(360.0);
+            let want = if want > 180.0 { 360.0 - want } else { want };
+            // Head to tail lines show the supplement of the angle between their directions.
+            let want = if s.head_to_tail(a, b) { 180.0 - want } else { want };
+            // Keep the side the lines are on now.
+            let sign = if d1.cross(d2) < 0.0 { -1.0 } else { 1.0 };
+            one(E::Angle { a, b, value: sign * want.to_radians(), flip: false })
+        }
+        _ => none(),
+    }
+}
+
+fn build(s: &Sketch) -> Bridge {
+    let mut eng = engine::Sketch::new();
+    eng.points = s.points.iter().enumerate().map(|(i, p)| point(i, p.p, p.fixed)).collect::<Vec<_>>().into();
+    eng.curves = s
+        .curves
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let kind = match *c {
+                Curve::Line { a, b } => CurveKind::Line { a, b },
+                Curve::Arc { c, a, b } => CurveKind::Arc { c, a, b },
+                Curve::Circle { c, r } => CurveKind::Circle { c, r },
+            };
+            curve(i, kind, s.construction.contains(&i))
+        })
+        .collect::<Vec<_>>()
+        .into();
+    let mut out = Bridge { eng, owner: vec![], duplicate: vec![], bad: vec![] };
+    let mut seen = std::collections::HashSet::new();
+    for (i, &k) in s.constraints.iter().enumerate() {
+        if !seen.insert(format!("{k:?}")) {
+            out.duplicate.push(i);
+            continue;
+        }
+        match translate(s, k) {
+            Ok(kinds) => {
+                for kind in kinds {
+                    let id = format!("k{}", out.owner.len());
+                    out.eng.constraints.push(engine::Constraint { id, kind, param: None, driven: false, driven_param: None, text: None, tolerance: None, role: Default::default(), count: None });
+                    out.owner.push(i);
+                }
+            }
+            Err(()) => out.bad.push(i),
+        }
+    }
+    out
+}
+
+impl Bridge {
+    /// Our constraint indices for the engine's ids.
+    fn ours(&self, ids: &[String]) -> Vec<usize> {
+        let mut out: Vec<usize> = ids.iter().filter_map(|id| id.strip_prefix('k')?.parse::<usize>().ok()).filter_map(|n| self.owner.get(n).copied()).collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// Copy solved positions and circle radii back.
+fn write_back(s: &mut Sketch, eng: &engine::Sketch) {
+    for (p, q) in s.points.iter_mut().zip(eng.points.iter()) {
+        p.p = v2(q.pos.x, q.pos.y);
+    }
+    for (c, d) in s.curves.iter_mut().zip(eng.curves.iter()) {
+        if let (Curve::Circle { r, .. }, CurveKind::Circle { r: nr, .. }) = (c, &d.kind) {
+            *r = *nr;
+        }
+    }
+}
+
+/// With no constraints the only thing to hold is each arc's two ends on one circle.
+fn arcs_consistent(s: &Sketch) -> bool {
+    s.curves.iter().all(|c| match *c {
+        Curve::Arc { c, a, b } => (s.points[a].p.dist(s.points[c].p) - s.points[b].p.dist(s.points[c].p)).abs() < ACCEPT,
+        _ => true,
+    })
+}
+
+/// Which points can still move, when there are no constraints at all: every one that isn't fixed.
+fn free_dof(s: &Sketch) -> usize {
+    let free = s.points.iter().filter(|p| !p.fixed).count();
+    let circles = s.curves.iter().filter(|c| matches!(c, Curve::Circle { .. })).count();
+    let arcs = s.curves.iter().filter(|c| matches!(c, Curve::Arc { .. }) && c.points().iter().any(|&p| !s.points[p].fixed)).count();
+    (2 * free + circles).saturating_sub(arcs)
+}
+
+/// Solve a copy of `eng` and return it with the engine's report.
+fn run(eng: &engine::Sketch, hold: &Hold, reference: Option<&[Vec2]>, analysis: Analysis) -> (engine::Sketch, engine::SolveReport) {
+    let mut copy = eng.clone();
+    let report = engine::solve_with(&mut copy, hold, reference, analysis, None);
+    (copy, report)
+}
+
+/// Too big for the engine to iterate on: it may still be satisfied as it stands.
+fn satisfied(eng: &engine::Sketch) -> bool {
+    (0..eng.constraints.len()).all(|i| engine::constraint_residual(eng, i).is_none_or(|r| r.abs() < ACCEPT))
+}
+
+/// Whether a solve met its constraints by squeezing a line down to nothing.
+fn collapsed(before: &Sketch, after: &engine::Sketch) -> bool {
+    before.curves.iter().any(|c| match *c {
+        Curve::Line { a, b } => {
+            let was = before.points[a].p.dist(before.points[b].p);
+            let is = after.points.get(a).zip(after.points.get(b)).map(|(p, q)| p.pos.dist(q.pos));
+            was > 1e-4 && is.is_some_and(|d| d < 1e-4)
+        }
+        _ => false,
+    })
+}
+
+fn failed(dof: usize) -> SolveReport {
+    SolveReport { converged: false, residual: f64::MAX, dof, iterations: 0 }
+}
+
+pub(crate) fn solve(s: &mut Sketch, drag: Option<(usize, V2)>) -> SolveReport {
+    if !s.indices_ok() {
+        return failed(0);
+    }
+    if let Some((p, t)) = drag
+        && p < s.points.len()
+        && !s.points[p].fixed
+        && t.x.is_finite()
+        && t.y.is_finite()
+    {
+        return pull(s, p, t);
+    }
+    if s.constraints.is_empty() && arcs_consistent(s) {
+        return SolveReport { converged: true, residual: 0.0, dof: free_dof(s), iterations: 0 };
+    }
+    let b = build(s);
+    let (solved, r) = run(&b.eng, &Hold::default(), None, Analysis::Freedom);
+    let converged = b.bad.is_empty() && (r.ok() || r.oversized.is_some() && satisfied(&b.eng) && arcs_consistent(s));
+    if converged && r.ok() {
+        write_back(s, &solved);
+    }
+    SolveReport { converged, residual: if converged { 0.0 } else { r.max_residual }, dof: r.dof, iterations: r.iterations }
+}
+
+/// Drag point `p` toward `t`. The constraints stay satisfied and everything else moves as little
+/// as it can; a point that can't reach the target goes as near as it is allowed.
+fn pull(s: &mut Sketch, p: usize, t: V2) -> SolveReport {
+    let b = build(s);
+    let from = s.points[p].p;
+    let reference: Vec<Vec2> = b.eng.points.iter().map(|q| q.pos).collect();
+    let hold = Hold { points: vec![p], radii: vec![] };
+    let held = |at: V2| -> Option<engine::Sketch> {
+        let mut eng = b.eng.clone();
+        eng.points.get_mut(p)?.pos = to_vec(at);
+        let r = engine::solve_with(&mut eng, &hold, Some(&reference), Analysis::StatusOnly, None);
+        (r.ok() && !collapsed(s, &eng)).then_some(eng)
+    };
+    let mut found = held(t);
+    if found.is_none() {
+        // The target itself is out of reach: walk the point as far toward it as the
+        // constraints let it go.
+        let (mut base, r) = run(&b.eng, &Hold::default(), None, Analysis::StatusOnly);
+        if r.ok() {
+            let size = s.points.iter().map(|q| q.p.dist(from)).fold(0.0, f64::max);
+            let step = from.dist(t).min(size * 0.25).max(0.1);
+            let mut walked = base.clone();
+            if engine::move_point_towards(&mut walked, p, to_vec(t), step, None, |_, after| !collapsed(s, after)) {
+                base = walked;
+            } else if let Some(partial) = [0.5, 0.25, 0.1].iter().find_map(|&f| held(from.lerp(t, f))) {
+                base = partial;
+            }
+            found = Some(base);
+        }
+    }
+    let Some(eng) = found else {
+        let (_, r) = run(&b.eng, &Hold::default(), None, Analysis::Freedom);
+        return failed(r.dof);
+    };
+    write_back(s, &eng);
+    let (_, r) = run(&eng, &Hold::default(), None, Analysis::Freedom);
+    SolveReport { converged: r.ok() && b.bad.is_empty(), residual: r.max_residual, dof: r.dof, iterations: r.iterations }
+}
+
+pub(crate) fn dof(s: &Sketch) -> usize {
+    if !s.indices_ok() {
+        return 0;
+    }
+    if s.constraints.is_empty() && arcs_consistent(s) {
+        return free_dof(s);
+    }
+    let b = build(s);
+    run(&b.eng, &Hold::default(), None, Analysis::Freedom).1.dof
+}
+
+pub(crate) fn state(s: &Sketch) -> SketchState {
+    if !s.indices_ok() {
+        return SketchState { point_fixed: vec![false; s.points.len()], curve_fixed: vec![false; s.curves.len()], ..Default::default() };
+    }
+    if s.constraints.is_empty() && arcs_consistent(s) {
+        let point_fixed: Vec<bool> = s.points.iter().map(|p| p.fixed).collect();
+        let curve_fixed = s.curves.iter().map(|c| !matches!(c, Curve::Circle { .. }) && c.points().iter().all(|&p| point_fixed[p])).collect();
+        return SketchState { converged: true, dof: free_dof(s), point_fixed, curve_fixed, conflicting: vec![], redundant: vec![] };
+    }
+    let b = build(s);
+    let (_, r) = run(&b.eng, &Hold::default(), None, Analysis::Full);
+    let converged = b.bad.is_empty() && (r.ok() || r.oversized.is_some() && satisfied(&b.eng) && arcs_consistent(s));
+    let mut conflicting = b.bad.clone();
+    if !converged {
+        conflicting.extend(b.ours(&r.failing));
+    }
+    conflicting.sort_unstable();
+    conflicting.dedup();
+    // One of ours is redundant only when every engine constraint standing for it is.
+    let spare: std::collections::HashSet<&str> = r.redundant.iter().map(String::as_str).collect();
+    let mut adds = vec![false; s.constraints.len()];
+    let mut is_spare = vec![false; s.constraints.len()];
+    for (c, &i) in b.eng.constraints.iter().zip(&b.owner) {
+        if spare.contains(c.id.as_str()) {
+            is_spare[i] = true;
+        } else {
+            adds[i] = true;
+        }
+    }
+    let mut redundant: Vec<usize> = (0..s.constraints.len()).filter(|&i| is_spare[i] && !adds[i]).chain(b.duplicate.iter().copied()).collect();
+    redundant.retain(|i| !conflicting.contains(i));
+    redundant.sort_unstable();
+    let fit = |mut v: Vec<bool>, n: usize| {
+        v.resize(n, false);
+        v
+    };
+    SketchState { converged, dof: r.dof, point_fixed: fit(r.point_determined, s.points.len()), curve_fixed: fit(r.curve_determined, s.curves.len()), conflicting, redundant }
+}

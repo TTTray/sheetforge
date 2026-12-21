@@ -18,6 +18,7 @@ pub mod raster;
 pub mod script;
 pub mod sim;
 pub mod sketch;
+mod sketch_engine;
 pub mod text;
 pub mod control_auth;
 pub mod util;
