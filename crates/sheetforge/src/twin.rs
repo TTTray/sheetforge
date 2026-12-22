@@ -175,9 +175,9 @@ fn f3(v: V3) -> [f32; 3] {
 const IN: f64 = 25.4;
 const SHEET: Color32 = Color32::from_rgb(150, 158, 168);
 
-/// CrossFire PRO-style open frame, to the published size: 69.5″ × 54.2″ overall, 30.4″ to the
-/// top of the gantry rails, 2″ square legs 62.5″ × 29″ outside to outside (for a 48″ × 30″ bed;
-/// other bed sizes stretch it). Returns (frame, slats, sheet) layers.
+/// CrossFire PRO-style open frame. For a PRO's 48.25″ × 33.3″ of travel it comes to the published
+/// 69.5″ × 54.2″ overall and 30.4″ high, on 2″ square legs 62¾″ × 29⅛″ outside to outside; other
+/// bed sizes stretch it. Returns (frame, slats, sheet) layers.
 fn pro_static(m: &Machine, sheet: (f64, f64, f64)) -> (Mesh, Mesh, Mesh) {
     let t = &m.twin;
     let (bw, bh) = (m.bed_w, m.bed_h);
@@ -188,9 +188,9 @@ fn pro_static(m: &Machine, sheet: (f64, f64, f64)) -> (Mesh, Mesh, Mesh) {
     let mut s = Mesh::new();
     let mut sl = Mesh::new();
     let mut sh = Mesh::new();
-    // Leg spacing grows with the bed: 62.5″ for 48″ wide, 29″ for 30″ deep.
+    // Leg spacing grows with the bed: 62.75″ wide and 29.13″ deep on a PRO.
     let lx = bw * 0.5 + 7.25 * IN; // outer half-width
-    let ly = bh * 0.5 - 0.5 * IN; // outer half-depth
+    let ly = (bh * 0.5 - 2.085 * IN).max(4.0 * IN); // outer half-depth
     let rail_top = 0.6 * IN; // top of the linear rails (slat tops are z = 0)
     let floor = rail_top - 30.4 * IN;
     for (sx, sy) in [(-1.0, -1.0), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
@@ -206,7 +206,7 @@ fn pro_static(m: &Machine, sheet: (f64, f64, f64)) -> (Mesh, Mesh, Mesh) {
         s.cuboid(v3(cx - lx - 1.5 * IN, y - 1.0 * IN, -7.0 * IN), v3(cx + lx + 1.5 * IN, y + 1.0 * IN, -4.0 * IN), frame);
     }
     // End beams the gantry rides on, longer than the legs are apart (they overhang).
-    let ey = bh * 0.5 + 8.0 * IN; // half-length of the end beams
+    let ey = bh * 0.5 + 10.45 * IN; // half-length of the end beams
     for sx in [-1.0, 1.0] {
         let x = cx + sx * (lx + 0.5 * IN);
         s.cuboid(v3(x - 1.0 * IN, cy - ey, -3.0 * IN), v3(x + 1.0 * IN, cy + ey, 0.0), frame);
@@ -267,7 +267,7 @@ fn pro_moving(m: &Machine, tip: V3, torch_on: bool) -> Mesh {
         s.cuboid(v3(xo.min(xo + sx * 0.5 * IN), yb - 4.0 * IN, 0.2 * IN), v3(xo.max(xo + sx * 0.5 * IN), yb + 4.0 * IN, bz1 + 1.0 * IN), gantry);
         // NEMA 23 motor sticking out, with its silver end cap.
         let m0 = xo + sx * 0.5 * IN;
-        let m1 = m0 + sx * 3.0 * IN;
+        let m1 = m0 + sx * 1.375 * IN;
         s.cuboid(v3(m0.min(m1), yb - 1.15 * IN, 2.0 * IN), v3(m0.max(m1), yb + 1.15 * IN, 4.3 * IN), motor);
     }
     // Beam.
@@ -368,6 +368,18 @@ fn c3(c: [u8; 3]) -> Color32 {
     Color32::from_rgb(c[0], c[1], c[2])
 }
 
+/// How far a simple table reaches past its cutting area at each side, and at front and back (mm).
+/// From Langmuir's footprints: XR 62.4″ × 108″ around 48″ × 96″, CrossFire 44.2″ × 42.5″ around
+/// 25″ × 23″ (and XL 44.2″ × 52.5″ around 25″ × 33″).
+fn margins(f: FrameStyle) -> (f64, f64) {
+    match f {
+        FrameStyle::FullTable => (182.0, 152.0),
+        FrameStyle::Benchtop => (244.0, 248.0),
+        FrameStyle::OpenFrame => (110.0, 110.0),
+        FrameStyle::Diy => (100.0, 100.0),
+    }
+}
+
 /// The table that never moves, in layers drawn bottom-up: (frame + tray + rails, slats, sheet).
 fn static_scene(m: &Machine, sheet: (f64, f64, f64), slats: bool) -> (Mesh, Mesh, Mesh) {
     if m.twin.frame == FrameStyle::OpenFrame {
@@ -380,13 +392,14 @@ fn static_scene(m: &Machine, sheet: (f64, f64, f64), slats: bool) -> (Mesh, Mesh
     let mut sh_mesh = Mesh::new();
     let frame = c3(t.frame_color);
     let steel = Color32::from_rgb(120, 126, 134);
-    let (margin, leg, leg_h, tray_d, rail) = match t.frame {
-        FrameStyle::OpenFrame => (110.0, 50.0, 760.0, 150.0, 50.0),
-        FrameStyle::Benchtop => (90.0, 40.0, 110.0, 90.0, 40.0),
-        FrameStyle::FullTable => (160.0, 90.0, 820.0, 220.0, 80.0),
-        FrameStyle::Diy => (100.0, 40.0, 700.0, 120.0, 40.0),
+    let (leg, leg_h, tray_d, rail) = match t.frame {
+        FrameStyle::OpenFrame => (50.0, 760.0, 150.0, 50.0),
+        FrameStyle::Benchtop => (40.0, 110.0, 90.0, 40.0),
+        FrameStyle::FullTable => (90.0, 820.0, 220.0, 80.0),
+        FrameStyle::Diy => (40.0, 700.0, 120.0, 40.0),
     };
-    let (x0, y0, x1, y1) = (-margin, -margin, bw + margin, bh + margin);
+    let (mx, my) = margins(t.frame);
+    let (x0, y0, x1, y1) = (-mx, -my, bw + mx, bh + my);
     // Legs.
     for (lx, ly) in [(x0, y0), (x1 - leg, y0), (x0, y1 - leg), (x1 - leg, y1 - leg)] {
         s.cuboid(v3(lx, ly, -leg_h), v3(lx + leg, ly + leg, -60.0), frame);
@@ -398,10 +411,19 @@ fn static_scene(m: &Machine, sheet: (f64, f64, f64), slats: bool) -> (Mesh, Mesh
     }
     // Water tray.
     if t.water_tray {
+        // Around the cutting area, on two cross bars when the frame stands farther out.
         let tray = Color32::from_rgb(44, 52, 60);
-        s.cuboid(v3(x0 + 10.0, y0 + 10.0, -60.0 - tray_d), v3(x1 - 10.0, y1 - 10.0, -60.0), tray);
+        let (rx, ry) = ((mx - 10.0).min(70.0), (my - 10.0).min(70.0));
+        s.cuboid(v3(-rx, -ry, -60.0 - tray_d), v3(bw + rx, bh + ry, -60.0), tray);
+        if mx > 90.0 {
+            for y in [bh * 0.2, bh * 0.8] {
+                s.cuboid(v3(x0, y - 20.0, -60.0), v3(-rx, y + 20.0, -30.0), frame);
+                s.cuboid(v3(bw + rx, y - 20.0, -60.0), v3(x1, y + 20.0, -30.0), frame);
+            }
+        }
         // Water surface just under the slats.
-        s.quad(v3(x0 + 14.0, y0 + 14.0, -59.0), v3(x1 - 14.0, y0 + 14.0, -59.0), v3(x1 - 14.0, y1 - 14.0, -59.0), v3(x0 + 14.0, y1 - 14.0, -59.0), Color32::from_rgb(40, 78, 104));
+        let (wx, wy) = (rx - 4.0, ry - 4.0);
+        s.quad(v3(-wx, -wy, -59.0), v3(bw + wx, -wy, -59.0), v3(bw + wx, bh + wy, -59.0), v3(-wx, bh + wy, -59.0), Color32::from_rgb(40, 78, 104));
     }
     // Top frame rails around the bed.
     s.cuboid(v3(x0, y0, -60.0), v3(x1, y0 + rail, -20.0), frame);
@@ -436,12 +458,7 @@ fn moving_scene(m: &Machine, tip: V3, torch_on: bool) -> Mesh {
     let gantry = c3(t.gantry_color);
     let dark = Color32::from_rgb(34, 36, 40);
     let alu = Color32::from_rgb(170, 176, 184);
-    let margin = match t.frame {
-        FrameStyle::FullTable => 160.0,
-        FrameStyle::Benchtop => 90.0,
-        FrameStyle::OpenFrame => 110.0,
-        FrameStyle::Diy => 100.0,
-    };
+    let margin = margins(t.frame).0;
     let (x0, x1) = (-margin + 8.0, m.bed_w + margin - 8.0);
     let body_bot = tip.z + t.nozzle_len;
     let body_top = body_bot + t.torch_len;
@@ -1242,6 +1259,25 @@ fn hash(x: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The simple tables come out at Langmuir's published footprints (inches, within an inch).
+    #[test]
+    fn simple_tables_have_the_published_footprints() {
+        for (name, w, d) in [("PRO 4x3", 69.5, 54.2), ("PRO MAX", 69.0, 69.5), ("XR", 62.4, 108.0), ("CrossFire (no Z)", 44.2, 42.5), ("XL", 44.2, 52.5)] {
+            let mut m = sheetforge_core::library::builtin_machines().into_iter().find(|m| m.name.contains(name)).unwrap();
+            m.twin.detailed = false;
+            let s = static_scene(&m, (100.0, 100.0, 1.0), true);
+            let mv = moving_scene(&m, v3(m.bed_w * 0.5, m.bed_h * 0.5, 20.0), false);
+            let (mut lo, mut hi) = ([f64::MAX; 2], [f64::MIN; 2]);
+            for p in s.0.faces.iter().chain(&mv.faces).flat_map(|f| &f.pts) {
+                for (k, v) in [p.x, p.y].into_iter().enumerate() {
+                    (lo[k], hi[k]) = (lo[k].min(v), hi[k].max(v));
+                }
+            }
+            let (gw, gd) = ((hi[0] - lo[0]) / IN, (hi[1] - lo[1]) / IN);
+            assert!((gw - w).abs() < 0.8 && (gd - d).abs() < 0.8, "{name}: {gw:.1} × {gd:.1}, published {w} × {d}");
+        }
+    }
 
     /// The matrix the graphics card gets puts points where the simple renderer (and the clicks
     /// and labels drawn over the picture) put them.

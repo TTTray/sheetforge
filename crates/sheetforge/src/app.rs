@@ -284,7 +284,8 @@ impl Library {
                 }
             }
         }
-        let machines: Vec<Machine> = read_list(&dir.join("machines.json"), library::builtin_machines);
+        let mut machines: Vec<Machine> = read_list(&dir.join("machines.json"), library::builtin_machines);
+        library::correct_machines(&mut machines);
         let tools: Vec<cam::Tool> = read_list(&dir.join("tools.json"), library::builtin_tools);
         let parts = library::load_parts(&dir);
         let remnants = library::load_remnants(&dir);
@@ -322,8 +323,7 @@ impl App {
         let mut doc = Document::default();
         if let Some(m) = lib.machines.first() {
             doc.machine = m.name.clone();
-            doc.sheet.w = m.bed_w;
-            doc.sheet.h = m.bed_h;
+            (doc.sheet.w, doc.sheet.h) = m.start_sheet();
         }
         doc.operations.push(Operation::default());
         let control = control_port.and_then(|port| match crate::control::ControlServer::start(port, cc.egui_ctx.clone()) {
@@ -414,14 +414,14 @@ impl App {
         }
         if let Some(st) = cc.storage.and_then(|s| eframe::get_value::<Settings>(s, "settings")) {
             app.recent = st.recent;
-            if app.lib.machines.iter().any(|m| m.name == st.machine) {
-                app.doc.machine = st.machine;
+            let machine = library::current_name(&st.machine).to_string();
+            if app.lib.machines.iter().any(|m| m.name == machine) {
+                app.doc.machine = machine;
                 if let (Some(t), Some(m)) = (st.twin, app.lib.machines.iter_mut().find(|m| m.name == app.doc.machine)) {
                     m.twin = t;
                 }
                 let m = app.machine();
-                app.doc.sheet.w = m.bed_w;
-                app.doc.sheet.h = m.bed_h;
+                (app.doc.sheet.w, app.doc.sheet.h) = m.start_sheet();
             }
             if let Some(u) = st.units {
                 app.doc.units = u;

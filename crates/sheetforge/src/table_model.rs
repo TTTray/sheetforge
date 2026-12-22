@@ -139,7 +139,7 @@ mod tests {
     #[test]
     fn the_torch_tip_is_where_the_program_says() {
         let all = builtin_machines();
-        for name in ["48x30", "4x4"] {
+        for name in ["PRO 4x3", "PRO MAX 4x4"] {
             let mut m = all.iter().find(|m| m.name.contains(name)).unwrap().clone();
             assert!(fits(&m).is_some(), "{name} has a detailed model");
             for torch in [TorchModel::HyperthermMachine, TorchModel::HandTorch] {

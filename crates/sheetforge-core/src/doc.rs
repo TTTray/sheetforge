@@ -312,7 +312,7 @@ pub const SHEET_GAP: f64 = 2.0 * 25.4;
 
 impl Default for Sheet {
     fn default() -> Self {
-        Sheet { w: 48.0 * 25.4, h: 30.0 * 25.4, material: "Mild steel".into(), thickness: 0.0598 * 25.4, outline: None }
+        Sheet { w: 48.0 * 25.4, h: 33.0 * 25.4, material: "Mild steel".into(), thickness: 0.0598 * 25.4, outline: None }
     }
 }
 
@@ -625,6 +625,7 @@ impl Document {
     }
     /// Update settings saved by older versions.
     pub fn upgrade(&mut self) {
+        self.machine = crate::library::current_name(&self.machine).to_string();
         for op in &mut self.operations {
             crate::cam::upgrade_hole_rules(&mut op.hole_rules);
         }

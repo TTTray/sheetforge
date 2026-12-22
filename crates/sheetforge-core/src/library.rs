@@ -218,14 +218,15 @@ impl TwinConfig {
 }
 
 impl Machine {
-    fn langmuir(name: &str, w: f64, h: f64, thc: bool) -> Machine {
+    /// `w` × `h` is the travel in inches, `rapid` the top rapid speed in inches a minute.
+    fn langmuir(name: &str, w: f64, h: f64, rapid: f64, thc: bool) -> Machine {
         Machine {
             name: name.into(),
             bed_w: w * IN,
             bed_h: h * IN,
             post: "Langmuir FireControl".into(),
             units: Units::Inch,
-            rapid: 400.0 * IN,
+            rapid: rapid * IN,
             ihs_time: 2.5,
             has_z: true,
             has_thc: thc,
@@ -242,6 +243,12 @@ impl Machine {
 }
 
 impl Machine {
+    /// The sheet a new drawing starts with: the cutting area, in whole inches on an inch table
+    /// (nobody buys a 48.25 × 33.3 in sheet).
+    pub fn start_sheet(&self) -> (f64, f64) {
+        let f = |v: f64| if self.units == Units::Inch && v >= IN { (v / IN + 1e-6).floor() * IN } else { v };
+        (f(self.bed_w), f(self.bed_h))
+    }
     /// Seconds a touch-off takes, for time estimates (none without a powered Z).
     pub fn touch_off_time(&self) -> f64 {
         if self.has_z { self.ihs_time } else { 0.0 }
@@ -264,21 +271,67 @@ pub fn load_list<T: serde::de::DeserializeOwned>(text: &str) -> Result<(Vec<T>, 
     Ok((ok, bad))
 }
 
+// Langmuir's tables. Travel and top rapid speed are what the tables themselves use: FireControl
+// 24.1.6 holds 48.25 × 33.3 in for the CrossFire PRO and 48.05 × 96.05 in for the XR, and allows
+// rapids up to 300 and 400 in/min. The others are the cutting envelopes on langmuirsystems.com
+// (checked 2026-12-21): CrossFire 25 × 23, XL 25 × 33, PRO 48 × 33, PRO MAX 48 × 48, XR 48 × 96.
+const PRO: &str = "Langmuir CrossFire PRO 4x3 (THC)";
+const PRO_MAX: &str = "Langmuir CrossFire PRO MAX 4x4 (THC)";
+const XR: &str = "Langmuir CrossFire XR (THC)";
+const CROSSFIRE_Z: &str = "Langmuir CrossFire + Z/THC";
+const CROSSFIRE: &str = "Langmuir CrossFire (no Z)";
+const CROSSFIRE_XL: &str = "Langmuir CrossFire XL (no Z)";
+
+/// What earlier versions called these tables and the wrong sizes (inches) they gave them; they
+/// also had every rapid at 400 in/min.
+const OLD: [(&str, &str, f64, f64); 5] = [
+    ("Langmuir CrossFire PRO 48x30 (THC)", PRO, 48.0, 30.0),
+    ("Langmuir CrossFire PRO 4x4 (THC)", PRO_MAX, 48.0, 48.0),
+    (XR, XR, 52.0, 100.0),
+    (CROSSFIRE_Z, CROSSFIRE_Z, 24.0, 24.0),
+    (CROSSFIRE, CROSSFIRE, 24.0, 24.0),
+];
+
+/// The present name of a built-in machine (old drawings and settings hold the old one).
+pub fn current_name(name: &str) -> &str {
+    OLD.iter().find(|o| o.0 == name).map_or(name, |o| o.1)
+}
+
+/// Correct built-in machines saved by an earlier version: the name, and the size and rapid speed
+/// where they are still the wrong ones we shipped. Anything the user typed in stays.
+pub fn correct_machines(list: &mut [Machine]) {
+    let fixed = builtin_machines();
+    for m in list {
+        let Some((_, name, w, h)) = OLD.iter().find(|o| o.0 == m.name) else { continue };
+        let Some(b) = fixed.iter().find(|b| b.name == *name) else { continue };
+        let near = |a: f64, b: f64| (a - b).abs() < 0.01;
+        m.name = b.name.clone();
+        if near(m.bed_w, w * IN) && near(m.bed_h, h * IN) {
+            (m.bed_w, m.bed_h) = (b.bed_w, b.bed_h);
+        }
+        if near(m.rapid, 400.0 * IN) {
+            m.rapid = b.rapid;
+        }
+    }
+}
+
 pub fn builtin_machines() -> Vec<Machine> {
     let mut v = vec![
-        Machine::langmuir("Langmuir CrossFire PRO 48x30 (THC)", 48.0, 30.0, true),
-        Machine::langmuir("Langmuir CrossFire PRO 4x4 (THC)", 48.0, 48.0, true),
-        Machine::langmuir("Langmuir CrossFire XR (THC)", 52.0, 100.0, true),
-        Machine::langmuir("Langmuir CrossFire + Z/THC", 24.0, 24.0, true),
+        Machine::langmuir(PRO, 48.25, 33.3, 300.0, true),
+        Machine::langmuir(PRO_MAX, 48.0, 48.0, 300.0, true),
+        Machine::langmuir(XR, 48.05, 96.05, 400.0, true),
+        Machine::langmuir(CROSSFIRE_Z, 25.0, 23.0, 300.0, true),
     ];
     v[2].twin.frame = FrameStyle::FullTable;
     v[3].twin.frame = FrameStyle::Benchtop;
-    let mut basic = Machine::langmuir("Langmuir CrossFire (no Z)", 24.0, 24.0, false);
-    basic.has_z = false;
-    basic.twin.frame = FrameStyle::Benchtop;
-    basic.twin.holder = TorchHolder::RigidClamp;
-    basic.notes = "No powered Z: tools should have IHS off (pierce/cut height 0).".into();
-    v.push(basic);
+    for (name, h) in [(CROSSFIRE, 23.0), (CROSSFIRE_XL, 33.0)] {
+        let mut basic = Machine::langmuir(name, 25.0, h, 300.0, false);
+        basic.has_z = false;
+        basic.twin.frame = FrameStyle::Benchtop;
+        basic.twin.holder = TorchHolder::RigidClamp;
+        basic.notes = "No powered Z: tools should have IHS off (pierce/cut height 0).".into();
+        v.push(basic);
+    }
     v.push(Machine {
         name: "LinuxCNC QtPlasmaC table".into(),
         bed_w: 1220.0,
@@ -639,6 +692,46 @@ impl crate::doc::Sheet {
         self.material = r.material.clone();
         self.thickness = r.thickness;
         self.outline = r.outline.clone();
+    }
+}
+
+#[cfg(test)]
+mod machine_tests {
+    use super::*;
+
+    /// Langmuir's published cutting envelopes and FireControl's limits, so a typo can't creep in.
+    #[test]
+    fn langmuir_tables_have_their_real_sizes() {
+        let all = builtin_machines();
+        for (name, w, h, rapid) in [(PRO, 48.25, 33.3, 300.0), (PRO_MAX, 48.0, 48.0, 300.0), (XR, 48.05, 96.05, 400.0), (CROSSFIRE_Z, 25.0, 23.0, 300.0), (CROSSFIRE, 25.0, 23.0, 300.0), (CROSSFIRE_XL, 25.0, 33.0, 300.0)] {
+            let m = all.iter().find(|m| m.name == name).unwrap();
+            assert!((m.bed_w / IN - w).abs() < 1e-9 && (m.bed_h / IN - h).abs() < 1e-9 && (m.rapid / IN - rapid).abs() < 1e-9, "{name}");
+        }
+        assert_eq!(all[0].name, PRO, "the default table");
+        let (w, h) = all[0].start_sheet();
+        assert!((w / IN - 48.0).abs() < 1e-9 && (h / IN - 33.0).abs() < 1e-9);
+        let mm = all.iter().find(|m| m.units == Units::Mm).unwrap();
+        assert_eq!(mm.start_sheet(), (mm.bed_w, mm.bed_h));
+    }
+
+    #[test]
+    fn saved_machines_are_corrected_but_not_the_users_own_numbers() {
+        let mut old = builtin_machines();
+        old.truncate(2);
+        (old[0].name, old[0].bed_w, old[0].bed_h, old[0].rapid) = (OLD[0].0.into(), 48.0 * IN, 30.0 * IN, 400.0 * IN);
+        (old[1].name, old[1].bed_h, old[1].rapid) = (OLD[1].0.into(), 47.5 * IN, 250.0 * IN);
+        let mut mine = old[0].clone();
+        mine.name = "My table".into();
+        old.push(mine.clone());
+        correct_machines(&mut old);
+        assert_eq!((old[0].name.as_str(), old[0].bed_w, old[0].bed_h, old[0].rapid), (PRO, 48.25 * IN, 33.3 * IN, 300.0 * IN));
+        assert_eq!((old[1].name.as_str(), old[1].bed_h, old[1].rapid), (PRO_MAX, 47.5 * IN, 250.0 * IN));
+        assert_eq!(old[2], mine);
+        // Doing it again changes nothing, and every old name leads to a table that exists.
+        let once = old.clone();
+        correct_machines(&mut old);
+        assert_eq!(old, once);
+        assert!(OLD.iter().all(|o| builtin_machines().iter().any(|m| m.name == current_name(o.0))));
     }
 }
 

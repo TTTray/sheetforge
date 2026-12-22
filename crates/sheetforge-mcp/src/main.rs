@@ -58,13 +58,13 @@ impl Headless {
                 }
             }
         }
-        let machines = std::fs::read_to_string(dir.join("machines.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(library::builtin_machines);
+        let mut machines = std::fs::read_to_string(dir.join("machines.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(library::builtin_machines);
+        library::correct_machines(&mut machines);
         let tools = std::fs::read_to_string(dir.join("tools.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(library::builtin_tools);
         let mut doc = Document::default();
         if let Some(m) = machines.first() {
             doc.machine = m.name.clone();
-            doc.sheet.w = m.bed_w;
-            doc.sheet.h = m.bed_h;
+            (doc.sheet.w, doc.sheet.h) = m.start_sheet();
         }
         doc.operations.push(Default::default());
         Headless { doc, machines, posts, tools, fonts: None }

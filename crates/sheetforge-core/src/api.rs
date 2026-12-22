@@ -1249,7 +1249,7 @@ fn execute_inner(doc: &mut Document, ctx: &ApiCtx, method: &str, p: &Value) -> R
             "cut_chart": ctx.tools.iter().map(|t| json!({"name": t.name, "amps": t.amps, "kerf": round(u.from_mm(t.kerf)), "feed": round(u.from_mm(t.feed))})).collect::<Vec<_>>(),
         })),
         "set_machine" => {
-            let n = s(p, "name").ok_or("missing name")?;
+            let n = crate::library::current_name(s(p, "name").ok_or("missing name")?);
             let m = ctx.machines.iter().find(|m| m.name.eq_ignore_ascii_case(n) || m.name.to_lowercase().contains(&n.to_lowercase())).ok_or("no such machine")?;
             doc.machine = m.name.clone();
             Ok(json!({"machine": m.name}))

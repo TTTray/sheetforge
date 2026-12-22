@@ -584,8 +584,7 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
             if ui.small_button(name).clicked() {
                 if w == 0.0 {
                     let m = app.machine();
-                    app.doc.sheet.w = m.bed_w;
-                    app.doc.sheet.h = m.bed_h;
+                    (app.doc.sheet.w, app.doc.sheet.h) = m.start_sheet();
                 } else {
                     app.doc.sheet.w = w * 25.4;
                     app.doc.sheet.h = h * 25.4;

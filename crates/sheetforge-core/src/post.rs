@@ -722,7 +722,7 @@ mod tests {
         d.operations.push(op);
         let tp = generate(&d);
         let machines = crate::library::builtin_machines();
-        for (post_src, mname) in [(FIRECONTROL, "Langmuir CrossFire PRO 48x30 (THC)"), (GENERIC_Z, "")] {
+        for (post_src, mname) in [(FIRECONTROL, "Langmuir CrossFire PRO 4x3 (THC)"), (GENERIC_Z, "")] {
             let post = Post::from_toml(post_src).unwrap();
             let mut m = machines.iter().find(|m| m.name == mname).or(machines.iter().find(|m| m.has_z)).unwrap().clone();
             m.has_z = true;
