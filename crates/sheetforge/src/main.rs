@@ -5,12 +5,14 @@ mod canvas;
 mod control;
 mod dialogs;
 mod files;
+mod gl3d;
 mod icons;
 mod makers_ui;
 mod node_edit;
 mod panels;
 mod sketch_tools;
 mod sketch_ui;
+mod table_model;
 mod theme;
 mod twin;
 

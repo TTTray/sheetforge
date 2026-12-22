@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/sheetforge-core", "crates/sheetforge", "crates/sheetforge-mcp"]
+members = ["crates/sheetforge-core", "crates/sheetforge", "crates/sheetforge-mcp", "crates/machine-model"]
+default-members = ["crates/sheetforge-core", "crates/sheetforge", "crates/sheetforge-mcp"]
 
 [workspace.package]
 version = "0.1.0"

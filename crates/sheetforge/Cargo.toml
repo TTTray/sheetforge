@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 sheetforge-core.workspace = true
+machine-model = { path = "../machine-model" }
 serde.workspace = true
 serde_json.workspace = true
 egui = "0.38"

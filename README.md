@@ -35,7 +35,7 @@ Made to run on the old PC next to the table.
 - **Idle costs nothing:** the window only redraws when something changes. The inbox is watched by a tiny background thread that wakes the app only when a file arrives.
 - **Animations run at 30 fps**, and the simulation rebuilds its program only when the drawing or machine changes, never per frame.
 - About **100 MB of RAM** (most of it the graphics driver), starts in about **0.2 s**, and the app is a single **19 MB** file with no runtime to install. System fonts are memory-mapped, not loaded.
-- Works anywhere OpenGL 2.0 / GLES 2.0 does: Linux and Windows.
+- Works anywhere OpenGL 2.0 / GLES 2.0 does: Linux and Windows. (The detailed 3D table needs OpenGL 3.1 or WebGL 2; without it the 3D view uses simple shapes.)
 
 ## How it works
 
@@ -108,7 +108,8 @@ Made to run on the old PC next to the table.
 ### Simulate: a digital twin of your table
 - A **Simulate** tab like Fusion's or SolidCraft's: a 3D model of your table runs the **actual G-code**, line by line. IHS probing, pierce and cut heights, retracts, torch and THC on/off, arc and sparks, the kerf burning in.
 - Readouts for X, Y, real torch height, feed and state, the program with the running line highlighted (click to jump), a timeline with every firing, and next/previous cut.
-- **Configurable per machine**: table style (CrossFire PRO / CrossFire / XR-style / home-built), colours, slats, water tray, **torch holder** (floating head, rigid clamp, breakaway) and **torch** (Hypertherm Duramax / Duramax Lock-type, PrimeWeld CUT60-type, hand torch, custom sizes).
+- **A detailed CrossFire PRO and PRO MAX**, modelled in SolidCraft down to the bolts: pick a Duramax machine torch, a hand torch or your own, add the cable tube or laptop stand, and watch the gantry, Z axis and lead screws move. The whole model is a 264 KB file, so it runs in the browser and on phones too.
+- **Other tables** (CrossFire, XR-style, home-built) are drawn from simple shapes sized by the machine profile, with your colours, slats, water tray and **torch holder** (floating head, rigid clamp, breakaway).
 - `twin_check` for agents: dry-run the program and get run time, firings, the pierce/cut heights seen and any problems.
 
 ### Machines and posts
@@ -183,12 +184,15 @@ Try asking:
 | `crates/sheetforge-core` | Geometry, import/export, tracing, sketch solver, CAM, nesting, posts, the command API (no UI) |
 | `crates/sheetforge` | The egui desktop app |
 | `crates/sheetforge-mcp` | The MCP server |
+| `crates/machine-model` | The 3D table's file format, and the tool that makes it from the SolidCraft design |
 | `integrations/` | SolidCraft plugin and Fusion add-in |
 | `packaging/` | Icons, desktop entry, PKGBUILD, CI workflow |
 
 ## Thanks
 
 The Sketch tab follows the workflow of [SolidCraft](https://github.com/tangency-labs/solidcraft), an open-source parametric CAD app, and uses its constraint solver (see [THIRD-PARTY.md](THIRD-PARTY.md)). SheetForge is a separate project and isn't affiliated with SolidCraft.
+
+The detailed 3D table is this project's own model, made from published sizes, drawings and photos. Langmuir Systems, CrossFire, Hypertherm, Duramax and PrimeWeld are names of their owners, used only to say what is shown; none of them is involved with or endorses SheetForge.
 
 ## License
 

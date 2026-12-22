@@ -405,6 +405,36 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             }
             Ok(json!({"t": app.twin.t, "playing": app.twin.playing}))
         }
+        "twin_view" => {
+            // The 3D camera: view (iso, top, front, side), then yaw / pitch (radians), dist (mm),
+            // target [x, y, z] (mm), follow.
+            use crate::twin::ViewPreset;
+            match p.get("view").and_then(|v| v.as_str()) {
+                None => {}
+                Some("iso") => app.twin_set_view(ViewPreset::Iso),
+                Some("top") => app.twin_set_view(ViewPreset::Top),
+                Some("front") => app.twin_set_view(ViewPreset::Front),
+                Some("side") => app.twin_set_view(ViewPreset::Side),
+                Some(_) => return Some(Err("view: iso, top, front or side".into())),
+            }
+            let c = &mut app.twin.cam;
+            for (k, v) in [("yaw", &mut c.yaw), ("pitch", &mut c.pitch), ("dist", &mut c.dist)] {
+                if let Some(n) = p.get(k).and_then(|v| v.as_f64()).filter(|n| n.is_finite()) {
+                    *v = n;
+                    app.twin.fit = false;
+                }
+            }
+            c.pitch = c.pitch.clamp(0.05, std::f64::consts::FRAC_PI_2 - 1e-4);
+            c.dist = c.dist.clamp(80.0, 60000.0);
+            if let Some(t) = p.get("target").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|v| v.as_f64()).collect::<Vec<_>>()).filter(|t| t.len() == 3) {
+                c.target = sheetforge_core::sim::v3(t[0], t[1], t[2]);
+                app.twin.fit = false;
+            }
+            if let Some(b) = p.get("follow").and_then(|v| v.as_bool()) {
+                app.twin.follow = b;
+            }
+            Ok(json!({"ok": true}))
+        }
         "twin_state" => {
             let c = app.twin.cam;
             Ok(json!({"yaw": c.yaw, "pitch": c.pitch, "dist": c.dist, "target": [c.target.x, c.target.y, c.target.z], "playing": app.twin.playing, "t": app.twin.t, "follow": app.twin.follow, "queued": app.input_queue.len()}))
@@ -426,6 +456,11 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             }
             if let Some(i) = pick("torch", TorchModel::ALL.iter().map(|f| (format!("{f:?}"), f.label().to_string())).collect()) {
                 m.twin.set_torch(TorchModel::ALL[i]);
+            }
+            for (key, on) in [("detailed", &mut m.twin.detailed), ("cable_tube", &mut m.twin.cable_tube), ("laptop_stand", &mut m.twin.laptop_stand)] {
+                if let Some(b) = p.get(key).and_then(|v| v.as_bool()) {
+                    *on = b;
+                }
             }
             Ok(json!({"frame": m.twin.frame.label(), "holder": m.twin.holder.label(), "torch": m.twin.torch.label()}))
         }

@@ -1574,9 +1574,14 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
         });
         ui.add_space(6.0);
         egui::CollapsingHeader::new(RichText::new("Digital twin (Simulate tab)").strong()).default_open(true).show(ui, |ui| {
-            use sheetforge_core::library::{FrameStyle, TorchHolder, TorchModel};
+            use sheetforge_core::library::{FrameStyle, TableModel, TorchHolder, TorchModel};
+            let model = m.table_model();
+            let (detailed, pro) = (model.is_some(), model == Some(TableModel::CrossFirePro));
             let t = &mut m.twin;
-            egui::Grid::new("twincfg").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
+            if detailed {
+                ui.checkbox(&mut t.detailed, "Detailed CrossFire PRO model").on_hover_text("Off: simple shapes with your own colours, sizes and slat spacing");
+            }
+            egui::Grid::new(("twincfg", detailed && t.detailed)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Table");
                 egui::ComboBox::from_id_salt("twframe").width(250.0).selected_text(t.frame.label()).show_ui(ui, |ui| {
                     for f in FrameStyle::ALL {
@@ -1584,6 +1589,21 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
                     }
                 });
                 ui.end_row();
+                if detailed && t.detailed {
+                    ui.label("Torch");
+                    crate::twin::torch_menu(ui, "twtorch", 250.0, t);
+                    ui.end_row();
+                    ui.label("Extras");
+                    ui.horizontal(|ui| {
+                        ui.checkbox(&mut t.cable_tube, "Cable tube");
+                        if pro {
+                            ui.checkbox(&mut t.laptop_stand, "Laptop stand");
+                        }
+                        ui.checkbox(&mut t.water_tray, "Water");
+                    });
+                    ui.end_row();
+                    return;
+                }
                 ui.label("Colours");
                 ui.horizontal(|ui| {
                     ui.color_edit_button_srgb(&mut t.frame_color).on_hover_text("Frame");
@@ -1600,15 +1620,7 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
                 });
                 ui.end_row();
                 ui.label("Torch");
-                let mut pick = t.torch;
-                egui::ComboBox::from_id_salt("twtorch").width(250.0).selected_text(t.torch.label()).show_ui(ui, |ui| {
-                    for tm in TorchModel::ALL {
-                        ui.selectable_value(&mut pick, tm, tm.label());
-                    }
-                });
-                if pick != t.torch {
-                    t.set_torch(pick);
-                }
+                crate::twin::torch_menu(ui, "twtorch", 250.0, t);
                 ui.end_row();
                 ui.label("Torch size");
                 ui.horizontal(|ui| {
@@ -1628,7 +1640,12 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
                 });
                 ui.end_row();
             });
-            ui.label(RichText::new("Shapes are approximate, for watching the program run. Sizes come from the cutting area above.").small().color(theme::TEXT_DIM));
+            let note = if detailed && t.detailed {
+                "For watching the program run, not for measuring your machine. The cutting area above picks the PRO or the PRO MAX."
+            } else {
+                "Shapes are approximate, for watching the program run. Sizes come from the cutting area above."
+            };
+            ui.label(RichText::new(note).small().color(theme::TEXT_DIM));
         });
         let name = m.name.clone();
         let (mut use_it, mut save) = (false, false);

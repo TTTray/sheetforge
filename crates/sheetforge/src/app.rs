@@ -136,6 +136,8 @@ pub struct App {
     pub sim: Sim,
     /// The Simulate workspace (3D twin).
     pub twin: crate::twin::TwinState,
+    /// The window title last set.
+    window_title: String,
     pub sim_plan: Option<SimPlan>,
     pub show_toolpath: bool,
     pub show_rapids: bool,
@@ -208,6 +210,9 @@ struct Settings {
     sheet_material: Option<String>,
     #[serde(default)]
     sheet_thickness: Option<f64>,
+    /// How the current machine looks in the 3D view (torch, stand, cable tube, colours).
+    #[serde(default)]
+    twin: Option<library::TwinConfig>,
     #[serde(default)]
     inbox: Option<String>,
     #[serde(default)]
@@ -352,6 +357,7 @@ impl App {
             tp_gen: 0,
             sim: Sim { speed: 4.0, ..Default::default() },
             twin: Default::default(),
+            window_title: String::new(),
             sim_plan: None,
             show_toolpath: true,
             show_rapids: true,
@@ -410,6 +416,9 @@ impl App {
             app.recent = st.recent;
             if app.lib.machines.iter().any(|m| m.name == st.machine) {
                 app.doc.machine = st.machine;
+                if let (Some(t), Some(m)) = (st.twin, app.lib.machines.iter_mut().find(|m| m.name == app.doc.machine)) {
+                    m.twin = t;
+                }
                 let m = app.machine();
                 app.doc.sheet.w = m.bed_w;
                 app.doc.sheet.h = m.bed_h;
@@ -2382,6 +2391,9 @@ impl App {
                 }
                 let (msg, t) = &self.status_msg;
                 let age = self.time - t;
+                if age < 3.0 {
+                    ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(3.05 - age.max(0.0)));
+                }
                 let col = if age < 3.0 { theme::TEXT } else { theme::TEXT_DIM };
                 ui.add(egui::Label::new(RichText::new(msg).color(col)).truncate()).on_hover_text(msg);
             });
@@ -2734,6 +2746,7 @@ impl eframe::App for App {
             last_op: self.main_cut_op(),
             sheet_material: Some(self.doc.sheet.material.clone()),
             sheet_thickness: Some(self.doc.sheet.thickness),
+            twin: Some(self.machine().twin),
             inbox: self.inbox.as_ref().map(|p| p.display().to_string()),
             inbox_off: self.inbox.is_none(),
         };
@@ -2760,6 +2773,7 @@ impl eframe::App for App {
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.time = ctx.input(|i| i.time);
         // Autosave every 60 s when the drawing changed.
         if self.time - self.last_autosave > 60.0 {
             self.last_autosave = self.time;
@@ -2771,6 +2785,11 @@ impl eframe::App for App {
                 }
             }
         }
+        // Nothing redraws while the app sits idle, so book the frame the next autosave needs.
+        if self.dirty() && !self.doc.entities.is_empty() && self.autosaved_doc.as_ref() != Some(&self.doc) {
+            let left = (60.0 - (self.time - self.last_autosave)).clamp(0.0, 60.0);
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left + 0.1));
+        }
         if self.input_queue.is_empty()
             && let Some((tx, frames)) = self.input_waiter.take()
         {
@@ -2781,7 +2800,6 @@ impl eframe::App for App {
                 ctx.request_repaint();
             }
         }
-        self.time = ctx.input(|i| i.time);
         if let Some(rx) = &self.font_rx
             && let Ok(f) = rx.try_recv()
         {
@@ -2820,7 +2838,13 @@ impl eframe::App for App {
             self.pending = Some(Pending::Quit);
         }
         self.pending_window(&ctx);
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(self.title()));
+        // Only when it changes: every window command asks for another frame, so sending it each
+        // time would redraw forever.
+        let title = self.title();
+        if self.window_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.window_title = title;
+        }
         self.shortcuts(&ctx);
         self.handle_drops(&ctx);
         // The toolpath also feeds the status bar, the job summary and the hole preview: keep it

@@ -57,7 +57,8 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
     v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT);
     v.widgets.noninteractive.corner_radius = r;
-    v.widgets.inactive.bg_fill = PANEL_HI;
+    // Boxes to tick, slider rails and scroll handles: lighter than any panel, so an empty box shows.
+    v.widgets.inactive.bg_fill = hex(0x4c576a);
     v.widgets.inactive.weak_bg_fill = PANEL_HI;
     v.widgets.inactive.bg_stroke = Stroke::NONE;
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);

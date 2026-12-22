@@ -1,12 +1,15 @@
 //! Simulate workspace: a 3D digital twin of the table running the real G-code.
-//! A tiny software 3D renderer (flat-shaded convex faces, painter's sort) draws a parametric
-//! table from the machine profile (frame, slats, tray, gantry, carriage, Z axis, torch holder,
-//! torch), the sheet, the planned and burnt paths, the arc and sparks.
+//!
+//! A CrossFire PRO or PRO MAX is drawn from the detailed model (`table_model`); other tables from
+//! simple shapes sized by the machine profile. Both go to the graphics card (`gl3d`). Where that
+//! isn't available, a tiny software renderer (flat-shaded faces, painter's sort) draws the simple
+//! shapes instead.
 
 use crate::app::App;
-use crate::theme;
+use crate::gl3d::{Frame, Lines, Renderer, Solid, Width};
+use crate::{table_model, theme};
 use egui::{Color32, Pos2, Rect, RichText, Shape, Stroke, pos2, vec2};
-use sheetforge_core::library::{FrameStyle, Machine, TorchHolder, TwinConfig};
+use sheetforge_core::library::{FrameStyle, Machine, TableModel, TorchHolder, TorchModel, TwinConfig};
 use sheetforge_core::sim::{self, Pose, StepKind, Track, TwinParams, V3, v3};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +45,20 @@ impl Cam3 {
         let r = norm(r);
         let u = cross(r, f);
         (e, r, u, f)
+    }
+}
+
+impl Cam3 {
+    /// The same view as [`Proj`], as a matrix for the graphics card (column by column).
+    fn matrix(&self, aspect: f64) -> crate::gl3d::M4 {
+        let (e, r, u, f) = self.basis();
+        let k = 1.0 / (self.fov * 0.5).tan();
+        let (near, far) = ((self.dist * 0.05).clamp(2.0, 400.0), self.dist + 12000.0);
+        let (a, b) = ((far + near) / (far - near), -2.0 * far * near / (far - near));
+        let row = |v: V3, s: f64| [v.x * s, v.y * s, v.z * s, -dot(v, e) * s];
+        let (x, y, w) = (row(r, k / aspect), row(u, k), row(f, 1.0));
+        let z = [w[0] * a, w[1] * a, w[2] * a, w[3] * a + b];
+        std::array::from_fn(|i| [x, y, z, w][i % 4][i / 4] as f32)
     }
 }
 
@@ -101,6 +118,8 @@ impl Proj {
 struct Face {
     pts: Vec<V3>,
     col: Color32,
+    /// Part of a round surface: no lines between its faces.
+    round: bool,
 }
 
 struct Mesh {
@@ -112,7 +131,7 @@ impl Mesh {
         Mesh { faces: vec![] }
     }
     fn quad(&mut self, a: V3, b: V3, c: V3, d: V3, col: Color32) {
-        self.faces.push(Face { pts: vec![a, b, c, d], col });
+        self.faces.push(Face { pts: vec![a, b, c, d], col, round: false });
     }
     /// Axis-aligned box.
     fn cuboid(&mut self, lo: V3, hi: V3, col: Color32) {
@@ -134,14 +153,27 @@ impl Mesh {
         let (lo, hi) = (ring(r0, z0), ring(r1, z1));
         for k in 0..n {
             let k2 = (k + 1) % n;
-            self.quad(lo[k], lo[k2], hi[k2], hi[k], col);
+            self.faces.push(Face { pts: vec![lo[k], lo[k2], hi[k2], hi[k]], col, round: true });
         }
-        self.faces.push(Face { pts: hi.clone(), col });
-        self.faces.push(Face { pts: lo.into_iter().rev().collect(), col });
+        self.faces.push(Face { pts: hi.clone(), col, round: false });
+        self.faces.push(Face { pts: lo.into_iter().rev().collect(), col, round: false });
+    }
+    /// Hand the faces to the graphics-card renderer.
+    fn send(&self, to: &mut Solid, metal: u8) {
+        for f in self.faces.iter().filter(|f| f.pts.len() > 2) {
+            let n = norm(cross(sub(f.pts[1], f.pts[0]), sub(f.pts[2], f.pts[0])));
+            let pts: Vec<[f32; 3]> = f.pts.iter().map(|p| f3(*p)).collect();
+            to.face(&pts, f3(n), [f.col.r(), f.col.g(), f.col.b()], metal, !f.round);
+        }
     }
 }
 
+fn f3(v: V3) -> [f32; 3] {
+    [v.x as f32, v.y as f32, v.z as f32]
+}
+
 const IN: f64 = 25.4;
+const SHEET: Color32 = Color32::from_rgb(150, 158, 168);
 
 /// CrossFire PRO-style open frame, to the published size: 69.5″ × 54.2″ overall, 30.4″ to the
 /// top of the gantry rails, 2″ square legs 62.5″ × 29″ outside to outside (for a 48″ × 30″ bed;
@@ -211,7 +243,7 @@ fn pro_static(m: &Machine, sheet: (f64, f64, f64)) -> (Mesh, Mesh, Mesh) {
 
 /// PRO-style gantry: end plates with motors on the linear rails, a box beam, the carriage and
 /// Z column on its front face with the motor on top, the torch slide and clamp.
-fn pro_moving(m: &Machine, tip: V3, torch_on: bool) -> (Mesh, V3) {
+fn pro_moving(m: &Machine, tip: V3, torch_on: bool) -> Mesh {
     let t = &m.twin;
     let (bw, _bh) = (m.bed_w, m.bed_h);
     let cx = bw * 0.5;
@@ -262,10 +294,21 @@ fn pro_moving(m: &Machine, tip: V3, torch_on: bool) -> (Mesh, V3) {
         // Float switch housing.
         s.cuboid(v3(tip.x - 0.6 * IN, col_front - 0.05 * IN, hz + 6.0 * IN), v3(tip.x + 0.6 * IN, col_front + 0.35 * IN, hz + 7.0 * IN), Color32::from_rgb(210, 160, 40));
     }
+    if t.torch == TorchModel::NoTorch {
+        return s;
+    }
     // Torch body and consumables.
     s.frustum(tip.x, tip.y, body_bot, body_top, r, r, 10, Color32::from_rgb(30, 30, 32));
     s.frustum(tip.x, tip.y, tip.z, body_bot, r * 0.32, r * 0.8, 10, if torch_on { Color32::from_rgb(230, 170, 90) } else { Color32::from_rgb(196, 138, 72) });
-    (s, v3(tip.x, tip.y, body_top))
+    s
+}
+
+/// A straight machine torch of the size set in the machine profile.
+fn plain_torch(s: &mut Mesh, t: &TwinConfig, tip: V3, n: usize) {
+    let (r, bot) = (t.torch_dia * 0.5, tip.z + t.nozzle_len);
+    s.frustum(tip.x, tip.y, bot, bot + t.torch_len, r, r, n, Color32::from_rgb(30, 30, 32));
+    s.frustum(tip.x, tip.y, bot + t.torch_len, bot + t.torch_len + 60.0, r * 0.75, r * 0.45, n, Color32::from_rgb(24, 24, 26));
+    s.frustum(tip.x, tip.y, tip.z, bot, r * 0.32, r * 0.8, n, Color32::from_rgb(196, 138, 72));
 }
 
 /// Draw meshes with flat shading, back-face culling and a far-to-near sort.
@@ -386,7 +429,7 @@ fn static_scene(m: &Machine, sheet: (f64, f64, f64), slats: bool) -> (Mesh, Mesh
 /// The moving machine at torch position `tip` (x, y, z = tip height above the table).
 fn moving_scene(m: &Machine, tip: V3, torch_on: bool) -> Mesh {
     if m.twin.frame == FrameStyle::OpenFrame {
-        return pro_moving(m, tip, torch_on).0;
+        return pro_moving(m, tip, torch_on);
     }
     let t = &m.twin;
     let mut s = Mesh::new();
@@ -435,6 +478,9 @@ fn moving_scene(m: &Machine, tip: V3, torch_on: bool) -> Mesh {
             s.cuboid(v3(tip.x - 20.0, tip.y + r + 10.0, hz + 22.0), v3(tip.x + 20.0, beam_y - 62.0, hz + 40.0), alu);
         }
     }
+    if t.torch == TorchModel::NoTorch {
+        return s;
+    }
     // Torch body and nozzle / shield.
     s.frustum(tip.x, tip.y, body_bot, body_top, r, r, 18, Color32::from_rgb(28, 28, 30));
     s.frustum(tip.x, tip.y, tip.z, body_bot, r * 0.32, r * 0.78, 18, if torch_on { Color32::from_rgb(230, 170, 90) } else { Color32::from_rgb(196, 138, 72) });
@@ -446,6 +492,8 @@ pub struct TwinState {
     pub cam: Cam3,
     pub view: ViewPreset,
     pub follow: bool,
+    /// Frame the whole table when the view is next drawn.
+    pub fit: bool,
     pub track: Option<Track>,
     /// What the track was built from (program text): rebuilt when it changes.
     pub source: String,
@@ -468,6 +516,8 @@ pub struct TwinState {
     /// The table, slats and sheet as last built, and what from (they only change with the
     /// machine or the sheet).
     scene: Option<(Machine, (f64, f64, f64), std::rc::Rc<(Mesh, Mesh, Mesh)>)>,
+    /// The graphics-card renderer (shared with egui's paint step).
+    render: std::sync::Arc<std::sync::Mutex<Renderer>>,
 }
 
 impl Default for TwinState {
@@ -476,6 +526,7 @@ impl Default for TwinState {
             cam: Cam3 { yaw: -0.6, pitch: 0.55, dist: 2600.0, target: v3(600.0, 380.0, 0.0), fov: 0.75 },
             view: ViewPreset::Iso,
             follow: false,
+            fit: true,
             track: None,
             source: String::new(),
             sheet_index: 0,
@@ -493,7 +544,21 @@ impl Default for TwinState {
             planned: vec![],
             rapids: vec![],
             scene: None,
+            render: Default::default(),
         }
+    }
+}
+
+/// Pick the torch on the table.
+pub fn torch_menu(ui: &mut egui::Ui, id: &str, width: f32, t: &mut TwinConfig) {
+    let mut pick = t.torch;
+    egui::ComboBox::from_id_salt(id).width(width).selected_text(t.torch.label()).truncate().show_ui(ui, |ui| {
+        for tm in TorchModel::ALL {
+            ui.selectable_value(&mut pick, tm, tm.label());
+        }
+    });
+    if pick != t.torch {
+        t.set_torch(pick);
     }
 }
 
@@ -537,22 +602,52 @@ impl App {
     }
 
     pub fn twin_set_view(&mut self, v: ViewPreset) {
-        let m = self.machine();
-        let (bw, bh) = (m.bed_w, m.bed_h);
-        let size = bw.max(bh);
         let c = &mut self.twin.cam;
-        c.target = v3(bw * 0.5, bh * 0.5, 0.0);
-        let (yaw, pitch, d) = match v {
-            ViewPreset::Iso => (-0.6, 0.55, size * 2.1),
-            ViewPreset::Top => (0.0, 1.5607, size * 1.75),
-            ViewPreset::Front => (0.0, 0.18, size * 2.0),
-            ViewPreset::Side => (-std::f64::consts::FRAC_PI_2, 0.2, size * 2.0),
+        (c.yaw, c.pitch) = match v {
+            ViewPreset::Iso => (-0.6, 0.55),
+            ViewPreset::Top => (0.0, 1.5607),
+            ViewPreset::Front => (0.0, 0.18),
+            ViewPreset::Side => (-std::f64::consts::FRAC_PI_2, 0.2),
         };
-        c.yaw = yaw;
-        c.pitch = pitch;
-        c.dist = d;
         self.twin.view = v;
         self.twin.follow = false;
+        // How far back to stand depends on the window: done when it is next drawn.
+        self.twin.fit = true;
+    }
+
+    /// Stand back just far enough for the whole table to fit in `rect`.
+    fn twin_fit(&mut self, rect: Rect) {
+        let m = self.machine();
+        let mut pts = table_model::outline(&m);
+        if table_model::fits(&m).is_none() {
+            let dims = (self.doc.sheet.w, self.doc.sheet.h, 1.0);
+            pts.extend(self.twin_scene(&m, dims).0.faces.iter().flat_map(|f| &f.pts));
+            pts.extend(moving_scene(&m, v3(m.bed_w * 0.5, m.bed_h * 0.5, 20.0), false).faces.iter().flat_map(|f| &f.pts));
+        }
+        let (mut lo, mut hi) = (v3(0.0, 0.0, 0.0), v3(m.bed_w, m.bed_h, 0.0));
+        for p in &pts {
+            lo = v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
+            hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
+        }
+        let c = &mut self.twin.cam;
+        c.target = mul(add(lo, hi), 0.5);
+        c.dist = 400.0;
+        let room = rect.shrink2(rect.size() * 0.04);
+        for _ in 0..200 {
+            let pr = Proj::new(c, rect);
+            // Keep it in the middle of the picture, not of the space it takes up.
+            let at: Option<Vec<Pos2>> = pts.iter().map(|q| pr.p(*q).map(|s| s.0)).collect();
+            let inside = at.is_some_and(|at| {
+                let b = Rect::from_points(&at);
+                let off = (b.center() - rect.center()) * (c.dist / pr.focal) as f32;
+                c.target = add(c.target, add(mul(pr.r, off.x as f64), mul(pr.u, -off.y as f64)));
+                b.width() <= room.width() && b.height() <= room.height()
+            });
+            if inside {
+                break;
+            }
+            c.dist *= 1.025;
+        }
     }
 
     /// When the twin should show cut `k` (0-based): the start of the travel move to its pierce.
@@ -632,6 +727,7 @@ impl App {
         });
         ui.add_space(4.0);
         ui.separator();
+        self.twin_table_options(ui);
         if self.doc.sheet_count > 1 {
             ui.vertical(|ui| {
                 ui.label(RichText::new("Program").small().color(theme::TEXT_DIM));
@@ -648,6 +744,27 @@ impl App {
         if icons::big_button(ui, Icon::Gear, "Twin setup", self.dialogs.machine_open, "Machine ▸ Digital twin: frame, torch holder and torch").clicked() {
             self.dialogs.machine_open = true;
         }
+    }
+
+    /// What is on the table: the options the detailed model has.
+    fn twin_table_options(&mut self, ui: &mut egui::Ui) {
+        let now = self.machine();
+        let Some(which) = table_model::fits(&now) else { return };
+        let Some(m) = self.lib.machines.iter_mut().find(|m| m.name == now.name) else { return };
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("Torch").small().color(theme::TEXT_DIM));
+                torch_menu(ui, "twintorch", 150.0, &mut m.twin);
+            });
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut m.twin.cable_tube, "Cable tube");
+                if which == TableModel::CrossFirePro {
+                    ui.checkbox(&mut m.twin.laptop_stand, "Laptop stand");
+                }
+            });
+        });
+        ui.add_space(4.0);
+        ui.separator();
     }
 
     pub fn twin_toggle_play(&mut self) {
@@ -784,13 +901,234 @@ impl App {
         }
     }
 
+    /// The simple shapes, for the table that never moves: rebuilt only when it changes.
+    fn twin_scene(&mut self, m: &Machine, dims: (f64, f64, f64)) -> std::rc::Rc<(Mesh, Mesh, Mesh)> {
+        if self.twin.scene.as_ref().is_none_or(|(sm, sd, _)| sm != m || *sd != dims) {
+            self.twin.scene = Some((m.clone(), dims, std::rc::Rc::new(static_scene(m, dims, true))));
+        }
+        self.twin.scene.as_ref().map(|s| s.2.clone()).unwrap()
+    }
+
+    /// Everything in the 3D view, for the graphics card.
+    fn twin_frame(&mut self, rect: Rect, m: &Machine, tip: V3, th: f64, pose: &Pose, now: f64) -> Frame {
+        let cam = self.twin.cam;
+        let dims = (self.doc.sheet.w, self.doc.sheet.h, th);
+        let (mut solid, mut water, mut lines) = (Solid::default(), Solid::default(), Lines::default());
+        let show = self.twin.show_machine;
+        let placed = table_model::place(m, tip, show);
+        let floor = if let Some(p) = &placed {
+            if m.twin.water_tray {
+                let [a, b] = p.water;
+                let z = a.z as f32;
+                water.face(&[[a.x as f32, a.y as f32, z], [b.x as f32, a.y as f32, z], [b.x as f32, b.y as f32, z], [a.x as f32, b.y as f32, z]], [0.0, 0.0, 1.0], [46, 92, 120], 60, false);
+            }
+            let mut s = Mesh::new();
+            s.cuboid(v3(0.0, 0.0, 0.0), v3(dims.0, dims.1, th), SHEET);
+            s.send(&mut solid, 150);
+            // Another make of machine torch, in the model's clamps.
+            if show && matches!(m.twin.torch, TorchModel::HyperthermLock | TorchModel::PrimeWeldMachine | TorchModel::Custom) {
+                let mut s = Mesh::new();
+                plain_torch(&mut s, &m.twin, tip, 32);
+                s.send(&mut solid, 40);
+            }
+            p.floor
+        } else {
+            let scene = self.twin_scene(m, dims);
+            scene.0.send(&mut solid, 60);
+            scene.1.send(&mut solid, 120);
+            scene.2.send(&mut solid, 150);
+            if show {
+                moving_scene(m, tip, pose.torch).send(&mut solid, 90);
+            }
+            scene.0.faces.iter().flat_map(|f| &f.pts).map(|p| p.z).fold(0.0, f64::min)
+        };
+        // The shop floor: a faint one-foot grid that fades out, so the legs stand on something.
+        let mid = v3(m.bed_w * 0.5, m.bed_h * 0.5, floor);
+        const N: i32 = 12;
+        for k in -N..=N {
+            for q in -N..N {
+                let (u, v0, v1) = (k as f64 * 304.8, q as f64 * 304.8, (q + 1) as f64 * 304.8);
+                let far = (u * u + (v0 + 152.4).powi(2)).sqrt() / (N as f64 * 304.8);
+                let c = (34.0 * (1.0 - far).max(0.0)) as u8;
+                if c > 0 {
+                    for (a, b) in [((u, v0), (u, v1)), ((v0, u), (v1, u))] {
+                        lines.add(f3(v3(mid.x + a.0, mid.y + a.1, floor)), f3(v3(mid.x + b.0, mid.y + b.1, floor)), [c, c, c, 0], Width { px: 1.0, mm: 0.0 }, false);
+                    }
+                }
+            }
+        }
+        // Paths on the sheet surface.
+        let zs = th + 0.3;
+        let col = |c: Color32| c.to_array();
+        let mut path = |pts: &[sheetforge_core::V2], c: Color32, w: Width| {
+            for q in pts.windows(2) {
+                lines.add(f3(v3(q[0].x, q[0].y, zs)), f3(v3(q[1].x, q[1].y, zs)), col(c), w, false);
+            }
+        };
+        if let Some(tr) = &self.twin.track {
+            if self.twin.show_planned {
+                self.twin.planned.iter().for_each(|p| path(p, theme::ACCENT.gamma_multiply(0.6), Width { px: 1.2, mm: 0.0 }));
+            }
+            if self.twin.show_rapids {
+                for (a, b) in &self.twin.rapids {
+                    // Dashes about 5 points long at this distance.
+                    let dash = (self.twin.cam.dist * 0.007).max(2.0);
+                    let n = ((a.dist(*b) / dash / 2.0).ceil() as usize).clamp(1, 400);
+                    for k in 0..n {
+                        let at = |t: f64| *a + (*b - *a) * (t / n as f64);
+                        path(&[at(k as f64), at(k as f64 + 0.5)], theme::TEXT_DIM.gamma_multiply(0.55), Width { px: 1.0, mm: 0.0 });
+                    }
+                }
+            }
+            // Burnt so far: a dark kerf, at its real width when close enough to see it, with a hot
+            // orange tail near the torch.
+            for p in tr.burnt(self.twin.t) {
+                path(&p, Color32::from_rgb(14, 14, 16), Width { px: 1.4, mm: 1.5 });
+            }
+            path(&self.twin_tail(tr, pose), Color32::from_rgb(255, 140, 40), Width { px: 2.6, mm: 1.6 });
+        }
+        // Arc and sparks.
+        let mut arc = [0.0; 4];
+        if pose.torch && pose.pos.z < 15.0 {
+            let flick = (now * 37.0).sin() * 0.15 + 1.0;
+            let c = v3(tip.x, tip.y, zs + 0.5);
+            arc = [c.x as f32, c.y as f32, (c.z + 8.0) as f32, flick as f32];
+            for (w, k) in [(80.0, [96, 46, 14, 40]), (30.0, [220, 165, 105, 90]), (11.0, [255, 255, 255, 255])] {
+                lines.add(f3(c), f3(c), k, Width { px: w as f32 * 0.35, mm: (w * flick) as f32 }, true);
+            }
+            lines.add(f3(tip), f3(c), [200, 230, 255, 0], Width { px: 2.5, mm: 2.0 }, false);
+            if self.twin.show_sparks && pose.kind == Some(StepKind::Feed) {
+                // Most sparks blow out of the bottom of the cut into the water; some skip along
+                // the top of the plate.
+                let seed = (now * 60.0).floor();
+                for k in 0..40 {
+                    let h = hash(seed + k as f64 * 13.37);
+                    let h2 = hash(seed * 1.7 + k as f64 * 7.1);
+                    let (s, co) = (h * std::f64::consts::TAU).sin_cos();
+                    let reach = 30.0 + h2 * 140.0;
+                    let c = if h2 > 0.5 { [255, 196, 84, 255] } else { [250, 122, 34, 255] };
+                    let (a, b) = if k < 22 {
+                        (v3(tip.x, tip.y, -2.0), v3(tip.x + co * reach * 0.6, tip.y + s * reach * 0.6, -30.0 - h2 * 120.0))
+                    } else {
+                        let from = 8.0 + h2 * 50.0;
+                        (v3(tip.x + co * from, tip.y + s * from, th + 3.0 + h * 9.0), v3(tip.x + co * (from + reach * 0.35), tip.y + s * (from + reach * 0.35), th + 2.0))
+                    };
+                    lines.add(f3(a), f3(b), c, Width { px: 1.3, mm: 0.7 }, false);
+                }
+            }
+        }
+        Frame {
+            view_proj: cam.matrix(rect.width() as f64 / rect.height().max(1.0) as f64),
+            eye: f3(cam.eye()),
+            focal: (0.5 / (cam.fov * 0.5).tan()) as f32,
+            arc,
+            sheet: [dims.0 as f32, dims.1 as f32],
+            table: placed.map(|p| p.table),
+            solid,
+            water,
+            lines,
+        }
+    }
+
+    /// The last inch cut, while the arc is moving: still glowing.
+    fn twin_tail(&self, tr: &Track, pose: &Pose) -> Vec<sheetforge_core::V2> {
+        if !pose.torch || pose.kind != Some(StepKind::Feed) {
+            return vec![];
+        }
+        let k = pose.step;
+        tr.steps[k.saturating_sub(6)..=k]
+            .iter()
+            .filter(|s| s.torch && s.kind == StepKind::Feed)
+            .flat_map(|s| {
+                let f_end = if s.t0 + s.dur <= self.twin.t { 1.0 } else { ((self.twin.t - s.t0) / s.dur.max(1e-9)).clamp(0.0, 1.0) };
+                (0..=8).map(move |q| s.at(f_end * q as f64 / 8.0).xy())
+            })
+            .filter(|q| q.dist(pose.pos.xy()) < 25.0)
+            .collect()
+    }
+
+    /// The 3D view without a graphics card: simple shapes, drawn far to near.
+    fn twin_simple(&mut self, p: &egui::Painter, rect: Rect, m: &Machine, tip: V3, th: f64, pose: &Pose, now: f64) {
+        let pr = Proj::new(&self.twin.cam, rect);
+        // 1. The table and the sheet.
+        let scene = self.twin_scene(m, (self.doc.sheet.w, self.doc.sheet.h, th));
+        let (frame, slats, sheet) = &*scene;
+        // Bottom-up layers: everything in a higher layer sits on top of the one below.
+        draw_meshes(p, &pr, &[frame]);
+        draw_meshes(p, &pr, &[slats]);
+        draw_meshes(p, &pr, &[sheet]);
+        // 2. Paths on the sheet surface.
+        let zs = th + 0.3;
+        let line3 = |pts: &[sheetforge_core::V2]| -> Vec<Pos2> { pts.iter().filter_map(|q| pr.p(v3(q.x, q.y, zs)).map(|x| x.0)).collect() };
+        if let Some(tr) = &self.twin.track {
+            if self.twin.show_planned {
+                // Everything the torch will cut, faint (cached when the program was built).
+                for path in &self.twin.planned {
+                    p.add(Shape::line(line3(path), Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.45))));
+                }
+            }
+            if self.twin.show_rapids {
+                for (a, b) in &self.twin.rapids {
+                    if let (Some(a), Some(b)) = (pr.p(v3(a.x, a.y, zs)), pr.p(v3(b.x, b.y, zs))) {
+                        p.add(Shape::dashed_line(&[a.0, b.0], Stroke::new(0.8, theme::TEXT_DIM.gamma_multiply(0.5)), 5.0, 5.0));
+                    }
+                }
+            }
+            // Burnt so far: a dark kerf with a hot orange tail near the torch.
+            for path in tr.burnt(self.twin.t) {
+                let pts = line3(&path);
+                p.add(Shape::line(pts, Stroke::new(2.2, Color32::from_rgb(18, 18, 20))));
+            }
+            let tail = line3(&self.twin_tail(tr, pose));
+            if tail.len() > 1 {
+                p.add(Shape::line(tail, Stroke::new(2.6, Color32::from_rgb(255, 140, 40))));
+            }
+        }
+        // 3. The machine.
+        if self.twin.show_machine {
+            let moving = moving_scene(m, tip, pose.torch);
+            draw_meshes(p, &pr, &[&moving]);
+        }
+        // 4. Arc and sparks.
+        if pose.torch && pose.pos.z < 15.0 {
+            if let Some((c, _)) = pr.p(v3(tip.x, tip.y, th)) {
+                let flick = (now * 37.0).sin() as f32 * 0.15 + 1.0;
+                p.circle_filled(c, 16.0 * flick, Color32::from_rgba_unmultiplied(255, 150, 60, 50));
+                p.circle_filled(c, 8.0 * flick, Color32::from_rgba_unmultiplied(255, 220, 160, 140));
+                p.circle_filled(c, 3.5, Color32::WHITE);
+                // The arc itself.
+                if let Some((a, _)) = pr.p(tip) {
+                    p.line_segment([a, c], Stroke::new(2.5, Color32::from_rgb(200, 230, 255)));
+                }
+            }
+            if self.twin.show_sparks && pose.kind == Some(StepKind::Feed) {
+                // Sparks blow out of the bottom of the cut, under the sheet.
+                let seed = (now * 60.0).floor();
+                for k in 0..26 {
+                    let h = hash(seed + k as f64 * 13.37);
+                    let h2 = hash(seed * 1.7 + k as f64 * 7.1);
+                    let ang = h * std::f64::consts::TAU;
+                    let reach = 30.0 + h2 * 140.0;
+                    let a = v3(tip.x, tip.y, -2.0);
+                    let b = v3(tip.x + ang.cos() * reach * 0.6, tip.y + ang.sin() * reach * 0.6, -30.0 - h2 * 120.0);
+                    if let (Some(pa), Some(pb)) = (pr.p(a), pr.p(b)) {
+                        let col = if h2 > 0.5 { Color32::from_rgb(255, 200, 90) } else { Color32::from_rgb(255, 130, 40) };
+                        p.line_segment([pa.0, pb.0], Stroke::new(1.3, col));
+                    }
+                }
+            }
+        }
+    }
+
     /// The 3D view.
     pub fn twin_view(&mut self, ui: &mut egui::Ui) {
         self.twin_refresh();
         let rect = ui.available_rect_before_wrap();
         let resp = ui.allocate_rect(rect, egui::Sense::click_and_drag());
         let p = ui.painter_at(rect);
-        // Background gradient-free: two flat bands (floor / wall feel).
+        if std::mem::take(&mut self.twin.fit) {
+            self.twin_fit(rect);
+        }
         p.rect_filled(rect, 0.0, theme::hex(0x1b1f26));
         // Camera input. Touch: one finger orbits, two fingers pinch to zoom and slide to pan.
         let multi = ui.input(|i| i.multi_touch()).filter(|m| rect.contains(m.center_pos));
@@ -852,92 +1190,32 @@ impl App {
         if self.twin.follow {
             self.twin.cam.target = v3(tip.x, tip.y, th);
         }
-        let pr = Proj::new(&self.twin.cam, rect);
-        // 1. The table and the sheet.
-        let dims = (self.doc.sheet.w, self.doc.sheet.h, th);
-        if self.twin.scene.as_ref().is_none_or(|(sm, sd, _)| *sm != m || *sd != dims) {
-            self.twin.scene = Some((m.clone(), dims, std::rc::Rc::new(static_scene(&m, dims, true))));
-        }
-        let scene = self.twin.scene.as_ref().map(|s| s.2.clone()).unwrap();
-        let (frame, slats, sheet) = &*scene;
-        // Bottom-up layers: everything in a higher layer sits on top of the one below.
-        draw_meshes(&p, &pr, &[frame]);
-        draw_meshes(&p, &pr, &[slats]);
-        draw_meshes(&p, &pr, &[sheet]);
-        // 2. Paths on the sheet surface.
-        let zs = th + 0.3;
-        let line3 = |pts: &[sheetforge_core::V2]| -> Vec<Pos2> { pts.iter().filter_map(|q| pr.p(v3(q.x, q.y, zs)).map(|x| x.0)).collect() };
-        if let Some(tr) = &self.twin.track {
-            if self.twin.show_planned {
-                // Everything the torch will cut, faint (cached when the program was built).
-                for path in &self.twin.planned {
-                    p.add(Shape::line(line3(path), Stroke::new(1.0, theme::ACCENT.gamma_multiply(0.45))));
-                }
-            }
-            if self.twin.show_rapids {
-                for (a, b) in &self.twin.rapids {
-                    if let (Some(a), Some(b)) = (pr.p(v3(a.x, a.y, zs)), pr.p(v3(b.x, b.y, zs))) {
-                        p.add(Shape::dashed_line(&[a.0, b.0], Stroke::new(0.8, theme::TEXT_DIM.gamma_multiply(0.5)), 5.0, 5.0));
+        // SHEETFORGE_SIMPLE_3D=1 draws without the graphics card, to look into driver trouble.
+        if self.twin.render.lock().is_ok_and(|r| r.failed.is_none()) && std::env::var_os("SHEETFORGE_SIMPLE_3D").is_none() {
+            let frame = self.twin_frame(rect, &m, tip, th, &pose, now);
+            let render = self.twin.render.clone();
+            let ctx = ui.ctx().clone();
+            p.add(egui::PaintCallback {
+                rect,
+                callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
+                    if let Ok(mut r) = render.lock() {
+                        r.paint(&info, painter, &frame, table_model::model());
+                        if r.failed.is_some() {
+                            ctx.request_repaint();
+                        }
                     }
-                }
-            }
-            // Burnt so far: a dark kerf with a hot orange tail near the torch.
-            for path in tr.burnt(self.twin.t) {
-                let pts = line3(&path);
-                p.add(Shape::line(pts, Stroke::new(2.2, Color32::from_rgb(18, 18, 20))));
-            }
-            if pose.torch && pose.kind == Some(StepKind::Feed) {
-                let k = pose.step;
-                let tail: Vec<Pos2> = tr.steps[k.saturating_sub(6)..=k]
-                    .iter()
-                    .filter(|s| s.torch && s.kind == StepKind::Feed)
-                    .flat_map(|s| {
-                        let f_end = if s.t0 + s.dur <= self.twin.t { 1.0 } else { ((self.twin.t - s.t0) / s.dur.max(1e-9)).clamp(0.0, 1.0) };
-                        (0..=8).map(move |q| s.at(f_end * q as f64 / 8.0))
-                    })
-                    .filter(|q| q.xy().dist(pose.pos.xy()) < 25.0)
-                    .filter_map(|q| pr.p(v3(q.x, q.y, zs)).map(|x| x.0))
-                    .collect();
-                if tail.len() > 1 {
-                    p.add(Shape::line(tail, Stroke::new(2.6, Color32::from_rgb(255, 140, 40))));
-                }
-            }
+                })),
+            });
+        } else {
+            self.twin_simple(&p, rect, &m, tip, th, &pose, now);
         }
-        // 3. The machine.
-        if self.twin.show_machine {
-            let moving = moving_scene(&m, tip, pose.torch);
-            draw_meshes(&p, &pr, &[&moving]);
-        }
-        // 4. Arc and sparks.
-        if pose.torch && pose.pos.z < 15.0 {
-            if let Some((c, _)) = pr.p(v3(tip.x, tip.y, th)) {
-                let flick = (now * 37.0).sin() as f32 * 0.15 + 1.0;
-                p.circle_filled(c, 16.0 * flick, Color32::from_rgba_unmultiplied(255, 150, 60, 50));
-                p.circle_filled(c, 8.0 * flick, Color32::from_rgba_unmultiplied(255, 220, 160, 140));
-                p.circle_filled(c, 3.5, Color32::WHITE);
-                // The arc itself.
-                if let Some((a, _)) = pr.p(tip) {
-                    p.line_segment([a, c], Stroke::new(2.5, Color32::from_rgb(200, 230, 255)));
-                }
-            }
-            if self.twin.show_sparks && pose.kind == Some(StepKind::Feed) {
-                // Sparks blow out of the bottom of the cut, under the sheet.
-                let seed = (now * 60.0).floor();
-                for k in 0..26 {
-                    let h = hash(seed + k as f64 * 13.37);
-                    let h2 = hash(seed * 1.7 + k as f64 * 7.1);
-                    let ang = h * std::f64::consts::TAU;
-                    let reach = 30.0 + h2 * 140.0;
-                    let a = v3(tip.x, tip.y, -2.0);
-                    let b = v3(tip.x + ang.cos() * reach * 0.6, tip.y + ang.sin() * reach * 0.6, -30.0 - h2 * 120.0);
-                    if let (Some(pa), Some(pb)) = (pr.p(a), pr.p(b)) {
-                        let col = if h2 > 0.5 { Color32::from_rgb(255, 200, 90) } else { Color32::from_rgb(255, 130, 40) };
-                        p.line_segment([pa.0, pb.0], Stroke::new(1.3, col));
-                    }
-                }
-            }
-        }
-        // Overlay: state badge.
+        // Overlay: state badge and hint, on a dark patch so they read over a bright sheet too.
+        let label = |at: Pos2, align: egui::Align2, text: &str, size: f32, col: Color32| {
+            let g = p.layout_no_wrap(text.to_owned(), egui::FontId::proportional(size), col);
+            let r = align.anchor_size(at, g.size());
+            p.rect_filled(r.expand2(vec2(6.0, 3.0)), 5.0, Color32::from_black_alpha(110));
+            p.galley(r.min, g, col);
+        };
         let badge = match (pose.kind, pose.torch) {
             (None, _) => "DONE",
             (Some(StepKind::Probe), _) => "IHS PROBE",
@@ -948,15 +1226,47 @@ impl App {
         };
         if !badge.is_empty() {
             let pos = rect.left_top() + vec2(14.0, 12.0);
-            p.text(pos, egui::Align2::LEFT_TOP, badge, egui::FontId::proportional(15.0), if pose.torch { theme::ORANGE } else { theme::TEXT_DIM });
+            label(pos, egui::Align2::LEFT_TOP, badge, 15.0, if pose.torch { theme::ORANGE } else { theme::TEXT });
         }
         let touch = self.ix.touch || ui.input(|i| i.has_touch_screen());
         let hint = if touch { "Drag: orbit · two fingers: pan · pinch: zoom" } else { "Drag: orbit · Shift/right-drag: pan · Scroll: zoom · Space: play/pause" };
-        p.text(rect.left_bottom() + vec2(12.0, -10.0), egui::Align2::LEFT_BOTTOM, hint, egui::FontId::proportional(11.0), theme::TEXT_DIM);
+        label(rect.left_bottom() + vec2(14.0, -12.0), egui::Align2::LEFT_BOTTOM, hint, 11.0, theme::TEXT_DIM);
     }
 }
 
 fn hash(x: f64) -> f64 {
     let s = (x * 12.9898).sin() * 43758.5453;
     s - s.floor()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The matrix the graphics card gets puts points where the simple renderer (and the clicks
+    /// and labels drawn over the picture) put them.
+    #[test]
+    fn both_cameras_agree() {
+        let rect = Rect::from_min_size(pos2(40.0, 100.0), vec2(900.0, 640.0));
+        for (yaw, pitch, dist) in [(-0.6, 0.55, 2560.0), (0.0, 1.5607, 4000.0), (2.2, 0.06, 500.0)] {
+            let cam = Cam3 { yaw, pitch, dist, target: v3(600.0, 380.0, -200.0), fov: 0.75 };
+            let (m, pr) = (cam.matrix(rect.aspect_ratio() as f64), Proj::new(&cam, rect));
+            let mut last = None;
+            for p in [v3(600.0, 380.0, -200.0), v3(650.0, 300.0, -150.0), v3(560.0, 420.0, -260.0)] {
+                let (s, z) = pr.p(p).unwrap();
+                let c: Vec<f64> = (0..4).map(|r| m[r] as f64 * p.x + m[4 + r] as f64 * p.y + m[8 + r] as f64 * p.z + m[12 + r] as f64).collect();
+                assert!((c[3] - z).abs() < 0.01 * z);
+                let x = rect.center().x as f64 + c[0] / c[3] * rect.width() as f64 * 0.5;
+                let y = rect.center().y as f64 - c[1] / c[3] * rect.height() as f64 * 0.5;
+                assert!((x - s.x as f64).abs() < 0.1 && (y - s.y as f64).abs() < 0.1, "{x} {y} vs {s:?}");
+                // Inside the visible depth, and farther points are deeper.
+                let d = c[2] / c[3];
+                assert!(d.abs() < 1.0);
+                if let Some((lz, ld)) = last {
+                    assert_eq!(z > lz, d > ld);
+                }
+                last = Some((z, d));
+            }
+        }
+    }
 }

@@ -102,10 +102,12 @@ pub enum TorchModel {
     /// A hand torch clamped in a holder.
     HandTorch,
     Custom,
+    /// Just the table.
+    NoTorch,
 }
 
 impl TorchModel {
-    pub const ALL: [TorchModel; 5] = [TorchModel::HyperthermMachine, TorchModel::HyperthermLock, TorchModel::PrimeWeldMachine, TorchModel::HandTorch, TorchModel::Custom];
+    pub const ALL: [TorchModel; 6] = [TorchModel::HyperthermMachine, TorchModel::HyperthermLock, TorchModel::PrimeWeldMachine, TorchModel::HandTorch, TorchModel::Custom, TorchModel::NoTorch];
     pub fn label(self) -> &'static str {
         match self {
             TorchModel::HyperthermMachine => "Hypertherm Duramax-type machine torch",
@@ -113,6 +115,7 @@ impl TorchModel {
             TorchModel::PrimeWeldMachine => "PrimeWeld CUT60-type machine torch",
             TorchModel::HandTorch => "Hand torch in a holder",
             TorchModel::Custom => "Custom",
+            TorchModel::NoTorch => "No torch",
         }
     }
     /// (body length, body diameter, nozzle/shield length) in mm. Approximate shapes for the
@@ -123,7 +126,7 @@ impl TorchModel {
             TorchModel::HyperthermLock => Some((300.0, 44.5, 32.0)),
             TorchModel::PrimeWeldMachine => Some((330.0, 32.0, 28.0)),
             TorchModel::HandTorch => Some((230.0, 40.0, 35.0)),
-            TorchModel::Custom => None,
+            TorchModel::Custom | TorchModel::NoTorch => None,
         }
     }
 }
@@ -143,6 +146,18 @@ pub struct TwinConfig {
     /// Slat spacing, mm (0 = no slats drawn).
     pub slat_pitch: f64,
     pub water_tray: bool,
+    /// Draw the detailed CrossFire PRO / PRO MAX model when the table is one of those.
+    #[serde(default = "yes")]
+    pub detailed: bool,
+    /// Extras on the detailed model.
+    #[serde(default = "yes")]
+    pub cable_tube: bool,
+    #[serde(default)]
+    pub laptop_stand: bool,
+}
+
+fn yes() -> bool {
+    true
 }
 
 impl Default for TwinConfig {
@@ -159,6 +174,33 @@ impl Default for TwinConfig {
             nozzle_len: n,
             slat_pitch: 2.0 * 25.4,
             water_tray: true,
+            detailed: true,
+            cable_tube: true,
+            laptop_stand: false,
+        }
+    }
+}
+
+/// Tables there is a detailed model of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TableModel {
+    CrossFirePro,
+    CrossFireProMax,
+}
+
+impl Machine {
+    /// The detailed model this table can be drawn with: an open frame, 4 ft wide, and as deep as
+    /// a PRO (33 in of travel) or a PRO MAX (48 in).
+    pub fn table_model(&self) -> Option<TableModel> {
+        let (w, h) = (self.bed_w / IN, self.bed_h / IN);
+        if self.twin.frame != FrameStyle::OpenFrame || !(44.0..=50.0).contains(&w) {
+            None
+        } else if (24.0..=36.0).contains(&h) {
+            Some(TableModel::CrossFirePro)
+        } else if (44.0..=50.0).contains(&h) {
+            Some(TableModel::CrossFireProMax)
+        } else {
+            None
         }
     }
 }

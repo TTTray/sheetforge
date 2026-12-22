@@ -199,13 +199,25 @@ Controls: **Play/Pause** (Space), **Restart** (Home), **Prev/Next cut**, speed (
 
 The panel on the right shows the state (Rapid, IHS probe, Piercing, Cutting), X, Y, **torch height**, feed, torch and THC, and the program with the running line highlighted. Click any line to jump there. Multi-sheet jobs have a program picker.
 
-**Twin setup** (or Cut ▸ Machine ▸ *Digital twin*) sets what the twin looks like for each machine profile:
+### Your table
 
-- **Table**: open frame on legs (CrossFire PRO style, modelled to the published size: 69.5″ × 54.2″ overall, 30.4″ to the rails, 2″ legs 62.5″ × 29″ apart, with the end-plate motors and Z column; it stretches with your bed size), benchtop (CrossFire style), full-size (XR / production style) or home-built gantry; frame and gantry colours; slat spacing; water tray.
-- **Torch holder**: floating head with IHS switch, rigid clamp, or magnetic breakaway.
-- **Torch**: Hypertherm Duramax-type, Duramax Lock-type, PrimeWeld CUT60-type, a hand torch in a holder, or Custom with your own length, diameter and tip length.
+A **CrossFire PRO** (4 ft wide, about 30–33 in deep) and a **PRO MAX** (4 × 4 ft) are drawn from a detailed model made in SolidCraft: the frame, water table and slats, gantry, carriage, Z axis, electronics box and fasteners, with the lead screws turning as it moves. Which of the two you get follows from the cutting area in your machine profile. Choose what is on it right in the ribbon:
 
-The shapes are approximate (for watching the program run); the motion and heights come from the program and your machine settings (rapid speed, safe Z, switch offset). If the program would ever drive the torch into the plate, the twin says so.
+- **Torch**: a Hypertherm Duramax machine torch in the two-clamp mount, a hand torch in the V-block mount, another machine torch (Duramax Lock, PrimeWeld CUT60 or your own size) in the same clamps, or no torch.
+- **Cable tube**: the tall tube that carries the torch lead.
+- **Laptop stand** (PRO only).
+
+SheetForge remembers these for next time. The bed is centred in the model's travel, which is a little deeper than 30 in on a PRO.
+
+**Twin setup** (or Cut ▸ Machine ▸ *Digital twin*) has the same choices, and the settings for every other table:
+
+- **Detailed CrossFire PRO model**: untick it for simple shapes in your own colours.
+- **Table**: open frame on legs, benchtop (CrossFire style), full-size (XR / production style) or home-built gantry, sized from your cutting area; frame and gantry colours; slat spacing; water tray.
+- **Torch holder** (floating head with IHS switch, rigid clamp or magnetic breakaway) and **torch size**.
+
+The model is for watching the program run, not for measuring your machine: Langmuir publishes only some sizes, and the rest were scaled from their drawings. The motion and heights come from the program and your machine settings (rapid speed, safe Z, switch offset). If the program would ever drive the torch into the plate, the twin says so.
+
+The 3D view uses the graphics card (OpenGL 3.1 or WebGL 2). Without one it falls back to simple shapes by itself; if a driver misbehaves, start SheetForge with `SHEETFORGE_SIMPLE_3D=1` to force that.
 
 ## 5. Post and cut
 

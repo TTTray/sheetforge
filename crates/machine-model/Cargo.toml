@@ -1,0 +1,11 @@
+[package]
+name = "machine-model"
+description = "Turns the SolidCraft model of the plasma table into the compact file the Simulate tab draws"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]
+serde_json.workspace = true
+miniz_oxide = "0.8"
