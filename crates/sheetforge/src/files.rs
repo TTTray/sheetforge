@@ -176,5 +176,14 @@ pub fn spawn(f: impl FnOnce() + Send + 'static) {
     f();
 }
 
+/// The device is mainly used with a finger (phones, tablets). Known from the start only in a
+/// browser; elsewhere the first touch tells.
+pub fn finger_first() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    return web_sys::window().and_then(|w| w.match_media("(pointer: coarse)").ok().flatten()).is_some_and(|m| m.matches());
+    #[cfg(not(target_arch = "wasm32"))]
+    false
+}
+
 /// True in the browser build.
 pub const WEB: bool = cfg!(target_arch = "wasm32");

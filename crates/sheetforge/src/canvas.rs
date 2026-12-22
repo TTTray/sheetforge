@@ -378,6 +378,37 @@ fn seg_screen(view: &View, s: &Seg, out: &mut Vec<Pos2>) {
     out.extend(pts.into_iter().map(|p| view.w2s(p)));
 }
 
+/// A tip written for mouse and keyboard, in words for a finger: taps, and no keys to press.
+fn touch_words(tip: &str) -> String {
+    let mut t = tip.to_string();
+    // Typing straight onto the drawing needs a keyboard (the boxes above the drawing don't).
+    if let Some(i) = t.find(", or type ") {
+        t.truncate(i);
+    }
+    // A shortcut key at the end: "click two lines (E)".
+    if let [.., b' ', b'(', b'A'..=b'Z', b')'] = t.as_bytes() {
+        t.truncate(t.len() - 4);
+    }
+    for (mouse, touch) in [
+        (" · Shift = 15° steps · Esc to cancel", ""),
+        (" · type a length · A for a tangent arc · right-click or Esc ends", " · press and hold to end"),
+        (" · A for a straight line", ""),
+        ("Enter / double-click / right-click to finish", "press and hold to finish"),
+        (", then press Enter", ", then press Next"),
+        ("Shift+click adds · pick a constraint, or D for a dimension · Del removes", "Pick a constraint or Dimension · Delete removes"),
+        (" to add a node, Del takes one out\n• Shift adds to what's picked", " to add a node, Delete takes one out\n• Box picks several at once"),
+        ("Right-click", "Press and hold"),
+        ("Double-click", "Double-tap"),
+        ("double-click", "double-tap"),
+        ("right-click", "press and hold"),
+        ("Click", "Tap"),
+        ("click", "tap"),
+    ] {
+        t = t.replace(mouse, touch);
+    }
+    t
+}
+
 fn nice_step(min_world: f64) -> f64 {
     let p = 10f64.powf(min_world.log10().floor());
     for m in [1.0, 2.0, 5.0, 10.0] {
@@ -414,9 +445,10 @@ impl App {
         // last was, so taps (select, place a point) still know where they happened.
         let hover = ui.input(|i| i.pointer.hover_pos());
         let lifted = resp.clicked() || resp.secondary_clicked() || resp.drag_stopped();
-        let pointer = hover.or(if lifted { self.ix.last_pointer } else { None });
-        if hover.is_some() {
-            self.ix.last_pointer = hover;
+        // (On a slow device a whole tap can land in one frame, so the tap itself says where it was.)
+        let pointer = hover.or(if lifted { resp.interact_pointer_pos().or(self.ix.last_pointer) } else { None });
+        if pointer.is_some() {
+            self.ix.last_pointer = pointer;
         }
         let hovering = pointer.is_some_and(|p| rect.contains(p));
         if let Some(p) = pointer {
@@ -568,7 +600,7 @@ impl App {
                 let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
                 painter.add(Shape::dashed_line(&pts, Stroke::new(1.2, theme::PURPLE), 7.0, 4.0));
                 let name = self.doc.groups.iter().find(|x| x.id == g).map(|x| x.name.clone()).unwrap_or_else(|| "Group".into());
-                painter.text(r.left_top() + vec2(0.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("Inside {name} · Esc to leave"), egui::FontId::proportional(11.0), theme::PURPLE);
+                painter.text(r.left_top() + vec2(0.0, -4.0), egui::Align2::LEFT_BOTTOM, format!("Inside {name} · {}", if self.ix.touch { "tap outside to leave" } else { "Esc to leave" }), egui::FontId::proportional(11.0), theme::PURPLE);
             }
         }
         if self.show_toolpath && self.sketch_edit.is_none() && !self.node_mode() {
@@ -666,16 +698,10 @@ impl App {
         }
         // Hint line, where the strip above doesn't say it.
         if !self.hint_in_strip {
-        let hint = self.tool_hint();
         painter.text(
             rect.left_top() + vec2(10.0, 8.0),
             egui::Align2::LEFT_TOP,
-            match self.tool {
-                Tool::Select if self.ix.touch && self.ix.touch_box => "Drag a box to select · tap a shape to pick it · pinch to zoom",
-                Tool::Select if self.ix.touch => "Tap to pick · drag a picked shape to move it · drag empty space to pan · pinch to zoom · hold for more",
-                Tool::Pan if self.ix.touch => "Drag to pan · pinch to zoom",
-                _ => &hint,
-            },
+            self.tool_hint(),
             egui::FontId::proportional(11.5),
             theme::TEXT_DIM,
         );
@@ -1422,7 +1448,26 @@ impl App {
     }
 
     /// What to do next with the current drawing tool.
+    /// What to do next with the current tool, in mouse or touch words.
     pub fn tool_hint(&self) -> String {
+        if !self.ix.touch {
+            return self.mouse_hint();
+        }
+        match self.tool {
+            Tool::Select if self.ix.touch_box => "Drag a box to select · tap a shape to pick it · pinch to zoom".into(),
+            Tool::Select => "Tap to pick · drag a picked shape to move it · drag empty space to pan · pinch to zoom · hold for more".into(),
+            Tool::Pan => "Drag to pan · pinch to zoom".into(),
+            Tool::Points if self.ix.touch_box => "Drag a box to pick nodes · tap a shape to see its nodes · press and hold for more".into(),
+            _ => touch_words(&self.mouse_hint()),
+        }
+    }
+
+    /// Help text written for a mouse, in touch words when a finger is used.
+    pub fn say(&self, tip: &str) -> String {
+        if self.ix.touch { touch_words(tip) } else { tip.to_string() }
+    }
+
+    fn mouse_hint(&self) -> String {
         let o = &self.tool_opts;
         let n = self.ix.pts.len();
         let pick = |steps: [&str; 3]| steps[n.min(2)].to_string();
@@ -1939,7 +1984,9 @@ impl App {
             }
         }
         let finish_keys = ui.input(|i| i.key_pressed(egui::Key::Enter));
-        let right = resp.clicked_by(egui::PointerButton::Secondary);
+        // Press and hold does it on a touch screen, but only where it finishes or clears something:
+        // a finger resting to aim a corner mustn't throw the shape away.
+        let right = resp.clicked_by(egui::PointerButton::Secondary) || (resp.long_touched() && matches!(self.tool, Tool::Line | Tool::Polyline | Tool::Spline | Tool::StartPoint));
         let dbl = resp.double_clicked();
         let clicked = resp.clicked_by(egui::PointerButton::Primary);
         let cur_c = if let Some(a) = self.ix.pts.first() { self.constrain(*a, cur) } else { cur };
@@ -2445,7 +2492,7 @@ impl App {
             }
             pos.y += 23.0;
         }
-        if self.ix.inline.iter().all(|t| t.is_empty()) {
+        if !self.ix.touch && self.ix.inline.iter().all(|t| t.is_empty()) {
             p.text(pos + vec2(0.0, 2.0), egui::Align2::LEFT_TOP, "type a value · Tab next · Enter place", egui::FontId::proportional(10.0), theme::TEXT_DIM);
         }
     }
@@ -2468,6 +2515,32 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn touch_tips_have_no_mouse_or_keys() {
+        use Tool::*;
+        let mut tips: Vec<String> = [Line, Polyline, Rect, Circle, Arc, Polygon, Star, Slot, Ellipse, Text, Measure, StartPoint, Points, Trim, Spline].iter().map(|t| t.hint().to_string()).collect();
+        tips.extend(crate::sketch_tools::CONSTRAINTS.iter().map(|c| c.3.to_string()));
+        tips.extend(
+            [
+                "Click the next point · type a length · A for a tangent arc · right-click or Esc ends",
+                "Tangent arc: click where it ends · A for a straight line",
+                "Click the opposite corner, or type width, Tab, height, Enter",
+                "Click for the size, or type the diameter and press Enter",
+                "Click what to mirror, or drag a box round it, then press Enter",
+                "• Right-click a node for more\n• Double-click a line to add a node, Del takes one out\n• Shift adds to what's picked\n• Drop",
+                "Click or box-select · drag to move · double-click a size to change it · right-click for more",
+                "Shift+click adds · pick a constraint, or D for a dimension · Del removes",
+            ]
+            .map(String::from),
+        );
+        for tip in tips {
+            let t = touch_words(&tip);
+            assert!(!t.is_empty() && !["lick", "Shift", "Esc", "Enter", "type ", "Del ", "Tab,"].iter().any(|w| t.contains(w)), "{tip:?} became {t:?}");
+        }
+        assert_eq!(touch_words("click two lines (E)"), "tap two lines");
+        assert_eq!(touch_words("Click start, click end · Shift = 15° steps · Esc to cancel"), "Tap start, tap end");
+    }
 
     #[test]
     fn tangent_arc_turns_the_right_way() {

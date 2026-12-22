@@ -1067,7 +1067,7 @@ impl App {
         crate::theme::section_label(ui, "Nodes");
         if self.sel.is_empty() {
             ui.label(
-                RichText::new("Click a shape and its nodes appear, or drag a box round part of the drawing.\n\n• Right-click a node or a piece of line for everything you can do to it\n• Drag a square to move a node, a round handle to bend a line into an arc\n• Double-click a line to add a node, Del takes one out\n• Shift adds to what's picked\n• Drop an open end on another open end to join them")
+                RichText::new(self.say("Click a shape and its nodes appear, or drag a box round part of the drawing.\n\n• Right-click a node or a piece of line for everything you can do to it\n• Drag a square to move a node, a round handle to bend a line into an arc\n• Double-click a line to add a node, Del takes one out\n• Shift adds to what's picked\n• Drop an open end on another open end to join them"))
                     .color(theme::TEXT_DIM),
             );
         } else {
@@ -1138,7 +1138,7 @@ impl App {
                 });
             }
         } else if self.nodes.sel.is_empty() {
-            ui.label(RichText::new("Click a node or a piece of line, or drag a box round some.").color(theme::TEXT_DIM));
+            ui.label(RichText::new(self.say("Click a node or a piece of line, or drag a box round some.")).color(theme::TEXT_DIM));
         } else {
             ui.label(RichText::new(format!("{} picked", self.nodes.sel.len())).color(theme::ACCENT));
         }

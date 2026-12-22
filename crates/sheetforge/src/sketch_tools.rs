@@ -1094,6 +1094,15 @@ impl App {
             if icons::big_button(ui, Icon::Dimension, "Dimension", mode == Some(SkMode::Dimension), "Click a line, circle or two things, click where the size goes, then type it (D)").clicked() {
                 self.dimension_mode();
             }
+            // Two rows of little icons are too small for a finger, and a finger can't hover for their
+            // names: on a touch screen they're full-size buttons, and the row swipes sideways.
+            if self.ix.touch {
+                for &(key, icon, name, how) in &CONSTRAINTS {
+                    if icons::big_button(ui, icon, name, mode == Some(SkMode::Constrain(key)), how).clicked() {
+                        self.apply_constraint(key);
+                    }
+                }
+            } else {
             ui.allocate_ui_with_layout(vec2(167.0, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
                 ui.spacing_mut().item_spacing = vec2(1.0, 1.0);
                 for row in CONSTRAINTS.chunks(6) {
@@ -1106,6 +1115,7 @@ impl App {
                     });
                 }
             });
+            }
             sep(ui);
             for (m, i, l, tip) in [
                 (SkMode::Fillet, Icon::Fillet, "Fillet", "Round a corner: click it"),
@@ -1157,6 +1167,7 @@ impl App {
         let u = self.doc.units;
         ui.horizontal(|ui| {
             let (name, hint) = self.sketch_hint();
+            let hint = self.say(&hint);
             ui.label(RichText::new(name).strong().color(theme::ACCENT));
             ui.separator();
             match self.node.mode {
@@ -1365,7 +1376,7 @@ impl App {
     /// The side panel on the Sketch tab with nothing open.
     fn sketch_home(&mut self, ui: &mut egui::Ui) {
         theme::section_label(ui, "Sketch");
-        ui.label(RichText::new("Draw the shape roughly, then pin it down: click Dimension and type the sizes, and add constraints (level, tangent, equal…). Blue lines can still move; white ones are pinned.").color(theme::TEXT_DIM));
+        ui.label(RichText::new(self.say("Draw the shape roughly, then pin it down: click Dimension and type the sizes, and add constraints (level, tangent, equal…). Blue lines can still move; white ones are pinned.")).color(theme::TEXT_DIM));
         ui.add_space(6.0);
         let w = ui.available_width();
         if ui.add_sized([w, 30.0], egui::Button::new(RichText::new("New sketch").strong())).clicked() {
@@ -1398,7 +1409,7 @@ impl App {
         let (def, col, why) = self.definition();
         theme::section_label(ui, "Sketch");
         if def.is_empty() {
-            ui.label(RichText::new("Nothing drawn yet. Pick Line, Circle or Rect above and click on the sheet.").color(theme::TEXT_DIM));
+            ui.label(RichText::new(self.say("Nothing drawn yet. Pick Line, Circle or Rect above and click on the sheet.")).color(theme::TEXT_DIM));
         } else {
             ui.label(RichText::new(def).strong().color(col)).on_hover_text(why);
             ui.label(RichText::new(why).small().color(theme::TEXT_DIM));

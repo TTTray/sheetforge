@@ -100,6 +100,8 @@ pub struct App {
     pub hint_in_strip: bool,
     /// A phone or a narrow window: side panels lie over the drawing.
     pub small_screen: bool,
+    /// Which side panels were open when the window last had room for them (left, right).
+    wide_panels: (bool, bool),
     /// Waiting for the user to answer "Save changes?".
     pub pending: Option<Pending>,
     /// The user chose to quit (after saving or "Don't save"): let the window close.
@@ -277,7 +279,7 @@ impl App {
             view: View::default(),
             tool: Tool::Select,
             tool_opts: ToolOpts::default(),
-            ix: Interaction::default(),
+            ix: Interaction { touch: crate::files::finger_first(), ..Default::default() },
             fonts: None,
             font_rx: Some(rx),
             lib_saved: (lib.machines.clone(), lib.tools.clone()),
@@ -327,6 +329,7 @@ impl App {
             sketch_edit: None,
             hint_in_strip: false,
             small_screen: false,
+            wide_panels: (true, true),
             egui_ctx: cc.egui_ctx.clone(),
             show_left: true,
             show_right: true,
@@ -1740,8 +1743,11 @@ impl App {
                 ui.spacing_mut().item_spacing.x = 4.0;
                 self.ribbon_tabs(ui);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    self.panel_toggles(ui, false);
-                    self.panel_toggles(ui, true);
+                    // The touch bar has these too.
+                    if !self.touch_bar_shown(ui.ctx()) {
+                        self.panel_toggles(ui, false);
+                        self.panel_toggles(ui, true);
+                    }
                     ui.add(egui::Label::new(RichText::new(self.title()).color(theme::TEXT_DIM).small()).truncate());
                 });
             });
@@ -1765,8 +1771,8 @@ impl App {
             if icons::big_button(ui, Icon::Save, "Save", false, "Save project (Ctrl+S)").clicked() {
                 self.save(false);
             }
-            if !self.narrow(ui.ctx()) {
-                // The phone layout has these on its bottom bar.
+            if !self.narrow(ui.ctx()) && !self.touch_bar_shown(ui.ctx()) {
+                // The touch bar along the bottom has these.
                 let (nu, nr) = (self.undo.len(), self.redo.len());
                 if ui.add_enabled_ui(nu > 0, |ui| icons::big_button(ui, Icon::Undo, "Undo", false, &format!("Undo (Ctrl+Z) · {nu} step(s) back"))).inner.clicked() {
                     self.do_undo();
@@ -2172,22 +2178,44 @@ impl App {
         });
     }
 
-    /// Phones and small tablets: big buttons along the bottom edge, where thumbs reach.
+    /// Phones, tablets and touch screens of any size (a finger has no Shift or Delete key).
+    pub fn touch_bar_shown(&self, ctx: &egui::Context) -> bool {
+        (self.narrow(ctx) || self.ix.touch) && self.ribbon != Ribbon::Simulate
+    }
+
+    /// Delete what's picked: sketch lines in a sketch, nodes in Modify, else whole shapes.
+    fn delete_picked(&mut self) {
+        if self.sketch_edit.is_some() {
+            self.node_delete();
+        } else if self.node_mode() && !self.nodes.sel.is_empty() {
+            self.node_op(crate::node_edit::NodeOp::Delete);
+        } else {
+            self.delete_selection();
+        }
+    }
+
+    /// Big buttons along the bottom edge, where thumbs reach.
     fn touch_bar(&mut self, ui: &mut egui::Ui) {
+        // Side by side when there's room; on a small screen one panel at a time lies over the drawing.
+        let one_panel = self.small_screen;
         egui::ScrollArea::horizontal().id_salt("touchbar").show(ui, |ui| {
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 2.0;
                 if icons::big_button(ui, Icon::PanelLeft, "Objects", self.show_left, "Layers, shapes, operations and parts").clicked() {
                     self.show_left = !self.show_left;
-                    self.show_right = false;
+                    self.show_right &= !one_panel;
                 }
-                let box_mode = self.ix.touch_box;
+                // A box picks shapes, or nodes while editing them.
+                let nodes = self.node_mode();
+                let box_mode = self.ix.touch_box && (self.tool == Tool::Select || nodes);
                 if icons::big_button(ui, Icon::Select, "Select", self.tool == Tool::Select && !box_mode, "Tap a shape to pick it, drag it to move it. Drag empty space to pan; pinch to zoom; press and hold for more.").clicked() {
                     self.set_tool(Tool::Select);
                     self.ix.touch_box = false;
                 }
-                if self.ix.touch && icons::big_button(ui, Icon::BoxSelect, "Box", self.tool == Tool::Select && box_mode, "Drag on empty space to select everything inside a box (instead of panning)").clicked() {
-                    self.set_tool(Tool::Select);
+                if self.ix.touch && icons::big_button(ui, Icon::BoxSelect, "Box", box_mode, "Drag on empty space to select everything inside a box (instead of panning)").clicked() {
+                    if !nodes {
+                        self.set_tool(Tool::Select);
+                    }
                     self.ix.touch_box = !box_mode;
                 }
                 if icons::big_button(ui, Icon::Pan, "Pan", self.tool == Tool::Pan, "Drag anywhere to move the view").clicked() {
@@ -2206,14 +2234,15 @@ impl App {
                         self.do_redo();
                     }
                 });
-                ui.add_enabled_ui(!self.sel.is_empty(), |ui| {
-                    if icons::big_button(ui, Icon::Trash, "Delete", false, "Delete the selected shapes").clicked() {
-                        self.delete_selection();
+                let picked = if self.sketch_edit.is_some() { !self.node.sel.is_empty() } else { !self.sel.is_empty() };
+                ui.add_enabled_ui(picked, |ui| {
+                    if icons::big_button(ui, Icon::Trash, "Delete", false, "Delete what's picked").clicked() {
+                        self.delete_picked();
                     }
                 });
                 if icons::big_button(ui, Icon::PanelRight, "Properties", self.show_right, "Sheet & machine, the selection's size and settings, the operation editor").clicked() {
                     self.show_right = !self.show_right;
-                    self.show_left = false;
+                    self.show_left &= !one_panel;
                 }
             });
         });
@@ -2287,8 +2316,9 @@ impl App {
     }
 
     /// A small screen (phone or small tablet): folds panels away and keeps popups out of the way.
+    /// Touch spacing makes the panels wider, so a tablet needs more room before they fit.
     pub fn narrow(&self, ctx: &egui::Context) -> bool {
-        ctx.content_rect().width() < 900.0
+        ctx.content_rect().width() < if self.ix.touch { 1100.0 } else { 900.0 }
     }
 
     fn sim_bar(&mut self, ui: &mut egui::Ui) {
@@ -2725,15 +2755,19 @@ impl eframe::App for App {
 
         self.touch_style(&ctx);
         let narrow = self.narrow(&ctx);
-        self.small_screen = narrow;
-        // Small screen (phone, small tablet): start with the side panels folded away.
+        // Small screen (phone, small tablet, a tablet turned upright): the side panels fold away,
+        // and come back as they were when there's room again.
         // (A browser's first frames can come before the page has its real size.)
-        let real = ctx.content_rect().height() > 200.0;
-        if !self.layout_checked && real {
+        if ctx.content_rect().height() > 200.0 {
             self.layout_checked = true;
-            if self.narrow(&ctx) {
-                self.show_left = false;
-                self.show_right = false;
+            if narrow != self.small_screen {
+                if narrow {
+                    self.wide_panels = (self.show_left, self.show_right);
+                    (self.show_left, self.show_right) = (false, false);
+                } else {
+                    (self.show_left, self.show_right) = self.wide_panels;
+                }
+                self.small_screen = narrow;
             }
         }
         egui::Panel::top("menubar").frame(egui::Frame::new().fill(theme::PANEL_LO).inner_margin(egui::Margin::symmetric(6, 2))).show(ui, |ui| {
@@ -2782,7 +2816,7 @@ impl eframe::App for App {
                 self.tool_options_ui(ui);
             });
         }
-        if narrow {
+        if self.touch_bar_shown(&ctx) {
             egui::Panel::bottom("touchbar").frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(4, 3))).show(ui, |ui| {
                 self.touch_bar(ui);
             });
@@ -2813,7 +2847,7 @@ impl eframe::App for App {
             if let Some(g) = &self.gcode_preview {
                 crate::panels::draw_gcode_preview(&self.view, ui.painter(), g);
                 let mut close = false;
-                egui::Area::new(egui::Id::unique("nc_preview")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -46.0]).show(&ctx, |ui| {
+                egui::Area::new(egui::Id::unique("nc_preview")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, if self.touch_bar_shown(&ctx) { -108.0 } else { -46.0 }]).show(&ctx, |ui| {
                     egui::Frame::popup(ui.style()).show(ui, |ui| {
                         ui.horizontal(|ui| {
                             ui.label("Showing an opened G-code file (purple). It isn't part of the drawing.");

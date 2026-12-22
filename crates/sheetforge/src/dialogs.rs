@@ -321,7 +321,9 @@ fn adjust_window(app: &mut App, ctx: &egui::Context) {
     let mut edit_groups = false;
     let mut close = false;
     let left = if app.show_left && !app.narrow(ctx) { 290.0 } else { 10.0 };
-    egui::Window::new("Some cuts were adjusted").collapsible(true).default_width(440.0).anchor(egui::Align2::LEFT_BOTTOM, [left, -40.0]).show(ctx, |ui| {
+    // Clear of the status bar, and of the touch bar when there is one.
+    let up = if app.touch_bar_shown(ctx) { -102.0 } else { -40.0 };
+    egui::Window::new("Some cuts were adjusted").collapsible(true).default_width(440.0).anchor(egui::Align2::LEFT_BOTTOM, [left, up]).show(ctx, |ui| {
         if adjusted.is_empty() {
             ui.label("Every hole now gets a normal cut.");
         } else {
