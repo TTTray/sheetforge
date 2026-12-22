@@ -1477,6 +1477,8 @@ fn preflight_window(app: &mut App, ctx: &egui::Context) {
 fn machine_window(app: &mut App, ctx: &egui::Context) {
     let mut open = app.dialogs.machine_open;
     if !open {
+        // Next time it opens on the job's machine again.
+        app.dialogs.machine_sel = usize::MAX;
         return;
     }
     let posts: Vec<String> = app.lib.posts.iter().map(|p| p.name.clone()).collect();
@@ -1487,7 +1489,7 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
     egui::Window::new("Machines").open(&mut open).default_width(420.0).show(ctx, |ui| {
         let d = &mut app.dialogs;
         if d.machine_sel >= app.lib.machines.len() {
-            d.machine_sel = 0;
+            d.machine_sel = job_idx.unwrap_or(0);
         }
         ui.horizontal(|ui| {
             egui::ComboBox::from_id_salt("msel").width(260.0).selected_text(app.lib.machines.get(d.machine_sel).map(|m| m.name.clone()).unwrap_or_default()).show_ui(ui, |ui| {
@@ -1574,12 +1576,12 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
         });
         ui.add_space(6.0);
         egui::CollapsingHeader::new(RichText::new("Digital twin (Simulate tab)").strong()).default_open(true).show(ui, |ui| {
-            use sheetforge_core::library::{FrameStyle, TableModel, TorchHolder, TorchModel};
+            use sheetforge_core::library::{FrameStyle, TorchHolder, TorchModel};
             let model = m.table_model();
-            let (detailed, pro) = (model.is_some(), model == Some(TableModel::CrossFirePro));
+            let detailed = model.is_some();
             let t = &mut m.twin;
-            if detailed {
-                ui.checkbox(&mut t.detailed, "Detailed CrossFire PRO model").on_hover_text("Off: simple shapes with your own colours, sizes and slat spacing");
+            if let Some(which) = model {
+                ui.checkbox(&mut t.detailed, format!("Detailed {} model", which.label())).on_hover_text("Off: simple shapes with your own colours, sizes and slat spacing");
             }
             egui::Grid::new(("twincfg", detailed && t.detailed)).num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
                 ui.label("Table");
@@ -1589,16 +1591,13 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
                     }
                 });
                 ui.end_row();
-                if detailed && t.detailed {
+                if let Some(which) = model.filter(|_| t.detailed) {
                     ui.label("Torch");
                     crate::twin::torch_menu(ui, "twtorch", 250.0, t);
                     ui.end_row();
                     ui.label("Extras");
                     ui.horizontal(|ui| {
-                        ui.checkbox(&mut t.cable_tube, "Cable tube");
-                        if pro {
-                            ui.checkbox(&mut t.laptop_stand, "Laptop stand");
-                        }
+                        crate::twin::table_extras(ui, which, t);
                         ui.checkbox(&mut t.water_tray, "Water");
                     });
                     ui.end_row();
@@ -1641,7 +1640,7 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
                 ui.end_row();
             });
             let note = if detailed && t.detailed {
-                "For watching the program run, not for measuring your machine. The cutting area above picks the PRO or the PRO MAX."
+                "For watching the program run, not for measuring your machine. The table and the cutting area above pick the PRO, PRO MAX or XR."
             } else {
                 "Shapes are approximate, for watching the program run. Sizes come from the cutting area above."
             };

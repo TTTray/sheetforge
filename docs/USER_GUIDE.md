@@ -201,21 +201,23 @@ The panel on the right shows the state (Rapid, IHS probe, Piercing, Cutting), X,
 
 ### Your table
 
-A **CrossFire PRO** (48 × 33 in) and a **PRO MAX** (4 × 4 ft) are drawn from a detailed model made in SolidCraft: the frame, water table and slats, gantry, carriage, Z axis, electronics box and fasteners, with the lead screws turning as it moves. Which of the two you get follows from the cutting area in your machine profile. Choose what is on it right in the ribbon:
+A **CrossFire PRO** (48 × 33 in), a **PRO MAX** (4 × 4 ft) and an **XR** (4 × 8 ft) are drawn from detailed models made in SolidCraft: the frame, water table and slats, gantry, carriage, Z axis, electronics and fasteners. The screws and ball nuts turn as it moves, and the XR's cable chains roll along with the gantry. Which one you get follows from your machine profile. Choose what is on it right in the ribbon:
 
-- **Torch**: a Hypertherm Duramax machine torch in the two-clamp mount, a hand torch in the V-block mount, another machine torch (Duramax Lock, PrimeWeld CUT60 or your own size) in the same clamps, or no torch.
-- **Cable tube**: the tall tube that carries the torch lead.
-- **Laptop stand** (PRO only).
+- **Torch**: a Hypertherm Duramax machine torch, a hand torch, another machine torch (Duramax Lock, PrimeWeld CUT60 or your own size) in the same clamps, or no torch.
+- PRO and PRO MAX: **Cable tube**, the tall tube that carries the torch lead, and (PRO only) the **Laptop stand**.
+- XR: **Torch guard**, the cover around the torch (untick it to watch the torch and the Z axis), and the **Touchscreen**.
+
+![A CrossFire XR cutting a 4 × 8 sheet](images/digital-twin-xr.png)
 
 SheetForge remembers these for next time. The built-in machines have Langmuir's real sizes and rapid speeds: PRO 48.25 × 33.3 in (the limits FireControl uses), PRO MAX 48 × 48, XR 48.05 × 96.05, CrossFire 25 × 23, CrossFire XL 25 × 33. If you set your own **extent of travel** in FireControl, type the same numbers under Cut ▸ Machine.
 
 **Twin setup** (or Cut ▸ Machine ▸ *Digital twin*) has the same choices, and the settings for every other table:
 
-- **Detailed CrossFire PRO model**: untick it for simple shapes in your own colours.
+- **Detailed model** (PRO, PRO MAX and XR): untick it for simple shapes in your own colours.
 - **Table**: open frame on legs, benchtop (CrossFire style), full-size (XR / production style) or home-built gantry, sized from your cutting area; frame and gantry colours; slat spacing; water tray.
 - **Torch holder** (floating head with IHS switch, rigid clamp or magnetic breakaway) and **torch size**.
 
-The model is for watching the program run, not for measuring your machine: Langmuir publishes only some sizes, and the rest were scaled from their drawings. (Overall it is 66.8 × 52.7 in where Langmuir lists 69.5 × 54.2, so go by theirs for floor space.) The motion and heights come from the program and your machine settings (rapid speed, safe Z, switch offset). If the program would ever drive the torch into the plate, the twin says so.
+The models are for watching the program run, not for measuring your machine: Langmuir publishes only some sizes, and the rest were scaled from their drawings. (Overall the PRO comes to 66.8 × 52.7 in where Langmuir lists 69.5 × 54.2, and the XR to 62.5 × 111.5 in without its touchscreen where they list 62.4 × 108, so go by theirs for floor space.) The motion and heights come from the program and your machine settings (rapid speed, safe Z, switch offset). If the program would ever drive the torch into the plate, the twin says so.
 
 The 3D view uses the graphics card (OpenGL 3.1 or WebGL 2). Without one it falls back to simple shapes by itself; if a driver misbehaves, start SheetForge with `SHEETFORGE_SIMPLE_3D=1` to force that.
 

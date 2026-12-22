@@ -191,10 +191,11 @@ pub struct App {
     layout_checked: bool,
     last_autosave: f64,
     autosaved_doc: Option<Document>,
+    saved_settings: Option<Settings>,
     pub recover: Option<Document>,
 }
 
-#[derive(serde::Serialize, serde::Deserialize, Default)]
+#[derive(serde::Serialize, serde::Deserialize, Default, PartialEq)]
 struct Settings {
     recent: Vec<String>,
     machine: String,
@@ -403,6 +404,7 @@ impl App {
             layout_checked: false,
             last_autosave: 0.0,
             autosaved_doc: None,
+            saved_settings: None,
             recover: None,
         };
         // Crash recovery: an autosave left behind means the last session didn't exit cleanly.
@@ -2732,9 +2734,10 @@ pub fn font_combo(ui: &mut egui::Ui, id: &str, family: &mut String, fonts: &Font
     });
 }
 
-impl eframe::App for App {
-    fn save(&mut self, storage: &mut dyn eframe::Storage) {
-        let st = Settings {
+impl App {
+    /// What the app remembers for next time.
+    fn settings(&self) -> Settings {
+        Settings {
             recent: self.recent.clone(),
             machine: self.doc.machine.clone(),
             units: Some(self.doc.units),
@@ -2749,8 +2752,15 @@ impl eframe::App for App {
             twin: Some(self.machine().twin),
             inbox: self.inbox.as_ref().map(|p| p.display().to_string()),
             inbox_off: self.inbox.is_none(),
-        };
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        let st = self.settings();
         eframe::set_value(storage, "settings", &st);
+        self.saved_settings = Some(st);
     }
 
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
@@ -2789,6 +2799,10 @@ impl eframe::App for App {
         if self.dirty() && !self.doc.entities.is_empty() && self.autosaved_doc.as_ref() != Some(&self.doc) {
             let left = (60.0 - (self.time - self.last_autosave)).clamp(0.0, 60.0);
             ctx.request_repaint_after(std::time::Duration::from_secs_f64(left + 0.1));
+        }
+        // The same for the settings: eframe saves them on the first frame 30 s after the last time.
+        if self.saved_settings.as_ref() != Some(&self.settings()) {
+            ctx.request_repaint_after(std::time::Duration::from_millis(30_500));
         }
         if self.input_queue.is_empty()
             && let Some((tx, frames)) = self.input_waiter.take()

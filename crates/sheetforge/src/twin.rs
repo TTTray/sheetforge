@@ -1,6 +1,6 @@
 //! Simulate workspace: a 3D digital twin of the table running the real G-code.
 //!
-//! A CrossFire PRO or PRO MAX is drawn from the detailed model (`table_model`); other tables from
+//! A CrossFire PRO, PRO MAX or XR is drawn from a detailed model (`table_model`); other tables from
 //! simple shapes sized by the machine profile. Both go to the graphics card (`gl3d`). Where that
 //! isn't available, a tiny software renderer (flat-shaded faces, painter's sort) draws the simple
 //! shapes instead.
@@ -774,10 +774,7 @@ impl App {
                 torch_menu(ui, "twintorch", 150.0, &mut m.twin);
             });
             ui.horizontal(|ui| {
-                ui.checkbox(&mut m.twin.cable_tube, "Cable tube");
-                if which == TableModel::CrossFirePro {
-                    ui.checkbox(&mut m.twin.laptop_stand, "Laptop stand");
-                }
+                table_extras(ui, which, &mut m.twin);
             });
         });
         ui.add_space(4.0);
@@ -942,8 +939,8 @@ impl App {
             let mut s = Mesh::new();
             s.cuboid(v3(0.0, 0.0, 0.0), v3(dims.0, dims.1, th), SHEET);
             s.send(&mut solid, 150);
-            // Another make of machine torch, in the model's clamps.
-            if show && matches!(m.twin.torch, TorchModel::HyperthermLock | TorchModel::PrimeWeldMachine | TorchModel::Custom) {
+            // Another make of torch, in the model's clamps.
+            if show && p.table.torch == machine_model::OTHER_TORCH {
                 let mut s = Mesh::new();
                 plain_torch(&mut s, &m.twin, tip, 32);
                 s.send(&mut solid, 40);
@@ -1216,7 +1213,7 @@ impl App {
                 rect,
                 callback: std::sync::Arc::new(eframe::egui_glow::CallbackFn::new(move |info, painter| {
                     if let Ok(mut r) = render.lock() {
-                        r.paint(&info, painter, &frame, table_model::model());
+                        r.paint(&info, painter, &frame, table_model::model(frame.table.as_ref().map_or(0, |t| t.model)));
                         if r.failed.is_some() {
                             ctx.request_repaint();
                         }
@@ -1248,6 +1245,19 @@ impl App {
         let touch = self.ix.touch || ui.input(|i| i.has_touch_screen());
         let hint = if touch { "Drag: orbit · two fingers: pan · pinch: zoom" } else { "Drag: orbit · Shift/right-drag: pan · Scroll: zoom · Space: play/pause" };
         label(rect.left_bottom() + vec2(14.0, -12.0), egui::Align2::LEFT_BOTTOM, hint, 11.0, theme::TEXT_DIM);
+    }
+}
+
+/// Tick boxes for what else is on a detailed table.
+pub fn table_extras(ui: &mut egui::Ui, which: TableModel, t: &mut TwinConfig) {
+    if which == TableModel::CrossFireXr {
+        ui.checkbox(&mut t.torch_guard, "Torch guard").on_hover_text("The cover around the torch. Untick it to watch the torch and the Z axis");
+        ui.checkbox(&mut t.touchscreen, "Touchscreen");
+    } else {
+        ui.checkbox(&mut t.cable_tube, "Cable tube");
+    }
+    if which == TableModel::CrossFirePro {
+        ui.checkbox(&mut t.laptop_stand, "Laptop stand");
     }
 }
 

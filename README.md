@@ -61,6 +61,8 @@ Made to run on the old PC next to the table.
 |---|---|
 | ![The 3D table running the real program](docs/images/digital-twin.png) | ![Close-up of the torch cutting, with sparks](docs/images/digital-twin-closeup.png) |
 
+![A CrossFire XR cutting a 4 × 8 sheet](docs/images/digital-twin-xr.png)
+
 | **Sign maker** | **Monogram maker** |
 |---|---|
 | ![Sign maker: two lines of text cut out of a plate with a double border](docs/images/sign-maker.png) | ![Monogram maker: an initial in a ring with a name banner](docs/images/monogram-maker.png) |
@@ -108,8 +110,8 @@ Made to run on the old PC next to the table.
 ### Simulate: a digital twin of your table
 - A **Simulate** tab like Fusion's or SolidCraft's: a 3D model of your table runs the **actual G-code**, line by line. IHS probing, pierce and cut heights, retracts, torch and THC on/off, arc and sparks, the kerf burning in.
 - Readouts for X, Y, real torch height, feed and state, the program with the running line highlighted (click to jump), a timeline with every firing, and next/previous cut.
-- **A detailed CrossFire PRO and PRO MAX**, modelled in SolidCraft down to the bolts: pick a Duramax machine torch, a hand torch or your own, add the cable tube or laptop stand, and watch the gantry, Z axis and lead screws move. The whole model is a 264 KB file, so it runs in the browser and on phones too.
-- **Other tables** (CrossFire, XR-style, home-built) are drawn from simple shapes sized by the machine profile, with your colours, slats, water tray and **torch holder** (floating head, rigid clamp, breakaway).
+- **A detailed CrossFire PRO, PRO MAX and XR**, modelled in SolidCraft down to the bolts: pick a Duramax machine torch, a hand torch or your own, choose the extras (cable tube, laptop stand, torch guard, touchscreen), and watch the gantry, Z axis, screws and cable chains move. The models take 634 KB together, so they run in the browser and on phones too.
+- **Other tables** (CrossFire, production-style, home-built) are drawn from simple shapes sized by the machine profile, with your colours, slats, water tray and **torch holder** (floating head, rigid clamp, breakaway).
 - `twin_check` for agents: dry-run the program and get run time, firings, the pierce/cut heights seen and any problems.
 
 ### Machines and posts
@@ -192,7 +194,7 @@ Try asking:
 
 The Sketch tab follows the workflow of [SolidCraft](https://github.com/tangency-labs/solidcraft), an open-source parametric CAD app, and uses its constraint solver (see [THIRD-PARTY.md](THIRD-PARTY.md)). SheetForge is a separate project and isn't affiliated with SolidCraft.
 
-The detailed 3D table is this project's own model, made from published sizes, drawings and photos. Langmuir Systems, CrossFire, Hypertherm, Duramax and PrimeWeld are names of their owners, used only to say what is shown; none of them is involved with or endorses SheetForge.
+The detailed 3D tables are this project's own models, made from published sizes, drawings and photos. Langmuir Systems, CrossFire, Hypertherm, Duramax and PrimeWeld are names of their owners, used only to say what is shown; none of them is involved with or endorses SheetForge.
 
 ## License
 

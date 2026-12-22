@@ -146,7 +146,7 @@ pub struct TwinConfig {
     /// Slat spacing, mm (0 = no slats drawn).
     pub slat_pitch: f64,
     pub water_tray: bool,
-    /// Draw the detailed CrossFire PRO / PRO MAX model when the table is one of those.
+    /// Draw the detailed CrossFire model when the table is one there is a model of.
     #[serde(default = "yes")]
     pub detailed: bool,
     /// Extras on the detailed model.
@@ -154,6 +154,11 @@ pub struct TwinConfig {
     pub cable_tube: bool,
     #[serde(default)]
     pub laptop_stand: bool,
+    #[serde(default = "yes")]
+    pub touchscreen: bool,
+    /// The XR's cover around the torch.
+    #[serde(default = "yes")]
+    pub torch_guard: bool,
 }
 
 fn yes() -> bool {
@@ -177,6 +182,8 @@ impl Default for TwinConfig {
             detailed: true,
             cable_tube: true,
             laptop_stand: false,
+            touchscreen: true,
+            torch_guard: true,
         }
     }
 }
@@ -186,14 +193,31 @@ impl Default for TwinConfig {
 pub enum TableModel {
     CrossFirePro,
     CrossFireProMax,
+    CrossFireXr,
+}
+
+impl TableModel {
+    pub fn label(self) -> &'static str {
+        match self {
+            TableModel::CrossFirePro => "CrossFire PRO",
+            TableModel::CrossFireProMax => "CrossFire PRO MAX",
+            TableModel::CrossFireXr => "CrossFire XR",
+        }
+    }
 }
 
 impl Machine {
     /// The detailed model this table can be drawn with: an open frame, 4 ft wide, and as deep as
-    /// a PRO (33 in of travel) or a PRO MAX (48 in).
+    /// a PRO (33 in of travel) or a PRO MAX (48 in); or a full-size 4 × 8 ft table run by
+    /// FireControl, which only runs Langmuir's: an XR. (Other makes of 4 × 8 look different.)
     pub fn table_model(&self) -> Option<TableModel> {
         let (w, h) = (self.bed_w / IN, self.bed_h / IN);
-        if self.twin.frame != FrameStyle::OpenFrame || !(44.0..=50.0).contains(&w) {
+        if !(44.0..=50.0).contains(&w) {
+            None
+        } else if self.twin.frame == FrameStyle::FullTable {
+            let xr = self.post.contains("FireControl") || self.name.contains("XR");
+            (xr && (90.0..=98.0).contains(&h)).then_some(TableModel::CrossFireXr)
+        } else if self.twin.frame != FrameStyle::OpenFrame {
             None
         } else if (24.0..=36.0).contains(&h) {
             Some(TableModel::CrossFirePro)

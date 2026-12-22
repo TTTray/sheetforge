@@ -457,7 +457,8 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             if let Some(i) = pick("torch", TorchModel::ALL.iter().map(|f| (format!("{f:?}"), f.label().to_string())).collect()) {
                 m.twin.set_torch(TorchModel::ALL[i]);
             }
-            for (key, on) in [("detailed", &mut m.twin.detailed), ("cable_tube", &mut m.twin.cable_tube), ("laptop_stand", &mut m.twin.laptop_stand)] {
+            let t = &mut m.twin;
+            for (key, on) in [("detailed", &mut t.detailed), ("cable_tube", &mut t.cable_tube), ("laptop_stand", &mut t.laptop_stand), ("touchscreen", &mut t.touchscreen), ("torch_guard", &mut t.torch_guard)] {
                 if let Some(b) = p.get(key).and_then(|v| v.as_bool()) {
                     *on = b;
                 }

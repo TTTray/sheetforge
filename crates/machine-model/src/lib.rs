@@ -1,6 +1,6 @@
-//! The table model the Simulate tab draws, and its compact file format.
+//! The table models the Simulate tab draws, and their compact file format.
 //!
-//! The file is made from the SolidCraft design by this crate's program (see `main.rs`); the app
+//! One file is made from each SolidCraft design by this crate's program (see `main.rs`); the app
 //! reads it back with [`Model::from_bytes`]. Lengths are millimetres, Z up, in the design's own
 //! coordinates.
 
@@ -13,11 +13,8 @@ pub const OTHER_TORCH: u8 = 8;
 /// Bits for an option that is off / on.
 pub const OFF: u8 = 1;
 pub const ON: u8 = 2;
-/// Bits in [`Instance::sizes`].
-pub const PRO: u8 = 1;
-pub const PRO_MAX: u8 = 2;
 
-/// One size of the table: 0 = CrossFire PRO, 1 = PRO MAX.
+/// One size of table in a design. (The CrossFire PRO's design has two: the PRO, then the PRO MAX.)
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Size {
     /// X, Y and Z travel.
@@ -37,8 +34,33 @@ pub struct Spin {
     pub dir: [f32; 3],
     /// Radians per millimetre of the axis that drives it.
     pub rate: f32,
+    /// 0 = X, 1 = Y, 2 = Z.
+    pub driver: u8,
+}
+
+/// A link of a cable chain. The chain lies folded in two; its loop follows the axis at half
+/// speed. A link rides along on the moving run, rolls around the loop, then lies still.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Roll {
+    /// Middle of the loop at the reference pose.
+    pub at: [f32; 3],
+    pub dir: [f32; 3],
+    /// Radians per millimetre of the axis, while it is on the loop: 1 / (2 × loop radius).
+    pub rate: f32,
+    /// How far the axis goes from the reference pose until this link lies still.
+    pub lands: f32,
     /// 0 = X, 1 = Y.
     pub driver: u8,
+}
+
+impl Roll {
+    /// How far the link's pivot is along the axis from the middle of the loop at the reference
+    /// pose, and how far it still has to turn, with the axis `u` from there.
+    fn at(&self, u: f64) -> (f64, f64) {
+        let (lands, rate) = (self.lands as f64, self.rate as f64);
+        let lifts = lands - std::f64::consts::PI / rate;
+        (if u < lifts { u - lifts / 2.0 } else { u.min(lands) / 2.0 }, ((lands - u) * rate).clamp(0.0, std::f64::consts::PI))
+    }
 }
 
 /// Parts that move together.
@@ -47,6 +69,33 @@ pub struct Group {
     /// Which axes carry it.
     pub moves: [bool; 3],
     pub spin: Option<Spin>,
+    pub roll: Option<Roll>,
+}
+
+impl Group {
+    /// Where the group goes (rows of a 3×4 placement, laid over the reference pose) when the axes
+    /// are `d` millimetres from there.
+    pub fn moved(&self, d: [f64; 3]) -> [[f64; 4]; 3] {
+        let mut t = [0, 1, 2].map(|a| if self.moves[a] { d[a] } else { 0.0 });
+        let (dir, at, ang) = if let Some(s) = &self.spin {
+            (s.dir, s.at.map(f64::from), s.rate as f64 * d[s.driver as usize])
+        } else if let Some(r) = &self.roll {
+            let ((from, a0), (to, a1)) = (r.at(0.0), r.at(d[r.driver as usize]));
+            let mut at = r.at.map(f64::from);
+            at[r.driver as usize] += from;
+            t[r.driver as usize] += to - from;
+            (r.dir, at, a0 - a1)
+        } else {
+            ([0.0; 3], [0.0; 3], 0.0)
+        };
+        // Turn about the line through `at`: p → at + R (p − at) + t.
+        let (n, (sn, cs)) = (dir.map(f64::from), ang.sin_cos());
+        let r = [[cs, -n[2] * sn, n[1] * sn], [n[2] * sn, cs, -n[0] * sn], [-n[1] * sn, n[0] * sn, cs]];
+        [0, 1, 2].map(|i| {
+            let r = [0, 1, 2].map(|j| r[i][j] + n[i] * n[j] * (1.0 - cs));
+            [r[0], r[1], r[2], t[i] + at[i] - (0..3).map(|j| r[j] * at[j]).sum::<f64>()]
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -67,17 +116,19 @@ pub struct Instance {
     /// sRGB colour, metalness, roughness.
     pub mat: [u8; 5],
     pub group: u8,
+    /// One bit for each of the model's sizes that has it.
     pub sizes: u8,
     pub torch: u8,
-    pub laptop: u8,
-    pub tube: u8,
+    /// `OFF` and `ON` bits of the design's two options. PRO: laptop stand, cable tube. XR:
+    /// touchscreen, torch guard.
+    pub opts: [u8; 2],
     /// Rows of the 3×4 placement at the reference pose.
     pub xf: [[f32; 4]; 3],
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Model {
-    pub sizes: [Size; 2],
+    pub sizes: Vec<Size>,
     /// Joint values the placements were taken at.
     pub pose: [f32; 3],
     pub groups: Vec<Group>,
@@ -85,7 +136,7 @@ pub struct Model {
     pub parts: Vec<Instance>,
 }
 
-const MAGIC: &[u8; 4] = b"SFM1";
+const MAGIC: &[u8; 4] = b"SFM2";
 
 struct Out(Vec<u8>);
 
@@ -145,6 +196,7 @@ impl In<'_> {
 impl Model {
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut o = Out(vec![]);
+        o.u(self.sizes.len() as u32);
         for s in &self.sizes {
             o.f(&s.travel);
             o.f(&[s.slat_top]);
@@ -153,12 +205,18 @@ impl Model {
         o.f(&self.pose);
         o.u(self.groups.len() as u32);
         for g in &self.groups {
-            o.0.push(g.moves.iter().enumerate().map(|(k, m)| (*m as u8) << k).sum::<u8>() | (g.spin.is_some() as u8) << 3);
+            o.0.push(g.moves.iter().enumerate().map(|(k, m)| (*m as u8) << k).sum::<u8>() | (g.spin.is_some() as u8) << 3 | (g.roll.is_some() as u8) << 4);
             if let Some(s) = &g.spin {
                 o.f(&s.at);
                 o.f(&s.dir);
                 o.f(&[s.rate]);
                 o.0.push(s.driver);
+            }
+            if let Some(r) = &g.roll {
+                o.f(&r.at);
+                o.f(&r.dir);
+                o.f(&[r.rate, r.lands]);
+                o.0.push(r.driver);
             }
         }
         o.u(self.meshes.len() as u32);
@@ -188,7 +246,7 @@ impl Model {
         for p in &self.parts {
             o.u(p.mesh);
             o.0.extend(p.mat);
-            o.0.extend([p.group, p.sizes, p.torch, p.laptop, p.tube]);
+            o.0.extend([p.group, p.sizes, p.torch, p.opts[0], p.opts[1]]);
             p.xf.iter().for_each(|r| o.f(r));
         }
         let mut f = MAGIC.to_vec();
@@ -200,14 +258,18 @@ impl Model {
         let raw = miniz_oxide::inflate::decompress_to_vec_with_limit(b.strip_prefix(MAGIC).ok_or("not a table model")?, 64 << 20).map_err(|e| e.to_string())?;
         let mut r = In(&raw);
         let mut m = Model::default();
-        for s in &mut m.sizes {
-            *s = Size { travel: r.f()?, slat_top: r.f::<1>()?[0], pan: [r.f()?, r.f()?], tip: [r.f()?, r.f()?] };
+        for _ in 0..r.n()? {
+            m.sizes.push(Size { travel: r.f()?, slat_top: r.f::<1>()?[0], pan: [r.f()?, r.f()?], tip: [r.f()?, r.f()?] });
         }
         m.pose = r.f()?;
         for _ in 0..r.n()? {
             let k = r.b()?;
             let spin = if k & 8 != 0 { Some(Spin { at: r.f()?, dir: r.f()?, rate: r.f::<1>()?[0], driver: r.b()? }) } else { None };
-            m.groups.push(Group { moves: [k & 1 != 0, k & 2 != 0, k & 4 != 0], spin });
+            let roll = if k & 16 != 0 { Some(Roll { at: r.f()?, dir: r.f()?, rate: r.f::<1>()?[0], lands: r.f::<1>()?[0], driver: r.b()? }) } else { None };
+            if spin.is_some_and(|s| s.driver > 2) || roll.is_some_and(|r| r.driver > 2) {
+                return Err("bad axis in the model file".into());
+            }
+            m.groups.push(Group { moves: [k & 1 != 0, k & 2 != 0, k & 4 != 0], spin, roll });
         }
         for _ in 0..r.n()? {
             let (nv, nt, ne) = (r.n()?, r.n()?, r.n()?);
@@ -240,7 +302,7 @@ impl Model {
             for x in &mut b {
                 *x = r.b()?;
             }
-            let p = Instance { mesh, mat: [b[0], b[1], b[2], b[3], b[4]], group: b[5], sizes: b[6], torch: b[7], laptop: b[8], tube: b[9], xf: [r.f()?, r.f()?, r.f()?] };
+            let p = Instance { mesh, mat: [b[0], b[1], b[2], b[3], b[4]], group: b[5], sizes: b[6], torch: b[7], opts: [b[8], b[9]], xf: [r.f()?, r.f()?, r.f()?] };
             if p.mesh as usize >= m.meshes.len() || p.group as usize >= m.groups.len() {
                 return Err("bad part in the model file".into());
             }
@@ -257,9 +319,13 @@ mod tests {
     #[test]
     fn written_and_read_back_the_same() {
         let m = Model {
-            sizes: [Size { travel: [1219.2, 849.6, 69.9], slat_top: 781.0, ..Default::default() }, Size::default()],
+            sizes: vec![Size { travel: [1219.2, 849.6, 69.9], slat_top: 781.0, ..Default::default() }, Size::default()],
             pose: [600.0, 400.0, 20.0],
-            groups: vec![Group::default(), Group { moves: [true, true, false], spin: Some(Spin { at: [1.0, 2.0, 3.0], dir: [1.0, 0.0, 0.0], rate: -0.49, driver: 1 }) }],
+            groups: vec![
+                Group::default(),
+                Group { moves: [true, true, false], spin: Some(Spin { at: [1.0, 2.0, 3.0], dir: [1.0, 0.0, 0.0], rate: -0.49, driver: 1 }), roll: None },
+                Group { moves: [false, true, false], spin: None, roll: Some(Roll { at: [4.0, 5.0, 6.0], dir: [0.0, 1.0, 0.0], rate: 0.007, lands: 300.0, driver: 0 }) },
+            ],
             meshes: vec![Mesh {
                 lo: [-1.0, 0.0, 5.0],
                 step: 0.02,
@@ -268,7 +334,7 @@ mod tests {
                 tri: vec![[2, 0, 1]],
                 edge: vec![[0, 2]],
             }],
-            parts: vec![Instance { mesh: 0, mat: [1, 2, 3, 4, 5], group: 1, sizes: 3, torch: 15, laptop: 3, tube: 2, xf: [[1.0, 0.0, 0.0, 9.0]; 3] }],
+            parts: vec![Instance { mesh: 0, mat: [1, 2, 3, 4, 5], group: 1, sizes: 3, torch: 15, opts: [3, 2], xf: [[1.0, 0.0, 0.0, 9.0]; 3] }],
         };
         let b = m.to_bytes();
         assert_eq!(Model::from_bytes(&b).unwrap(), m);
@@ -277,5 +343,36 @@ mod tests {
             let _ = Model::from_bytes(&b[..k]);
         }
         assert!(Model::from_bytes(b"nonsense").is_err());
+    }
+
+    /// A chain link stays the same length from its neighbours all the way: riding, rolling, lying.
+    #[test]
+    fn a_chain_keeps_its_links_together() {
+        const R: f64 = 200.0;
+        // Links 50 mm apart along the chain; the axis along Y, the loop at its far end.
+        let link = |k: usize| {
+            let lands = 100.0 + k as f32 * 100.0;
+            Group { moves: [false; 3], spin: None, roll: Some(Roll { at: [0.0; 3], dir: [-1.0, 0.0, 0.0], rate: (0.5 / R) as f32, lands, driver: 1 }) }
+        };
+        let place = |g: &Group, u: f64| {
+            // The link's pin at the reference pose: on the loop, by how much it has left to turn.
+            let (y, a) = g.roll.unwrap().at(0.0);
+            let p = [0.0, y + R * a.sin(), -R * a.cos()];
+            let m = g.moved([0.0, u, 0.0]);
+            [0, 1, 2].map(|i| m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2] + m[i][3])
+        };
+        for step in 0..40 {
+            let u = step as f64 * 50.0 - 300.0;
+            for k in 0..30 {
+                let (a, b) = (place(&link(k), u), place(&link(k + 1), u));
+                let d = (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt();
+                assert!((49.0..50.01).contains(&d), "axis {u}, link {k}: {d:.2} mm from the next, {a:?} {b:?}");
+            }
+        }
+        // It lies still once it has landed, and rides at full speed before it lifts off.
+        let (a, b) = (place(&link(0), 150.0), place(&link(0), 900.0));
+        assert!((0..3).all(|i| (a[i] - b[i]).abs() < 1e-6));
+        let (a, b) = (place(&link(30), 0.0), place(&link(30), 60.0));
+        assert!((b[1] - a[1] - 60.0).abs() < 1e-6);
     }
 }

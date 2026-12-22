@@ -120,7 +120,8 @@ pub fn read(bytes: &[u8]) -> Result<Glb, String> {
     while let Some((k, up, path)) = stack.pop() {
         let n = &j["nodes"][k];
         let w = mul(&up, &local(n));
-        let path = format!("{path}/{}", n["name"].as_str().unwrap_or(""));
+        // (Part names hold slashes too: 3/8-16.)
+        let path = format!("{path}/{}", n["name"].as_str().unwrap_or("").replace('/', "-"));
         if let Some(m) = n["mesh"].as_u64() {
             // Metres, Y up → millimetres, Z up: (x, y, z) → (x, −z, y). (The parts themselves are
             // in millimetres, under a root that scales by a thousandth.)

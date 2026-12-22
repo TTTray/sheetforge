@@ -76,13 +76,15 @@ impl Lines {
     }
 }
 
-/// Which parts of the table model to show, and where they stand.
+/// Which parts of which table model to show, and where they stand.
 #[derive(Clone, PartialEq)]
 pub struct Table {
+    /// Tells one model from another: the card holds one at a time.
+    pub model: usize,
+    /// One bit each: size of table, torch, and off or on for the model's two options.
     pub size: u8,
     pub torch: u8,
-    pub laptop: u8,
-    pub tube: u8,
+    pub opts: [u8; 2],
     /// One placement per group of the model; none hides it.
     pub groups: Vec<Option<M4>>,
 }
@@ -107,7 +109,7 @@ pub struct Frame {
 
 struct Batch {
     group: usize,
-    /// Sizes, torch, laptop, tube bits.
+    /// Bits of the sizes, torches and options that show it.
     show: [u8; 4],
     tri: (i32, i32),
     edge: (i32, i32),
@@ -134,7 +136,8 @@ struct Gpu {
     line: glow::Program,
     screen: glow::Program,
     empty: glow::VertexArray,
-    table: Option<(Buffers, Vec<Batch>)>,
+    /// The table model on the card, and which one it is.
+    table: Option<(usize, Buffers, Vec<Batch>)>,
     loose: Buffers,
     lines: Buffers,
     target: Option<Target>,
@@ -330,7 +333,7 @@ fn unoct(n: [i8; 2]) -> [f32; 3] {
 fn lay_out(m: &Model) -> (Vec<u8>, Vec<u32>, Vec<Batch>) {
     let key = |k: usize| {
         let p = &m.parts[k];
-        (p.group, [p.sizes, p.torch, p.laptop, p.tube])
+        (p.group, [p.sizes, p.torch, p.opts[0], p.opts[1]])
     };
     let mut order: Vec<usize> = (0..m.parts.len()).collect();
     order.sort_by_key(|k| key(*k));
@@ -441,11 +444,16 @@ impl Gpu {
         let t = self.target.as_ref().ok_or("no target")?;
         let (w, h) = t.size;
         unsafe {
-            if f.table.is_some() && self.table.is_none() {
+            if let Some(tb) = &f.table
+                && self.table.as_ref().is_none_or(|t| t.0 != tb.model)
+            {
                 let (v, idx, runs) = lay_out(model);
-                let b = buffers(gl, SOLID_STRIDE, &SOLID_ATTRIBS)?;
+                let b = match self.table.take() {
+                    Some((_, b, _)) => b,
+                    None => buffers(gl, SOLID_STRIDE, &SOLID_ATTRIBS)?,
+                };
                 fill(gl, &b, &v, &idx, glow::STATIC_DRAW);
-                self.table = Some((b, runs));
+                self.table = Some((tb.model, b, runs));
             }
             gl.bind_framebuffer(glow::FRAMEBUFFER, Some(t.msaa));
             gl.viewport(0, 0, w, h);
@@ -467,7 +475,7 @@ impl Gpu {
             gl.depth_func(glow::LEQUAL);
 
             const SAME: M4 = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
-            let shown = |tb: &Table, b: &Batch| tb.groups.get(b.group).is_some_and(|g| g.is_some()) && b.show[0] & tb.size != 0 && b.show[1] & tb.torch != 0 && b.show[2] & tb.laptop != 0 && b.show[3] & tb.tube != 0;
+            let shown = |tb: &Table, b: &Batch| tb.groups.get(b.group).is_some_and(|g| g.is_some()) && b.show.iter().zip([tb.size, tb.torch, tb.opts[0], tb.opts[1]]).all(|(a, b)| a & b != 0);
             // Loose solids (sheet, simple tables), with the water after them in the same buffer.
             let mut idx = f.solid.tri.clone();
             let e0 = idx.len() as i32;
@@ -494,7 +502,7 @@ impl Gpu {
                     glow::LINES
                 };
                 let um = gl.get_uniform_location(prog, "u_m");
-                if let (Some(tb), Some((b, runs))) = (&f.table, &self.table) {
+                if let (Some(tb), Some((_, b, runs))) = (&f.table, &self.table) {
                     gl.bind_vertex_array(Some(b.vao));
                     let mut at = usize::MAX;
                     for r in runs.iter().filter(|r| shown(tb, r)) {
