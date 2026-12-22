@@ -5,6 +5,9 @@ edition.workspace = true
 license.workspace = true
 description = "MCP server for SheetForge: lets AI agents draw, nest and post plasma G-code"
 
+[lints]
+workspace = true
+
 [dependencies]
 sheetforge-core.workspace = true
 serde_json.workspace = true

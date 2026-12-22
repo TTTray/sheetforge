@@ -5,11 +5,13 @@ use crate::icons::{self, Icon};
 use crate::theme;
 use egui::RichText;
 use sheetforge_core::cam::{self, Operation, Toolpath};
-use sheetforge_core::doc::{Document, Entity};
-use sheetforge_core::geom::{BBox, Contour, V2, Xform, v2};
-use sheetforge_core::import::{self, GcodePreview, ImportOpts, Imported};
-use sheetforge_core::library::{self, Machine};
-use sheetforge_core::post::{self, Post};
+use sheetforge_core::control_auth::default_config_dir as config_dir;
+use sheetforge_core::doc::{Document, Entity, Shared};
+use sheetforge_core::edit;
+use sheetforge_core::geom::{BBox, V2, Xform, v2};
+use sheetforge_core::import::{self, GcodePreview, Imported};
+use sheetforge_core::job::{self, Setup};
+use sheetforge_core::library::{self, Library, Machine};
 use sheetforge_core::text::{FontLib, TextSpec};
 use sheetforge_core::{Id, Units};
 use std::path::{Path, PathBuf};
@@ -77,15 +79,6 @@ pub enum Ribbon {
     Simulate,
 }
 
-pub struct Library {
-    pub parts: Vec<library::LibraryPart>,
-    /// Leftover sheet pieces kept for later jobs.
-    pub remnants: Vec<library::Remnant>,
-    pub machines: Vec<Machine>,
-    pub posts: Vec<Post>,
-    pub tools: Vec<cam::Tool>,
-}
-
 /// One Undo/Redo step: the whole drawing, plus which file it belonged to when the step
 /// replaced the document (New, Open, Recover), so Undo after Open also puts back the file name
 /// and Save can't write the old drawing over the newly opened file.
@@ -129,6 +122,8 @@ pub struct App {
     pub fonts: Option<Arc<FontLib>>,
     font_rx: Option<Receiver<FontLib>>,
     pub lib: Library,
+    /// The machines and cut chart as last saved, to notice changes made in the windows.
+    lib_saved: (Vec<Machine>, Vec<cam::Tool>),
     pub toolpath: Option<Toolpath>,
     /// What the current toolpath was made from (everything `cam::generate` and the sim read).
     tp_source: Option<TpSource>,
@@ -157,7 +152,7 @@ pub struct App {
     pub selected_op: Option<usize>,
     pub status_msg: (String, f64),
     pub gcode_preview: Option<GcodePreview>,
-    pub clipboard: Vec<Entity>,
+    pub clipboard: edit::Clip,
     pub dialogs: crate::dialogs::Dialogs,
     /// Sign, monogram, stacked-layer and text-on-curve windows.
     pub makers: crate::makers_ui::MakersState,
@@ -177,6 +172,8 @@ pub struct App {
     /// A reference picture that couldn't be loaded (not retried every frame).
     pub underlay_failed: Option<String>,
     inbox_seen: std::collections::HashMap<PathBuf, u64>,
+    /// Inbox files that can't be moved out: left alone.
+    inbox_stuck: std::collections::HashSet<PathBuf>,
     last_inbox_poll: f64,
     /// The inbox folder as the background watcher sees it.
     inbox_watch: std::sync::Arc<std::sync::Mutex<Option<PathBuf>>>,
@@ -188,11 +185,16 @@ pub struct App {
     pub show_right: bool,
     /// Touch spacing has been applied.
     pub touch_styled: bool,
-    layout_checked: bool,
+    pub layout_checked: bool,
+    /// The sheet has been fitted to a canvas of its real size.
+    pub first_fit: bool,
     last_autosave: f64,
     autosaved_doc: Option<Document>,
+    /// This window's autosave file (None: nowhere to keep one).
+    autosave: Option<crate::autosave::Slot>,
     saved_settings: Option<Settings>,
-    pub recover: Option<Document>,
+    /// Unsaved work found from an earlier run, waiting for an answer.
+    recover: Vec<crate::autosave::Leftover>,
 }
 
 #[derive(serde::Serialize, serde::Deserialize, Default, PartialEq)]
@@ -230,85 +232,6 @@ pub fn default_inbox() -> PathBuf {
     PathBuf::from(home).join("SheetForge").join("Inbox")
 }
 
-pub fn autosave_path() -> PathBuf {
-    config_dir().join("autosave.sfg")
-}
-
-pub fn config_dir() -> PathBuf {
-    if let Ok(x) = std::env::var("SHEETFORGE_CONFIG") {
-        return PathBuf::from(x);
-    }
-    #[cfg(windows)]
-    if let Ok(a) = std::env::var("APPDATA") {
-        return PathBuf::from(a).join("SheetForge");
-    }
-    if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(x).join("sheetforge");
-    }
-    std::env::var("HOME").map(|h| PathBuf::from(h).join(".config/sheetforge")).unwrap_or_else(|_| PathBuf::from("."))
-}
-
-impl Library {
-    pub fn load() -> Library {
-        let dir = config_dir();
-        let mut posts = post::builtin_posts();
-        if let Ok(rd) = std::fs::read_dir(dir.join("posts")) {
-            for e in rd.flatten() {
-                if e.path().extension().is_some_and(|x| x == "toml")
-                    && let Ok(s) = std::fs::read_to_string(e.path())
-                {
-                    match Post::from_toml(&s) {
-                        Ok(p) => {
-                            posts.retain(|q| q.name != p.name);
-                            posts.push(p);
-                        }
-                        Err(err) => eprintln!("post {}: {err}", e.path().display()),
-                    }
-                }
-            }
-        }
-        // A file that can't be read is kept as a backup before anything could overwrite it.
-        fn read_list<T: serde::de::DeserializeOwned>(path: &Path, builtin: fn() -> Vec<T>) -> Vec<T> {
-            let Ok(text) = std::fs::read_to_string(path) else { return builtin() };
-            match library::load_list::<T>(&text) {
-                Ok((v, bad)) if !v.is_empty() => {
-                    if bad > 0 {
-                        let _ = std::fs::copy(path, path.with_extension("json.bak"));
-                        eprintln!("{}: {bad} entries couldn't be read (the original is in .json.bak)", path.display());
-                    }
-                    v
-                }
-                _ => {
-                    let _ = std::fs::copy(path, path.with_extension("json.bak"));
-                    eprintln!("{} couldn't be read: using the built-in list (the original is in .json.bak)", path.display());
-                    builtin()
-                }
-            }
-        }
-        let mut machines: Vec<Machine> = read_list(&dir.join("machines.json"), library::builtin_machines);
-        library::correct_machines(&mut machines);
-        let tools: Vec<cam::Tool> = read_list(&dir.join("tools.json"), library::builtin_tools);
-        let parts = library::load_parts(&dir);
-        let remnants = library::load_remnants(&dir);
-        Library { parts, remnants, machines, posts, tools }
-    }
-    pub fn save(&self) -> Result<(), String> {
-        let dir = config_dir();
-        std::fs::create_dir_all(dir.join("posts")).map_err(|e| e.to_string())?;
-        sheetforge_core::util::write_atomic(&dir.join("machines.json"), serde_json::to_string_pretty(&self.machines).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
-        sheetforge_core::util::write_atomic(&dir.join("tools.json"), serde_json::to_string_pretty(&self.tools).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
-        Ok(())
-    }
-    pub fn save_post(&self, p: &Post) -> Result<PathBuf, String> {
-        let dir = config_dir().join("posts");
-        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-        let fname: String = p.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
-        let path = dir.join(format!("{fname}.toml"));
-        std::fs::write(&path, p.to_toml()).map_err(|e| e.to_string())?;
-        Ok(path)
-    }
-}
-
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, control_port: Option<u16>, open: Option<PathBuf>) -> App {
         theme::apply(&cc.egui_ctx);
@@ -320,7 +243,12 @@ impl App {
             let _ = tx.send(f);
             ctx.request_repaint();
         });
-        let lib = Library::load();
+        let lib = if crate::files::WEB {
+            // No files in a browser: the library lives in its storage.
+            cc.storage.and_then(|s| eframe::get_value::<Library>(s, "library")).filter(|l| !l.machines.is_empty()).unwrap_or_else(Library::builtin)
+        } else {
+            Library::load(&config_dir())
+        };
         let mut doc = Document::default();
         if let Some(m) = lib.machines.first() {
             doc.machine = m.name.clone();
@@ -352,6 +280,7 @@ impl App {
             ix: Interaction::default(),
             fonts: None,
             font_rx: Some(rx),
+            lib_saved: (lib.machines.clone(), lib.tools.clone()),
             lib,
             toolpath: None,
             tp_source: None,
@@ -377,7 +306,7 @@ impl App {
             selected_op: Some(0),
             status_msg: ("Welcome to SheetForge — import a DXF/SVG/image or start drawing".into(), 0.0),
             gcode_preview: None,
-            clipboard: vec![],
+            clipboard: Default::default(),
             dialogs: Default::default(),
             makers: Default::default(),
             time: 0.0,
@@ -392,6 +321,7 @@ impl App {
             underlay_tex: None,
             underlay_failed: None,
             inbox_seen: Default::default(),
+            inbox_stuck: Default::default(),
             last_inbox_poll: 0.0,
             inbox_watch: Default::default(),
             sketch_edit: None,
@@ -402,17 +332,18 @@ impl App {
             show_right: true,
             touch_styled: false,
             layout_checked: false,
+            first_fit: false,
             last_autosave: 0.0,
             autosaved_doc: None,
+            autosave: crate::autosave::Slot::new(&config_dir()),
             saved_settings: None,
-            recover: None,
+            recover: match cc.storage {
+                Some(s) if crate::files::WEB => s.get_string("unsaved").and_then(|t| crate::autosave::from_text(&t)).into_iter().collect(),
+                _ => crate::autosave::leftovers(&config_dir()),
+            },
         };
-        // Crash recovery: an autosave left behind means the last session didn't exit cleanly.
-        if let Ok(txt) = std::fs::read_to_string(autosave_path())
-            && let Ok(d) = Document::load_json(&txt)
-            && !d.entities.is_empty()
-        {
-            app.recover = Some(d);
+        for p in app.lib.problems.clone() {
+            app.error(p);
         }
         if let Some(st) = cc.storage.and_then(|s| eframe::get_value::<Settings>(s, "settings")) {
             app.recent = st.recent;
@@ -499,12 +430,10 @@ impl App {
         }
     }
 
+    /// The machine to show and measure against. When the drawing's own isn't in the list this is
+    /// another one, so it's only for looking: programs are written with `Setup::of`, which won't.
     pub fn machine(&self) -> Machine {
-        self.lib.machines.iter().find(|m| m.name == self.doc.machine).or(self.lib.machines.first()).cloned().unwrap_or_else(|| library::builtin_machines().remove(0))
-    }
-
-    pub fn post_for(&self, m: &Machine) -> Option<&Post> {
-        self.lib.posts.iter().find(|p| p.name == m.post).or(self.lib.posts.first())
+        self.lib.machine_of(&self.doc).ok().or(self.lib.machines.first()).cloned().unwrap_or_else(|| library::builtin_machines().remove(0))
     }
 
     pub fn status(&mut self, s: String) {
@@ -567,6 +496,7 @@ impl App {
         self.gcode_preview = None;
         self.sketch_edit = None;
         self.dialogs.script_last_group = None;
+        self.dialogs.machine_notice = None;
         self.ix.align_refs.clear();
         if self.tool == Tool::Points {
             self.tool = Tool::Select;
@@ -671,71 +601,51 @@ impl App {
         self.toolpath = Some(tp);
         self.tp_source = Some(TpSource::of(&self.doc));
         self.tp_gen += 1;
-        self.sim_plan = SimPlan::build(self);
+        self.sim_plan = self.toolpath.as_ref().map(|tp| SimPlan::build(&self.doc, tp, &self.machine()));
         if let Some(p) = &self.sim_plan {
             self.sim.t = self.sim.t.min(p.total);
         }
     }
 
-    /// One program per sheet: (sheet index, G-code). A single-sheet job gives one entry.
-    pub fn post_sheets(&mut self) -> Result<Vec<(usize, String)>, String> {
-        if self.doc.sheet_count <= 1 {
-            return self.post_gcode().map(|g| vec![(0, g)]);
-        }
+    /// The G-code for this drawing, one program per sheet that has something to cut.
+    pub fn programs(&mut self, dry: bool) -> Result<Vec<job::Program>, String> {
         self.refresh_toolpath();
-        let m = self.machine();
-        let post = self.post_for(&m).ok_or("No post-processor")?.clone();
         let tp = self.toolpath.as_ref().ok_or("No toolpath")?;
-        if tp.cuts.is_empty() {
-            return Err("Nothing to cut: add shapes and an enabled operation".into());
-        }
-        let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "untitled".into());
-        let mut out = vec![];
-        for (k, t) in tp.split_sheets(&self.doc).iter().enumerate() {
-            if !t.cuts.is_empty() {
-                let name = format!("{stem}-sheet{}", k + 1);
-                out.push((k, post.run(&post::PostInput { doc: &self.doc, toolpath: t, machine: &m, filename: &name })));
-            }
-        }
-        Ok(out)
+        job::programs(&self.doc, tp, &self.lib, &self.file_stem("untitled"), dry)
     }
 
-    /// Write per-sheet programs next to `path` (name-sheet1.nc, name-sheet2.nc, …).
-    fn write_sheets(&mut self, path: &std::path::Path, progs: &[(usize, String)], dry: bool) {
-        if progs.len() == 1 && self.doc.sheet_count <= 1 {
-            let g = if dry { post::dry_run(&progs[0].1) } else { progs[0].1.clone() };
-            match crate::files::write(path, &g) {
-                Ok(_) => self.status(format!("{} ({} lines)", crate::files::shown(path), g.lines().count())),
-                Err(e) => self.error(e),
-            }
-            return;
-        }
-        let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "program".into());
-        let stem = stem.trim_end_matches("-sheet1").to_string();
-        let ext = path.extension().map(|e| e.to_string_lossy().to_string()).unwrap_or_else(|| "nc".into());
+    /// The open project's name, without the folder and extension.
+    pub fn file_stem(&self, or: &str) -> String {
+        self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| or.into())
+    }
+
+    /// Open the G-code window, or say why there's no program.
+    pub fn show_gcode(&mut self) -> Result<(), String> {
+        self.programs(false)?;
+        self.dialogs.gcode_open = true;
+        self.dialogs.gcode_external = false;
+        self.dialogs.gcode_key = None;
+        Ok(())
+    }
+
+    /// Save the programs: `path`, or name-sheet1.nc, name-sheet2.nc… beside it.
+    fn write_programs(&mut self, path: &Path, progs: &[job::Program], extension: &str) -> bool {
         let mut names = vec![];
-        for (k, g) in progs {
-            let g = if dry { post::dry_run(g) } else { g.clone() };
-            let target = path.with_file_name(format!("{stem}-sheet{}.{ext}", k + 1));
-            if let Err(e) = crate::files::write(&target, &g) {
-                self.error(e);
-                return;
+        for p in progs {
+            let to = job::program_path(path, p.sheet, self.doc.sheet_count, extension);
+            let name = to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            if let Err(e) = crate::files::write(&to, &p.gcode) {
+                let done = if names.is_empty() { String::new() } else { format!(" (already written: {})", names.join(", ")) };
+                self.error(format!("Couldn't write {name}: {e}{done}"));
+                return false;
             }
-            names.push(target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+            names.push(name);
         }
-        self.status(format!("Wrote {} programs, one per sheet: {}", names.len(), names.join(", ")));
-    }
-
-    pub fn post_gcode(&mut self) -> Result<String, String> {
-        self.refresh_toolpath();
-        let m = self.machine();
-        let post = self.post_for(&m).ok_or("No post-processor")?.clone();
-        let tp = self.toolpath.as_ref().ok_or("No toolpath")?;
-        if tp.cuts.is_empty() {
-            return Err("Nothing to cut: add shapes and an enabled operation".into());
-        }
-        let fname = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "untitled".into());
-        Ok(post.run(&post::PostInput { doc: &self.doc, toolpath: tp, machine: &m, filename: &fname }))
+        self.status(match progs {
+            [one] if self.doc.sheet_count <= 1 => format!("{} ({} lines)", crate::files::shown(path), one.gcode.lines().count()),
+            _ => format!("Wrote {} programs, one per sheet: {}", names.len(), names.join(", ")),
+        });
+        true
     }
 
     // ------------------------------------------------------------------ files
@@ -752,7 +662,9 @@ impl App {
     fn run_pending(&mut self, action: Pending) {
         match action {
             Pending::New => self.new_doc(),
-            Pending::Open(p) => self.open_path_now(&p),
+            Pending::Open(p) => {
+                self.open_path_now(&p);
+            }
             Pending::Quit => {
                 self.allow_close = true;
                 self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
@@ -799,9 +711,6 @@ impl App {
             }
             Some(1) => {
                 self.pending = None;
-                if matches!(action, Pending::Quit) {
-                    let _ = std::fs::remove_file(autosave_path());
-                }
                 // Undo still brings the drawing back after New/Open.
                 self.saved_doc = self.doc.clone();
                 self.run_pending(action);
@@ -812,21 +721,8 @@ impl App {
     }
 
     pub fn new_doc(&mut self) {
-        let mut doc = Document::default();
-        doc.machine = self.doc.machine.clone();
-        doc.units = self.doc.units;
-        doc.sheet = self.doc.sheet.clone();
-        doc.operations.push(self.main_cut_op().unwrap_or_default());
-        doc.upgrade();
-        self.replace_doc(doc, None, true);
+        self.replace_doc(self.doc.fresh(), None, true);
         self.zoom_extents();
-    }
-
-    /// The operation that cuts the parts out (the first one that isn't an etch/mark on the line),
-    /// used to start new drawings and remembered between sessions.
-    pub fn main_cut_op(&self) -> Option<Operation> {
-        let ops = &self.doc.operations;
-        ops.iter().find(|o| o.enabled && o.side != cam::CutSide::OnLine).or(ops.iter().find(|o| o.side != cam::CutSide::OnLine)).or(ops.first()).cloned()
     }
 
     /// Ask for a file and act on it (now on the desktop; when the browser hands it over on
@@ -873,25 +769,31 @@ impl App {
         }
     }
 
-    pub fn open_path_now(&mut self, p: &Path) {
+    /// False (and it says why) when the file couldn't be opened.
+    pub fn open_path_now(&mut self, p: &Path) -> bool {
         let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
         match ext.as_str() {
             "sfg" | "json" => match sheetforge_core::util::read_text(p).map_err(|e| e.to_string()).and_then(|s| Document::load_json(&s)) {
                 Ok(d) => {
                     let mine = self.doc.machine.clone();
                     self.replace_doc(d, Some(p.to_path_buf()), true);
-                    if !self.lib.machines.iter().any(|m| m.name == self.doc.machine) {
-                        self.dialogs.log.push(format!("{}: set up for machine \"{}\", which isn't in your machine list; using \"{}\"", p.display(), self.doc.machine, self.machine().name));
-                    } else if self.doc.machine != mine {
+                    if self.doc.machine != mine {
                         self.dialogs.machine_notice = Some(mine);
                     }
                     self.zoom_extents();
                     self.status(format!("Opened {}", p.display()));
                     self.push_recent(p);
+                    if let Err(e) = self.lib.machine_of(&self.doc).map(|_| ()) {
+                        self.error(e);
+                    }
+                    return true;
                 }
                 Err(e) => self.error(format!("Could not open project: {e}")),
             },
-            "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" => self.dialogs.open_trace(p),
+            "png" | "jpg" | "jpeg" | "bmp" | "webp" | "gif" => {
+                self.dialogs.open_trace(p);
+                return self.dialogs.trace.is_some();
+            }
             "nc" | "tap" | "gcode" | "ngc" | "txt" => match sheetforge_core::util::read_text(p) {
                 Ok(s) => {
                     let g = import::parse_gcode(&s);
@@ -900,26 +802,25 @@ impl App {
                     self.dialogs.gcode_text = s;
                     self.dialogs.gcode_open = true;
                     self.dialogs.gcode_external = true;
+                    return true;
                 }
                 Err(e) => self.error(e.to_string()),
             },
-            _ => self.import_path(p),
+            _ => return self.import_path(p),
         }
+        false
     }
 
     pub fn import_dialog(&mut self) {
         self.pick_file(crate::files::Pick::Open, &[("Drawings & images", &["dxf", "svg", "png", "jpg", "jpeg", "bmp", "webp", "gif"])]);
     }
 
-    pub fn import_path(&mut self, p: &Path) {
-        let ext = p.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
-        let opts = ImportOpts { unitless_scale: self.doc.units.scale(), ..Default::default() };
-        let res = match ext.as_str() {
-            "dxf" => import::import_dxf(p, &opts),
-            "svg" => sheetforge_core::util::read_file(p).map_err(|e| e.to_string()).and_then(|b| import::import_svg(&b, self.fonts.as_ref().map(|f| Arc::new(f.fontdb().clone())), &opts)),
-            _ => Err(format!("Unsupported file type: .{ext}")),
-        };
-        match res {
+    pub fn import_path(&mut self, p: &Path) -> bool {
+        if p.extension().is_some_and(|e| e.eq_ignore_ascii_case("svg")) {
+            // Text left in an SVG needs the fonts.
+            self.ensure_fonts();
+        }
+        match import::import_file(p, self.doc.units, self.fonts.as_deref()) {
             Ok(imp) => {
                 let name = p.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
                 let n = self.add_imported(imp, &name, true);
@@ -927,13 +828,17 @@ impl App {
                 let u = self.doc.units;
                 self.status(format!("Imported {n} shapes from {} · {} × {} {}", p.display(), u.fmt(bb.w()), u.fmt(bb.h()), u.suffix()));
                 self.push_recent(p);
+                n > 0
             }
-            Err(e) => self.error(e),
+            Err(e) => {
+                self.error(e);
+                false
+            }
         }
     }
 
     /// Add imported contours as one group; returns the number of entities added.
-    pub fn add_imported(&mut self, mut imp: Imported, name: &str, place: bool) -> usize {
+    pub fn add_imported(&mut self, imp: Imported, name: &str, place: bool) -> usize {
         // Traced pictures were sized in the trace window; drawings get the size check.
         let traced = imp.image_mm.is_some();
         if imp.count() == 0 {
@@ -943,25 +848,10 @@ impl App {
         for w in &imp.warnings {
             self.dialogs.log.push(format!("{name}: {w}"));
         }
-        if place {
-            let bb = imp.bbox();
-            let at = sheetforge_core::api::placement_for(&self.doc, bb.size());
-            imp.transform(&Xform::translate(at - bb.min));
-        }
         self.checkpoint();
-        let group = self.doc.add_group(name);
-        let mut ids = vec![];
-        let single_layer = imp.layers.len() == 1;
-        for (lname, cs) in imp.layers {
-            let layer = if single_layer && (lname == "0" || lname == "SVG") { self.doc.default_layer() } else { self.doc.layer_named(&lname) };
-            for c in cs {
-                let id = self.doc.add_entity(layer, vec![c], None);
-                self.doc.entity_mut(id).unwrap().group = Some(group);
-                ids.push(id);
-            }
-        }
-        let n = ids.len();
-        self.sel = ids;
+        let guessed = imp.units_guessed;
+        self.sel = edit::add_imported(&mut self.doc, imp, name, place);
+        let n = self.sel.len();
         let bb = self.doc.bbox_of(&self.sel);
         if bb.w() > self.doc.sheet.w || bb.h() > self.doc.sheet.h {
             self.dialogs.log.push(format!("{name}: {:.2} × {:.2} {} is bigger than the sheet", self.doc.units.from_mm(bb.w()), self.doc.units.from_mm(bb.h()), self.doc.units.suffix()));
@@ -970,8 +860,8 @@ impl App {
         // or smaller than a washer): ask, with a one-click fix.
         let tiny = bb.w().max(bb.h()) < 0.25 * 25.4;
         let huge = bb.w() > self.doc.sheet.w || bb.h() > self.doc.sheet.h;
-        if !bb.is_empty() && (imp.units_guessed || tiny || huge) && !traced {
-            self.dialogs.import_check = Some((self.sel.clone(), name.to_string(), imp.units_guessed));
+        if !bb.is_empty() && (guessed || tiny || huge) && !traced {
+            self.dialogs.import_check = Some((self.sel.clone(), name.to_string(), guessed));
         }
         self.zoom_extents();
         n
@@ -990,7 +880,7 @@ impl App {
         // A free spot among the other shapes (not beside where these were a moment ago).
         let mut others = self.doc.clone();
         others.remove_entities(ids);
-        let at = sheetforge_core::api::placement_for(&others, nb.size());
+        let at = edit::placement_for(&others, nb.size());
         self.doc.transform_entities(ids, &Xform::translate(at - nb.min), self.fonts.as_deref());
         self.sel = ids.to_vec();
         let nb = self.doc.bbox_of(ids);
@@ -1100,46 +990,31 @@ impl App {
     }
 
     pub fn save_selection_as_part(&mut self, name: &str) {
-        let ents: Vec<Entity> = self.doc.entities.iter().filter(|e| self.sel.contains(&e.id)).cloned().collect();
+        let ents = self.doc.picked(&self.sel);
         if ents.is_empty() || name.trim().is_empty() {
             return;
         }
         let part = library::LibraryPart::from_entities(name.trim(), &ents);
-        match library::save_part(&config_dir(), &part) {
-            Ok(_) => {
-                self.lib.parts.retain(|p| p.name != part.name);
-                self.lib.parts.push(part);
-                self.lib.parts.sort_by_key(|a| a.name.to_lowercase());
-                self.status(format!("Saved \"{}\" to your parts library", name.trim()));
-            }
-            Err(e) => self.error(e),
+        match self.lib.save_part(&part) {
+            Ok(_) => self.status(format!("Saved \"{}\" to your parts library", part.name)),
+            Err(e) => self.error(format!("Couldn't save the part: {e}")),
         }
     }
 
     pub fn insert_part(&mut self, i: usize) {
         let Some(part) = self.lib.parts.get(i).cloned() else { return };
+        // Drop it at the view centre.
+        let xf = Xform::translate(self.view.center - part.size() * 0.5);
         self.checkpoint();
         let layer = self.active_layer();
-        let g = self.doc.add_group(&part.name);
-        // Drop it at the view centre.
-        let off = self.view.center - part.size() * 0.5;
-        let xf = Xform::translate(off);
-        let mut ids = vec![];
-        for c in &part.contours {
-            let id = self.doc.add_entity(layer, vec![c.transformed(&xf)], None);
-            self.doc.entity_mut(id).unwrap().group = Some(g);
-            ids.push(id);
-        }
-        self.sel = ids;
+        self.sel = edit::add_grouped(&mut self.doc, layer, &part.name, part.contours.iter().map(|c| c.transformed(&xf)));
         self.status(format!("Inserted {}", part.name));
     }
 
     pub fn export_job_sheet(&mut self) {
-        let stem = self.path.as_ref().and_then(|p| p.file_stem()).map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "job".into());
+        let stem = self.file_stem("job");
         let Some(path) = crate::files::save_path(None, &[("HTML", &["html"])], &format!("{stem}-job-sheet.html")) else { return };
-        let fonts = self.fonts.clone();
-        let ctx = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), config_dir: Some(config_dir()), machines: &self.lib.machines, posts: &self.lib.posts, tools: &self.lib.tools };
-        let html = sheetforge_core::api::job_sheet_html(&self.doc, &ctx, &stem);
+        let html = sheetforge_core::api::job_sheet_html(&self.doc, &self.lib, &stem);
         match crate::files::write(&path, html) {
             Ok(_) => self.status(format!("Job sheet: {}", crate::files::shown(&path))),
             Err(e) => self.error(e.to_string()),
@@ -1169,11 +1044,11 @@ impl App {
     }
 
     fn save_dry_run_now(&mut self) {
-        match self.post_sheets() {
+        match self.programs(true) {
             Ok(progs) => {
                 let stem = self.gcode_stem();
                 if let Some(path) = crate::files::save_path(None, &[("G-code", &["nc", "tap"])], &format!("{stem}-DRYRUN.nc")) {
-                    self.write_sheets(&path, &progs, true);
+                    self.write_programs(&path, &progs, "nc");
                 }
             }
             Err(e) => self.error(e),
@@ -1203,11 +1078,9 @@ impl App {
     }
 
     fn save_gcode_file_now(&mut self) {
-        match self.post_sheets() {
-            Ok(progs) => {
-                let m = self.machine();
-                let post = self.post_for(&m).map(|p| (p.name.clone(), p.extension.clone()));
-                let (post_name, ext) = post.unwrap_or_else(|| ("G-code".into(), "nc".into()));
+        let setup = Setup::of(&self.doc, &self.lib).map(|s| (s.post.name.clone(), s.post.extension.clone()));
+        match setup.and_then(|s| Ok((s, self.programs(false)?))) {
+            Ok(((post_name, ext), progs)) => {
                 let stem = self.gcode_stem();
                 let title = if progs.len() > 1 { format!("Save G-code for {post_name} ({} sheets, one file each)", progs.len()) } else { format!("Save G-code for {post_name}") };
                 if let Some(path) = crate::files::save_path(Some(&title), &[("G-code", &[ext.as_str(), "nc", "tap", "ngc", "gcode"])], &format!("{stem}.{ext}")) {
@@ -1220,9 +1093,8 @@ impl App {
                         s.push(format!(".{ext}"));
                         PathBuf::from(s)
                     };
-                    self.write_sheets(&path, &progs, false);
-                    if let Some(op) = self.main_cut_op()
-                        && !self.status_msg.0.starts_with('⚠')
+                    if self.write_programs(&path, &progs, &ext)
+                        && let Some(op) = self.doc.main_cut_op()
                     {
                         let msg = format!("{} · set the cutter to {:.0} A and test on scrap first", self.status_msg.0, op.tool.amps);
                         self.status(msg);
@@ -1235,8 +1107,7 @@ impl App {
 
     /// Keep the leftover of sheet `k` in the remnant library.
     pub fn save_leftover(&mut self, k: usize, strip: bool) {
-        let kerf = self.main_cut_op().map(|o| o.tool.kerf).unwrap_or(1.5);
-        let clearance = kerf + self.dialogs.nest_opts.spacing.max(0.125 * 25.4);
+        let clearance = self.doc.main_kerf() + self.dialogs.nest_opts.spacing.max(0.125 * 25.4);
         match sheetforge_core::nest::leftover(&self.doc, k, clearance, strip) {
             Some((c, area)) => {
                 let u = self.doc.units;
@@ -1250,8 +1121,10 @@ impl App {
                     if strip { "" } else { " (shaped)" }
                 );
                 let r = library::remnant_from(&self.doc.sheet, &c, strip, &name);
-                self.lib.remnants.push(r);
-                let _ = library::save_remnants(&config_dir(), &self.lib.remnants);
+                if let Err(e) = self.lib.add_remnant(r) {
+                    self.error(format!("Couldn't save the remnant: {e}"));
+                    return;
+                }
                 self.status(format!("Saved remnant \"{name}\" ({:.0}% of the sheet) — find it in Parts ▸ Remnants", area / (self.doc.sheet.w * self.doc.sheet.h) * 100.0));
             }
             None => self.status("Nothing worth keeping on that sheet (less than 2\" wide or 3% of the sheet)".into()),
@@ -1259,11 +1132,33 @@ impl App {
     }
 
     pub fn error(&mut self, e: String) {
+        // The shared functions say what's wrong mid-sentence; here it stands on its own.
+        let e = e.chars().take(1).flat_map(char::to_uppercase).chain(e.chars().skip(1)).collect::<String>();
         self.dialogs.log.push(format!("Error: {e}"));
         self.status(format!("⚠ {e}"));
     }
 
     // ------------------------------------------------------------------ edit actions
+
+    /// Change the selected shapes as one Undo step. If it can't be done, say why and leave the
+    /// drawing (and Redo) alone.
+    pub fn edit<T>(&mut self, f: impl FnOnce(&mut Document, &[Id]) -> Result<T, String>) -> Option<T> {
+        // Cheap: shapes are shared with the copy until one of them changes.
+        let mut d = self.doc.clone();
+        match f(&mut d, &self.sel) {
+            Ok(v) => {
+                if d != self.doc {
+                    let before = std::mem::replace(&mut self.doc, d);
+                    self.push_undo(before);
+                }
+                Some(v)
+            }
+            Err(e) => {
+                self.error(e);
+                None
+            }
+        }
+    }
 
     pub fn delete_selection(&mut self) {
         if self.sel.is_empty() {
@@ -1313,32 +1208,18 @@ impl App {
     }
 
     pub fn copy(&mut self) {
-        self.clipboard = self.doc.entities.iter().filter(|e| self.sel.contains(&e.id)).cloned().collect();
-        self.status(format!("Copied {}", self.clipboard.len()));
+        self.clipboard = edit::Clip::copy(&self.doc, &self.sel);
+        self.status(format!("Copied {}", self.clipboard.entities.len()));
     }
 
+    /// Paste at the cursor.
     pub fn paste(&mut self) {
         if self.clipboard.is_empty() {
             return;
         }
         self.checkpoint();
-        let bb = self.clipboard.iter().fold(BBox::EMPTY, |b, e| b.union(&e.bbox()));
-        let off = self.ix.cursor - bb.center();
-        let mut ids = vec![];
-        let active = self.doc.default_layer();
-        for mut e in self.clipboard.clone() {
-            e.id = self.doc.new_id();
-            e.group = None;
-            // Copied from another drawing: its layer may not exist here (it would be invisible
-            // but still cut). Use the layer of the same name, or the active one.
-            if self.doc.layer(e.layer).is_none() {
-                e.layer = active;
-            }
-            e.transform(&Xform::translate(off), self.fonts.as_deref());
-            ids.push(e.id);
-            self.doc.entities.push(e);
-        }
-        self.sel = ids;
+        let by = self.ix.cursor - self.clipboard.bbox().center();
+        self.sel = self.clipboard.paste(&mut self.doc, by, self.fonts.as_deref());
     }
 
     pub fn select_all(&mut self) {
@@ -1369,174 +1250,52 @@ impl App {
         self.status("Ungrouped".into());
     }
 
-    /// Split multi-contour entities into one entity per contour.
+    /// Split shapes with several outlines into one shape per outline.
     pub fn explode_selection(&mut self) {
-        self.checkpoint();
-        let mut new_sel = vec![];
-        for id in self.sel.clone() {
-            let Some(e) = self.doc.entity(id).cloned() else { continue };
-            if e.contours.len() <= 1 {
-                if let Some(x) = self.doc.entity_mut(id) {
-                    x.prim = None;
-                }
-                new_sel.push(id);
-                continue;
-            }
-            self.doc.remove_entities(&[id]);
-            for c in e.contours {
-                let nid = self.doc.add_entity(e.layer, vec![c], None);
-                self.doc.entity_mut(nid).unwrap().group = e.group;
-                new_sel.push(nid);
-            }
+        if let Some(ids) = self.edit(|d, ids| Ok(edit::explode(d, ids))) {
+            self.sel = ids;
         }
-        self.sel = new_sel;
     }
 
     /// Join open paths whose ends touch.
     pub fn join_selection(&mut self, tol: f64) {
-        let ents: Vec<Entity> = self.doc.entities.iter().filter(|e| self.sel.contains(&e.id)).cloned().collect();
-        let mut open = vec![];
-        let mut keep = vec![];
-        for e in &ents {
-            for c in &e.contours {
-                if c.closed {
-                    keep.push(c.clone());
-                } else {
-                    open.push(c.clone());
-                }
-            }
+        if let Some(j) = self.edit(|d, ids| edit::join(d, ids, tol)) {
+            self.status(format!("Joined {} open paths → {} ({} closed)", j.open_before, j.ids.len(), j.closed));
+            self.sel = j.ids;
         }
-        if open.is_empty() {
-            self.status("No open paths selected".into());
-            return;
-        }
-        let before = open.len();
-        let joined = import::chain(open, tol);
-        let closed = joined.iter().filter(|c| c.closed).count();
-        self.checkpoint();
-        let layer = ents[0].layer;
-        let group = ents[0].group;
-        self.doc.remove_entities(&self.sel.clone());
-        let mut ids = vec![];
-        for c in keep.into_iter().chain(joined) {
-            let id = self.doc.add_entity(layer, vec![c], None);
-            self.doc.entity_mut(id).unwrap().group = group;
-            ids.push(id);
-        }
-        self.sel = ids;
-        self.status(format!("Joined {before} open paths → {} ({closed} closed)", self.sel.len()));
     }
 
     pub fn boolean_selection(&mut self, op: sheetforge_core::geom::BoolOp) {
-        let ents: Vec<&Entity> = self.sel.iter().filter_map(|id| self.doc.entity(*id)).collect();
-        let loops: Vec<Contour> = ents.iter().flat_map(|e| e.contours.iter().filter(|c| c.closed).cloned()).collect();
-        if loops.len() < 2 {
-            self.error("Select at least two closed shapes".into());
-            return;
+        if let Some(id) = self.edit(|d, ids| edit::boolean(d, ids, op)) {
+            self.sel = vec![id];
+            self.status(format!("{op:?} done"));
         }
-        let layer = ents[0].layer;
-        // First selected loop (largest for subtract) is the base.
-        let mut base = vec![loops[0].clone()];
-        let mut holes: Vec<Contour> = vec![];
-        for other in &loops[1..] {
-            let mut next = vec![];
-            for b in &base {
-                let (pos, neg) = sheetforge_core::geom::boolean(b, other, op);
-                next.extend(pos);
-                holes.extend(neg);
-            }
-            base = next;
-        }
-        let mut all = base;
-        all.extend(holes);
-        if all.is_empty() {
-            // Nothing left (e.g. subtracting a bigger shape): don't leave an empty shape behind.
-            self.error("Nothing is left after that — the shapes weren't changed".into());
-            return;
-        }
-        self.checkpoint();
-        self.doc.remove_entities(&self.sel.clone());
-        let id = self.doc.add_entity(layer, all, None);
-        self.sel = vec![id];
-        self.status("Boolean done".into());
     }
 
     pub fn weld_selection(&mut self) {
-        let ents: Vec<Entity> = self.doc.entities.iter().filter(|e| self.sel.contains(&e.id)).cloned().collect();
-        let cs: Vec<Contour> = ents.iter().flat_map(|e| e.contours.clone()).collect();
-        let out = sheetforge_core::generators::weld(&cs, 0.01);
-        if out.is_empty() {
-            self.error("Select closed shapes to weld".into());
-            return;
+        if let Some((id, n)) = self.edit(edit::weld) {
+            self.sel = vec![id];
+            self.status(format!("Welded into {n} outlines"));
         }
-        self.checkpoint();
-        self.doc.remove_entities(&self.sel.clone());
-        let n = out.len();
-        let id = self.doc.add_entity(ents[0].layer, out, None);
-        self.doc.entity_mut(id).unwrap().group = ents[0].group;
-        self.sel = vec![id];
-        self.status(format!("Welded into {n} outlines"));
     }
 
     pub fn offset_selection(&mut self, dist: f64, keep_original: bool) {
-        let ents: Vec<Entity> = self.doc.entities.iter().filter(|e| self.sel.contains(&e.id)).cloned().collect();
-        if ents.is_empty() {
-            return;
+        if let Some(ids) = self.edit(|d, ids| edit::offset(d, ids, dist, keep_original)) {
+            self.sel = ids;
         }
-        self.checkpoint();
-        let mut ids = vec![];
-        for e in ents {
-            let mut out = vec![];
-            for c in &e.contours {
-                if c.closed {
-                    out.extend(sheetforge_core::geom::offset_outward(c, dist));
-                } else {
-                    out.extend(sheetforge_core::geom::offset(c, dist));
-                }
-            }
-            if !keep_original {
-                self.doc.remove_entities(&[e.id]);
-            }
-            if !out.is_empty() {
-                ids.push(self.doc.add_entity(e.layer, out, None));
-            }
-        }
-        self.sel = ids;
     }
 
     pub fn fillet_selection(&mut self, r: f64, chamfer: bool) {
-        if self.sel.is_empty() {
-            return;
+        if let Some((n, smaller)) = self.edit(|d, ids| edit::corners(d, ids, r, chamfer)) {
+            let note = if smaller > 0 { format!(" ({smaller} made smaller to fit short edges)") } else { String::new() };
+            self.status(format!("{} {n} corners{note}", if chamfer { "Chamfered" } else { "Rounded" }));
         }
-        self.checkpoint();
-        for id in self.sel.clone() {
-            if let Some(e) = self.doc.entity_mut(id) {
-                e.prim = None;
-                for c in &mut e.contours {
-                    *c = sheetforge_core::curves::fillet_corners(c, r, chamfer);
-                }
-            }
-        }
-        self.status(format!("{} corners", if chamfer { "Chamfered" } else { "Filleted" }));
     }
 
     pub fn simplify_selection(&mut self, tol: f64) {
-        if self.sel.is_empty() {
-            return;
+        if let Some((before, after)) = self.edit(|d, ids| Ok(edit::simplify(d, ids, tol))) {
+            self.status(format!("Simplified {before} → {after} vertices"));
         }
-        self.checkpoint();
-        let (mut before, mut after) = (0, 0);
-        for id in self.sel.clone() {
-            if let Some(e) = self.doc.entity_mut(id) {
-                e.prim = None;
-                for c in &mut e.contours {
-                    before += c.verts.len();
-                    *c = sheetforge_core::curves::simplify(c, tol);
-                    after += c.verts.len();
-                }
-            }
-        }
-        self.status(format!("Simplified {before} → {after} vertices"));
     }
 
     /// Import new files that appear in the inbox folder, then move them to Inbox/imported.
@@ -1553,7 +1312,7 @@ impl App {
         for e in rd.flatten() {
             let p = e.path();
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            if !p.is_file() || name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".part") {
+            if !p.is_file() || self.inbox_stuck.contains(&p) || name.starts_with('.') || name.ends_with(".tmp") || name.ends_with(".part") {
                 continue;
             }
             let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
@@ -1568,12 +1327,26 @@ impl App {
             sizes.insert(p, size);
         }
         self.inbox_seen = sizes;
-        for p in ready {
-            self.inbox_seen.remove(&p);
-            let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        for from in ready {
+            self.inbox_seen.remove(&from);
+            let name = from.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+            let part = |s: Option<&std::ffi::OsStr>| s.map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+            let (stem, ext) = (part(from.file_stem()), part(from.extension()));
+            // Out of the inbox first, then opened from where it'll stay (Recent files and a
+            // picture used as a reference go on pointing to it).
+            let to = |folder: &str| {
+                let _ = std::fs::create_dir_all(dir.join(folder));
+                sheetforge_core::util::free_name(&dir.join(folder), &stem, &ext)
+            };
+            let p = to("imported");
+            if let Err(e) = std::fs::rename(&from, &p) {
+                self.error(format!("Inbox: can't move {name}, so it wasn't imported: {e}"));
+                self.inbox_stuck.insert(from);
+                continue;
+            }
             let before = self.doc.entities.len();
             let is_project = p.extension().is_some_and(|e| e.eq_ignore_ascii_case("sfg") || e.eq_ignore_ascii_case("json"));
-            if is_project {
+            let ok = if is_project {
                 // A project in the inbox adds its shapes; it never replaces the drawing you're
                 // working on (or becomes the file Save writes to).
                 match sheetforge_core::util::read_text(&p).map_err(|e| e.to_string()).and_then(|t| Document::load_json(&t)) {
@@ -1586,20 +1359,26 @@ impl App {
                                 None => imp.layers.push((layer, e.contours.clone())),
                             }
                         }
-                        self.add_imported(imp, &name, true);
+                        self.add_imported(imp, &name, true) > 0
                     }
-                    Err(e) => self.error(format!("Inbox: {name}: {e}")),
+                    Err(e) => {
+                        self.error(format!("Inbox: {name}: {e}"));
+                        false
+                    }
                 }
             } else {
-                self.open_path(&p);
+                self.open_path_now(&p)
+            };
+            if ok {
+                let added = self.doc.entities.len().saturating_sub(before);
+                self.status(format!("Inbox: imported {name} ({added} shapes)"));
+                self.dialogs.log.push(format!("Inbox: imported {name}"));
+            } else {
+                // (What was wrong with it is in the status line already.)
+                let kept = to("failed");
+                let _ = std::fs::rename(&p, &kept);
+                self.dialogs.log.push(format!("Inbox: {name} couldn't be imported; it's kept as {}", kept.display()));
             }
-            let done = dir.join("imported");
-            let _ = std::fs::create_dir_all(&done);
-            let stamp = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let _ = std::fs::rename(&p, done.join(format!("{stamp}-{name}")));
-            let added = self.doc.entities.len().saturating_sub(before);
-            self.status(format!("Inbox: imported {name} ({added} shapes)"));
-            self.dialogs.log.push(format!("Inbox: imported {name}"));
         }
     }
 
@@ -1659,15 +1438,10 @@ impl App {
         if !typing && ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::N))) {
             self.guard(Pending::New);
         }
-        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::G))) {
-            match self.post_gcode() {
-                Ok(g) => {
-                    self.dialogs.gcode_text = g;
-                    self.dialogs.gcode_open = true;
-                    self.dialogs.gcode_external = false;
-                }
-                Err(e) => self.error(e),
-            }
+        if ctx.input_mut(|i| i.consume_shortcut(&cmd(Key::G)))
+            && let Err(e) = self.show_gcode()
+        {
+            self.error(e);
         }
         // Alt+1…5 switch ribbon tabs (works in every tab, Simulate included).
         for (k, r) in [(Key::Num1, Ribbon::Draw), (Key::Num2, Ribbon::Sketch), (Key::Num3, Ribbon::Modify), (Key::Num4, Ribbon::Cam), (Key::Num5, Ribbon::Simulate)] {
@@ -2092,15 +1866,10 @@ impl App {
                         self.set_tool(if self.tool == Tool::StartPoint { Tool::Select } else { Tool::StartPoint });
                         self.show_toolpath = true;
                     }
-                    if icons::big_button(ui, Icon::Gcode, "G-code", self.dialogs.gcode_open, "Show the G-code program (Ctrl+G)").clicked() {
-                        match self.post_gcode() {
-                            Ok(g) => {
-                                self.dialogs.gcode_text = g;
-                                self.dialogs.gcode_open = true;
-                                self.dialogs.gcode_external = false;
-                            }
-                            Err(e) => self.error(e),
-                        }
+                    if icons::big_button(ui, Icon::Gcode, "G-code", self.dialogs.gcode_open, "Show the G-code program (Ctrl+G)").clicked()
+                        && let Err(e) = self.show_gcode()
+                    {
+                        self.error(e);
                     }
                     group_sep(ui);
                     if icons::big_button(ui, Icon::Machine, "Machine", self.dialogs.machine_open, "Your table: size, Z/THC, post, probing").clicked() {
@@ -2368,7 +2137,7 @@ impl App {
                     sheetforge_core::util::fmt_duration(st.seconds)
                 )));
                 if !tp.warnings.is_empty() {
-                    ui.label(RichText::new(format!("⚠ {}", tp.warnings.len())).color(theme::WARN)).on_hover_text(tp.warnings.join("\n"));
+                    ui.label(RichText::new(format!("⚠ {}", tp.warnings.len())).color(theme::WARN)).on_hover_text(tp.warning_texts().join("\n"));
                 }
                 // Say what kind of change it is when there's only one kind.
                 let chip = {
@@ -2396,7 +2165,8 @@ impl App {
                 if age < 3.0 {
                     ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(3.05 - age.max(0.0)));
                 }
-                let col = if age < 3.0 { theme::TEXT } else { theme::TEXT_DIM };
+                // A problem keeps its colour until something else is said.
+                let col = if msg.starts_with('⚠') { theme::WARN } else if age < 3.0 { theme::TEXT } else { theme::TEXT_DIM };
                 ui.add(egui::Label::new(RichText::new(msg).color(col)).truncate()).on_hover_text(msg);
             });
         });
@@ -2746,7 +2516,7 @@ impl App {
             grid_size: Some(self.grid_size),
             show_rapids: Some(self.show_rapids),
             show_order: self.show_order,
-            last_op: self.main_cut_op(),
+            last_op: self.doc.main_cut_op().cloned(),
             sheet_material: Some(self.doc.sheet.material.clone()),
             sheet_thickness: Some(self.doc.sheet.thickness),
             twin: Some(self.machine().twin),
@@ -2756,10 +2526,109 @@ impl App {
     }
 }
 
+impl App {
+    /// Keep a copy of unsaved work, at most once a minute.
+    fn autosave_tick(&mut self, ctx: &egui::Context) {
+        let Some(slot) = &self.autosave else { return };
+        if self.autosaved_doc.as_ref() == Some(&self.doc) {
+            return;
+        }
+        if !self.dirty() || self.doc.entities.is_empty() {
+            // Saved by the user, or nothing there: an old copy would only be offered by mistake.
+            if self.autosaved_doc.take().is_some() {
+                slot.clear();
+            }
+            return;
+        }
+        let left = 60.0 - (self.time - self.last_autosave);
+        if left > 0.0 {
+            // Nothing redraws while the app sits idle, so book the frame this needs.
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left + 0.1));
+            return;
+        }
+        self.last_autosave = self.time;
+        match slot.write(&self.doc) {
+            Ok(()) => self.autosaved_doc = Some(self.doc.clone()),
+            Err(e) => self.dialogs.log.push(format!("Couldn't autosave: {e}")),
+        }
+    }
+
+    /// Save the machines and the cut chart if they were changed.
+    fn save_library(&mut self) {
+        let (machines, tools) = (self.lib.machines != self.lib_saved.0, self.lib.tools != self.lib_saved.1);
+        let r = (if machines { self.lib.save_machines() } else { Ok(()) }).and_then(|_| if tools { self.lib.save_tools() } else { Ok(()) });
+        if let Err(e) = r {
+            self.error(format!("Couldn't save your machines and cut chart: {e}"));
+        }
+        if machines || tools {
+            // (Also when it failed: said once, not every second.)
+            self.lib_saved = (self.lib.machines.clone(), self.lib.tools.clone());
+        }
+    }
+
+    /// Changes to the machines and the cut chart save themselves, once the user has let go of
+    /// the value (or left the text box) they're changing.
+    fn library_tick(&mut self, ctx: &egui::Context) {
+        if (self.lib.machines != self.lib_saved.0 || self.lib.tools != self.lib_saved.1) && !ctx.input(|i| i.pointer.any_down()) && !ctx.egui_wants_keyboard_input() {
+            self.save_library();
+        }
+    }
+
+    /// "Recover unsaved work?"
+    fn recover_window(&mut self, ctx: &egui::Context) {
+        if self.recover.is_empty() {
+            return;
+        }
+        // (which one, get it back or throw it away)
+        let mut choice: Option<(usize, bool)> = None;
+        egui::Window::new("Recover unsaved work?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(ctx, |ui| {
+            ui.label("SheetForge didn't close cleanly. This work wasn't saved:");
+            for (i, l) in self.recover.iter().enumerate() {
+                ui.horizontal(|ui| {
+                    let n = l.doc.entities.len();
+                    ui.label(format!("{n} shape{}, {}", if n == 1 { "" } else { "s" }, l.age()));
+                    if ui.button(RichText::new("Recover it").strong()).clicked() {
+                        choice = Some((i, true));
+                    }
+                    if ui.button("Discard").clicked() {
+                        choice = Some((i, false));
+                    }
+                });
+            }
+            if self.recover.len() > 1 {
+                ui.label(RichText::new("After you recover one, the rest are offered again next time.").small().color(theme::TEXT_DIM));
+            }
+        });
+        let Some((i, wanted)) = choice else { return };
+        let l = self.recover.remove(i);
+        if !wanted {
+            l.delete();
+            return;
+        }
+        self.replace_doc(l.doc.clone(), None, false);
+        // In this window's own file first; only then is the old one let go.
+        if self.autosave.as_ref().is_some_and(|s| s.write(&self.doc).is_ok()) {
+            self.autosaved_doc = Some(self.doc.clone());
+            l.delete();
+        }
+        self.recover.clear();
+        self.zoom_extents();
+        self.status("Recovered unsaved work: save it with Ctrl+S".into());
+    }
+}
+
 impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         let st = self.settings();
         eframe::set_value(storage, "settings", &st);
+        if crate::files::WEB {
+            eframe::set_value(storage, "library", &self.lib);
+            // (Not while older work is still being offered back: this would replace it.)
+            if self.recover.is_empty() {
+                let unsaved = self.dirty() && !self.doc.entities.is_empty();
+                storage.set_string("unsaved", if unsaved { crate::autosave::to_text(&self.doc) } else { String::new() });
+            }
+        }
         self.saved_settings = Some(st);
     }
 
@@ -2771,35 +2640,22 @@ impl eframe::App for App {
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.save_library();
+        let Some(slot) = self.autosave.take() else { return };
         if self.dirty() && !self.allow_close && !self.doc.entities.is_empty() {
             // Closed without being asked (logout, kill from the taskbar): keep the work for
             // "Recover unsaved work?" next time.
-            let _ = std::fs::create_dir_all(config_dir());
-            let _ = sheetforge_core::util::write_atomic(&autosave_path(), self.doc.save_json().as_bytes());
+            let _ = slot.write(&self.doc);
         } else {
             // Clean exit: no recovery needed next time.
-            let _ = std::fs::remove_file(autosave_path());
+            slot.close();
         }
     }
 
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.time = ctx.input(|i| i.time);
-        // Autosave every 60 s when the drawing changed.
-        if self.time - self.last_autosave > 60.0 {
-            self.last_autosave = self.time;
-            if self.autosaved_doc.as_ref() != Some(&self.doc) && !self.doc.entities.is_empty() && self.recover.is_none() {
-                let dir = config_dir();
-                let _ = std::fs::create_dir_all(&dir);
-                if std::fs::write(autosave_path(), self.doc.save_json()).is_ok() {
-                    self.autosaved_doc = Some(self.doc.clone());
-                }
-            }
-        }
-        // Nothing redraws while the app sits idle, so book the frame the next autosave needs.
-        if self.dirty() && !self.doc.entities.is_empty() && self.autosaved_doc.as_ref() != Some(&self.doc) {
-            let left = (60.0 - (self.time - self.last_autosave)).clamp(0.0, 60.0);
-            ctx.request_repaint_after(std::time::Duration::from_secs_f64(left + 0.1));
-        }
+        self.autosave_tick(ctx);
+        self.library_tick(ctx);
         // The same for the settings: eframe saves them on the first frame 30 s after the last time.
         if self.saved_settings.as_ref() != Some(&self.settings()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(30_500));
@@ -2871,7 +2727,9 @@ impl eframe::App for App {
         let narrow = self.narrow(&ctx);
         self.small_screen = narrow;
         // Small screen (phone, small tablet): start with the side panels folded away.
-        if !self.layout_checked {
+        // (A browser's first frames can come before the page has its real size.)
+        let real = ctx.content_rect().height() > 200.0;
+        if !self.layout_checked && real {
             self.layout_checked = true;
             if self.narrow(&ctx) {
                 self.show_left = false;
@@ -2954,6 +2812,18 @@ impl eframe::App for App {
             }
             if let Some(g) = &self.gcode_preview {
                 crate::panels::draw_gcode_preview(&self.view, ui.painter(), g);
+                let mut close = false;
+                egui::Area::new(egui::Id::unique("nc_preview")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -46.0]).show(&ctx, |ui| {
+                    egui::Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label("Showing an opened G-code file (purple). It isn't part of the drawing.");
+                            close = ui.button("Stop showing it").clicked();
+                        });
+                    });
+                });
+                if close {
+                    self.gcode_preview = None;
+                }
             }
             if narrow && (self.show_left || self.show_right) {
                 let r = ui.max_rect();
@@ -2961,34 +2831,7 @@ impl eframe::App for App {
             }
         });
         crate::dialogs::show(self, &ctx);
-        if self.recover.is_some() {
-            let mut choice: Option<bool> = None;
-            egui::Window::new("Recover unsaved work?").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0]).show(&ctx, |ui| {
-                let n = self.recover.as_ref().map(|d| d.entities.len()).unwrap_or(0);
-                ui.label(format!("SheetForge didn't close cleanly last time. An autosave with {n} shapes was found."));
-                ui.horizontal(|ui| {
-                    if ui.button(RichText::new("Recover it").strong()).clicked() {
-                        choice = Some(true);
-                    }
-                    if ui.button("Discard").clicked() {
-                        choice = Some(false);
-                    }
-                });
-            });
-            match choice {
-                Some(true) => {
-                    let d = self.recover.take().unwrap();
-                    self.replace_doc(d, None, false);
-                    self.zoom_extents();
-                    self.status("Recovered autosaved work — save it with Ctrl+S".into());
-                }
-                Some(false) => {
-                    self.recover = None;
-                    let _ = std::fs::remove_file(autosave_path());
-                }
-                None => {}
-            }
-        }
+        self.recover_window(&ctx);
     }
 }
 
@@ -2996,7 +2839,7 @@ impl eframe::App for App {
 /// hidden), the sheet (thickness, size, count, units) and the machine.
 #[derive(Clone, PartialEq)]
 struct TpSource {
-    entities: Vec<Entity>,
+    entities: Vec<Shared<Entity>>,
     operations: Vec<Operation>,
     layers: Vec<sheetforge_core::doc::Layer>,
     sheet: sheetforge_core::doc::Sheet,

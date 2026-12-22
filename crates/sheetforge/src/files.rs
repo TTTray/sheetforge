@@ -109,12 +109,15 @@ pub fn save_path(title: Option<&str>, filters: Filters, default_name: &str) -> O
     }
 }
 
-/// Write a file. In the browser this downloads it (to the phone's Downloads, or wherever the
+/// Write a file, all of it or nothing: a full disk or a crash can't leave half a program or half
+/// a project where the good one was. In the browser this downloads it (to the phone's Downloads, or wherever the
 /// browser saves files).
 pub fn write(path: &Path, bytes: impl AsRef<[u8]>) -> Result<(), String> {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::fs::write(path, bytes).map_err(|e| e.to_string())
+        // A link the user keeps (to a synced folder, say) stays one: write the file it points to.
+        let real = std::fs::canonicalize(path);
+        sheetforge_core::util::write_atomic(real.as_deref().unwrap_or(path), bytes.as_ref()).map_err(|e| e.to_string())
     }
     #[cfg(target_arch = "wasm32")]
     {

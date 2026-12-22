@@ -183,7 +183,7 @@ Try asking:
 
 | Path | What's there |
 |---|---|
-| `crates/sheetforge-core` | Geometry, import/export, tracing, sketch solver, CAM, nesting, posts, the command API (no UI) |
+| `crates/sheetforge-core` | Geometry, import/export, tracing, sketch solver, CAM, nesting, posts, the command API (no UI). `api/` is one table of commands with their parameters; `library.rs` holds machines, posts, cut chart, parts and remnants; `edit.rs` the edits; `job.rs` turns a drawing into programs and simulates them. The app and the MCP server both go through these |
 | `crates/sheetforge` | The egui desktop app |
 | `crates/sheetforge-mcp` | The MCP server |
 | `crates/machine-model` | The 3D table's file format, and the tool that makes it from the SolidCraft design |

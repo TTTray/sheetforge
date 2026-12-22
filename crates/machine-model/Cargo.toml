@@ -9,3 +9,6 @@ publish = false
 [dependencies]
 serde_json.workspace = true
 miniz_oxide = "0.8"
+
+[lints]
+workspace = true

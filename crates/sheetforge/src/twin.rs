@@ -10,7 +10,8 @@ use crate::gl3d::{Frame, Lines, Renderer, Solid, Width};
 use crate::{table_model, theme};
 use egui::{Color32, Pos2, Rect, RichText, Shape, Stroke, pos2, vec2};
 use sheetforge_core::library::{FrameStyle, Machine, TableModel, TorchHolder, TorchModel, TwinConfig};
-use sheetforge_core::sim::{self, Pose, StepKind, Track, TwinParams, V3, v3};
+use sheetforge_core::job::{self, Setup};
+use sheetforge_core::sim::{Pose, StepKind, Track, V3, v3};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ViewPreset {
@@ -585,13 +586,14 @@ impl App {
         // Cheap check first (a few µs): the drawing, the machine, its post and the sheet shown.
         // Posting and simulating only happen when one of them changed, never every frame.
         let m = self.machine();
-        let post = self.post_for(&m).cloned();
+        let post = self.lib.post_of(&m).ok().cloned();
         let key_same = self.twin.built_from.as_ref().is_some_and(|(d, mm, pp, k)| *d == self.doc && *mm == m && *pp == post && *k == self.twin.sheet_index);
         if key_same && (self.twin.track.is_some() || self.twin.error.is_some()) {
             return;
         }
         self.twin.built_from = Some((self.doc.clone(), m.clone(), post, self.twin.sheet_index));
-        let progs = match self.post_sheets() {
+        let made = self.programs(false).and_then(|p| Ok((p, Setup::of(&self.doc, &self.lib)?)));
+        let (progs, setup) = match made {
             Ok(p) => p,
             Err(e) => {
                 self.twin.track = None;
@@ -603,19 +605,18 @@ impl App {
             }
         };
         self.twin.error = None;
-        let k = self.twin.sheet_index.min(progs.len().saturating_sub(1));
-        let Some((_, g)) = progs.get(k) else { return };
-        if *g == self.twin.source && self.twin.track.is_some() {
+        let k = self.twin.sheet_index;
+        // An empty sheet has no program: show the last one that does.
+        let Some(prog) = progs.iter().find(|p| p.sheet == k).or(progs.last()) else { return };
+        if prog.gcode == self.twin.source && self.twin.track.is_some() {
             return;
         }
-        // (No powered Z: the torch is set by hand at cutting height, ~1.5 mm.)
-        let p = TwinParams { rapid_xy: m.rapid.max(100.0), rapid_z: (m.rapid * 0.25).max(600.0), float_travel: m.switch_offset.max(0.0), start_height: if m.has_z { m.safe_z.max(25.4) } else { 1.5 } };
-        let tr = sim::simulate(g, &p);
+        let tr = job::simulate(&self.doc, prog, setup);
         self.twin.planned = tr.burnt(tr.total);
         self.twin.rapids = tr.steps.iter().filter(|s| s.kind == StepKind::Rapid && s.a.xy().dist(s.b.xy()) > 1.0).map(|s| (s.a.xy(), s.b.xy())).collect();
         self.twin.t = self.twin.t.min(tr.total);
         self.twin.track = Some(tr);
-        self.twin.source = g.clone();
+        self.twin.source = prog.gcode.clone();
     }
 
     pub fn twin_set_view(&mut self, v: ViewPreset) {

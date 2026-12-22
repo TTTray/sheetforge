@@ -15,6 +15,11 @@ pub fn export_dxf(doc: &Document, units: Units) -> Result<Vec<u8>, String> {
     for l in &doc.layers {
         let mut layer = dxf::tables::Layer { name: l.name.clone(), ..Default::default() };
         layer.color = dxf::Color::from_index(aci_for(l.color));
+        // (A new drawing has a layer "0" already, and two layers can share a name here.)
+        if let Some(k) = d.layers_mut().find(|k| k.name == layer.name) {
+            k.color = layer.color;
+            continue;
+        }
         d.add_layer(layer);
     }
     for e in &doc.entities {

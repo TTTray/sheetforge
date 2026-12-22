@@ -793,13 +793,12 @@ impl Sketch {
         };
         let old_pts = self.curves[ci].points();
         let full = matches!(self.curves[ci], Curve::Circle { .. }) && cuts.len() < 2 || !matches!(self.curves[ci], Curve::Circle { .. }) && lo <= eps && hi >= 1.0 - eps;
-        let msg;
-        if full {
+        let msg = if full {
             if matches!(self.curves[ci], Curve::Circle { .. }) && cuts.len() == 1 {
                 return Err("a circle needs two crossings to trim a piece out".into());
             }
             self.remove_curve(ci);
-            msg = "Removed the curve (nothing crosses it there)".to_string();
+            "Removed the curve (nothing crosses it there)".to_string()
         } else {
             // Where each tangency on this curve touches, while the curve is still whole.
             let touches: Vec<(Constraint, Option<V2>)> = self.constraints.iter().filter(|k| matches!(k, Constraint::Tangent(x, y) if *x == ci || *y == ci)).map(|&k| (k, self.touch_point(k))).collect();
@@ -868,8 +867,8 @@ impl Sketch {
             }
             self.restate_angles(angles);
             self.keep_tangents(ci, piece2, &touches);
-            msg = "Trimmed".to_string();
-        }
+            "Trimmed".to_string()
+        };
         // Ends that nothing uses any more go away.
         // A point only tied onto a curve goes with it; one that is dimensioned, or marks a
         // midpoint and the like, stays.

@@ -3,6 +3,7 @@
 
 use crate::doc::{Document, Id};
 use crate::geom::{BBox, Contour, Seg, V2, offset_outward, point_in_poly};
+use crate::region::{self, BoxIndex};
 use serde::{Deserialize, Serialize};
 
 /// Cut parameters for one process (amperage, consumables, material thickness). Lengths in mm,
@@ -11,6 +12,15 @@ use serde::{Deserialize, Serialize};
 #[serde(default)]
 pub struct Tool {
     pub name: String,
+    /// What the row is for: the plasma cutter, the metal and its thickness (mm). Blank or 0 =
+    /// not said, and then the job check doesn't compare it with the sheet.
+    // (Blank when a file doesn't have them, not the default row's: see `fill_from_name`.)
+    #[serde(default)]
+    pub cutter: String,
+    #[serde(default)]
+    pub material: String,
+    #[serde(default)]
+    pub thickness: f64,
     pub amps: f64,
     pub kerf: f64,
     pub feed: f64,
@@ -59,6 +69,7 @@ pub fn sanitize_operation(op: &mut Operation) {
     let fin = |x: f64, lo: f64, hi: f64, default: f64| if x.is_finite() { x.clamp(lo, hi) } else { default };
     let t = &mut op.tool;
     let d = Tool::default();
+    t.thickness = fin(t.thickness, 0.0, 500.0, 0.0);
     t.kerf = fin(t.kerf, 0.0, 25.0, d.kerf);
     t.feed = if t.feed.is_finite() && t.feed > 0.0 { t.feed.min(100_000.0) } else { d.feed };
     t.plunge_rate = if t.plunge_rate.is_finite() && t.plunge_rate > 0.0 { t.plunge_rate.min(100_000.0) } else { d.plunge_rate };
@@ -79,10 +90,8 @@ pub fn sanitize_operation(op: &mut Operation) {
     op.corner_lock_angle = fin(op.corner_lock_angle, 1.0, 179.0, 30.0);
     op.corner_lock_dist = fin(op.corner_lock_dist, 0.0, 100.0, 6.35);
     op.corner_lock_radius = fin(op.corner_lock_radius, 0.0, 1000.0, 6.35);
-    op.hole.feed_pct = fin(op.hole.feed_pct, 5.0, 100.0, 60.0);
-    op.hole.mark_delay = fin(op.hole.mark_delay, 0.0, 5.0, 0.1);
-    op.hole.mark_height = fin(op.hole.mark_height, 0.0, 100.0, 0.0);
-    op.hole.max_size = fin(op.hole.max_size, 0.0, 100_000.0, 1.5 * 25.4);
+    op.mark.delay = fin(op.mark.delay, 0.0, 5.0, 0.1);
+    op.mark.height = fin(op.mark.height, 0.0, 100.0, 0.0);
     for r in &mut op.hole_rules {
         r.feed_pct = fin(r.feed_pct, 5.0, 100.0, 60.0);
         r.limit = fin(r.limit, 0.0, 100_000.0, 0.0);
@@ -108,33 +117,22 @@ impl Lead {
     }
 }
 
+/// How drill marks are fired (for every hole group that marks).
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub struct HoleOpts {
-    pub enabled: bool,
-    /// Holes whose largest dimension is at or below this are "small" (mm).
-    pub max_size: f64,
-    /// Feed for small holes as a percentage of the tool feed.
-    pub feed_pct: f64,
-    /// Turn THC off for small holes (the slowdown would make it dive).
-    pub thc_off: bool,
-    /// Pierce in the centre of small round holes with a straight lead.
-    pub center_pierce: bool,
-    /// Holes at or below this size get `tiny_action` instead of a cut (0 = off).
-    #[serde(default)]
-    pub tiny_size: f64,
-    #[serde(default)]
-    pub tiny_action: TinyHole,
-    /// Torch-on time for a spot mark, seconds.
-    #[serde(default = "default_mark_delay")]
-    pub mark_delay: f64,
-    /// Torch height for a spot mark, mm (0 = the tool's pierce height). Closer makes a
-    /// smaller, sharper dimple.
-    #[serde(default)]
-    pub mark_height: f64,
+#[serde(default)]
+pub struct MarkOpts {
+    /// Torch-on time, seconds.
+    #[serde(rename = "mark_delay")]
+    pub delay: f64,
+    /// Torch height, mm (0 = the tool's pierce height). Closer makes a smaller, sharper dimple.
+    #[serde(rename = "mark_height")]
+    pub height: f64,
 }
 
-fn default_mark_delay() -> f64 {
-    0.1
+impl Default for MarkOpts {
+    fn default() -> Self {
+        MarkOpts { delay: 0.1, height: 0.0 }
+    }
 }
 
 /// How a size group of holes is cut.
@@ -248,22 +246,6 @@ pub fn default_hole_rules() -> Vec<HoleRule> {
     ]
 }
 
-/// What to do with holes too small to cut cleanly (smaller than ~the material thickness).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum TinyHole {
-    #[default]
-    Cut,
-    /// Fire briefly at the centre: a drill mark.
-    Mark,
-    Skip,
-}
-
-impl Default for HoleOpts {
-    fn default() -> Self {
-        HoleOpts { enabled: true, max_size: 1.5 * 25.4, feed_pct: 60.0, thc_off: true, center_pierce: true, tiny_size: 0.0, tiny_action: TinyHole::Cut, mark_delay: 0.1, mark_height: 0.0 }
-    }
-}
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum StartMode {
     /// Corner if the shape has a sharp one, otherwise nearest to the previous cut.
@@ -287,8 +269,10 @@ pub struct Operation {
     pub lead_out: Lead,
     /// Overcut past the start point on closed loops (mm).
     pub overcut: f64,
-    pub hole: HoleOpts,
-    /// Size groups for holes, checked smallest first. Replaces `hole` when present.
+    /// Called "hole" in project files, from when it held more.
+    #[serde(rename = "hole", default)]
+    pub mark: MarkOpts,
+    /// Size groups for holes, checked smallest first. None = every hole is cut like any other.
     #[serde(default = "default_hole_rules")]
     pub hole_rules: Vec<HoleRule>,
     pub start: StartMode,
@@ -307,11 +291,11 @@ pub struct Operation {
     /// is cut as pieces that start in the existing kerf.
     #[serde(default)]
     pub common_line: bool,
-    /// Corner lock: turn torch height control off through sharp corners and tight arcs (the
-    /// machine slows there, arc voltage rises and the torch would dive), back on after.
     /// Micro-joints only on parts smaller than this (largest side, mm). 0 = every part.
     #[serde(default)]
     pub tab_max_size: f64,
+    /// Corner lock: turn torch height control off through sharp corners and tight arcs (the
+    /// machine slows there, arc voltage rises and the torch would dive), back on after.
     #[serde(default)]
     pub corner_lock: bool,
     /// Corners turning more than this (degrees) count as sharp.
@@ -360,7 +344,7 @@ impl Default for Operation {
             lead_in: Lead::arc(0.15 * 25.4),
             lead_out: Lead { kind: LeadKind::Line, length: 0.06 * 25.4, angle: 90.0 },
             overcut: 0.03 * 25.4,
-            hole: HoleOpts::default(),
+            mark: MarkOpts::default(),
             hole_rules: default_hole_rules(),
             start: StartMode::Auto,
             reverse: false,
@@ -458,6 +442,14 @@ pub struct Cut {
 }
 
 impl Cut {
+    /// Seconds the torch stands still at the start: touch-off, then the pierce (or the mark).
+    /// A cut carrying on after a tab pierces again in full; a common-line piece starts in the
+    /// slot already cut, so it needs neither.
+    pub fn wait(&self, op: &Operation, touch_off: f64) -> f64 {
+        let burn = if self.mark { op.mark.delay } else if self.edge_start { 0.0 } else { op.tool.pierce_delay };
+        burn + if op.tool.ihs && !self.edge_start { touch_off } else { 0.0 }
+    }
+
     pub fn segs(&self) -> Vec<Seg> {
         let mut out = Vec::with_capacity(self.moves.len());
         let mut p = self.pierce;
@@ -475,10 +467,17 @@ impl Cut {
     }
 }
 
+/// Something about the paths that needs a look, and the shapes it's about.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Warning {
+    pub msg: String,
+    pub ids: Vec<Id>,
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Toolpath {
     pub cuts: Vec<Cut>,
-    pub warnings: Vec<String>,
+    pub warnings: Vec<Warning>,
     /// Cuts that were changed from a normal cut so the detail survives (or was dropped).
     #[serde(default)]
     pub adjusted: Vec<Adjustment>,
@@ -520,6 +519,9 @@ pub enum AdjustKind {
     Skipped,
     /// A gap whose mouth is narrower than the kerf: its inside is cut, the mouth stays joined.
     NarrowGap,
+    /// An opening that pinches narrower than the kerf: cut as separate openings, the neck between
+    /// them stays metal.
+    NarrowNeck,
     /// A round hole cut smaller on purpose (pilot), per its size group.
     Undersize,
 }
@@ -532,6 +534,7 @@ impl AdjustKind {
             AdjustKind::Marked => "drill mark only".into(),
             AdjustKind::Skipped => "skipped".into(),
             AdjustKind::NarrowGap => "gap narrower than the kerf at its mouth: inside cut, mouth left joined".into(),
+            AdjustKind::NarrowNeck => "opening pinches narrower than the kerf: cut in separate parts, the neck stays joined".into(),
             AdjustKind::Undersize => "cut undersize (pilot hole: drill or ream to size)".into(),
         }
     }
@@ -560,17 +563,26 @@ pub struct Stats {
 }
 
 impl Toolpath {
-    /// Which sheet a cut belongs to (by its shape's centre).
-    pub fn sheet_of(doc: &Document, c: &Cut) -> usize {
-        let centre = doc.entity(c.entity).map(|e| e.bbox().center()).unwrap_or(c.pierce);
-        doc.nearest_sheet(centre)
+    fn warn(&mut self, msg: String, mut ids: Vec<Id>) {
+        let mut seen = std::collections::HashSet::new();
+        ids.retain(|i| seen.insert(*i));
+        self.warnings.push(Warning { msg, ids });
+    }
+    pub fn warning_texts(&self) -> Vec<&str> {
+        self.warnings.iter().map(|w| w.msg.as_str()).collect()
+    }
+
+    /// Which sheet each shape belongs to (by its centre).
+    fn sheets(doc: &Document) -> std::collections::HashMap<Id, usize> {
+        doc.entities.iter().map(|e| (e.id, doc.nearest_sheet(e.bbox().center()))).collect()
     }
 
     /// Keep all cuts of one sheet together (sheet 1 first), without changing the order within a
     /// sheet. Tab restarts stay with their part because they're the same shape.
     pub fn group_by_sheet(&mut self, doc: &Document) {
         if doc.sheet_count > 1 {
-            self.cuts.sort_by_key(|c| Toolpath::sheet_of(doc, c));
+            let sheets = Toolpath::sheets(doc);
+            self.cuts.sort_by_key(|c| sheets.get(&c.entity).copied().unwrap_or_else(|| doc.nearest_sheet(c.pierce)));
         }
     }
 
@@ -578,11 +590,12 @@ impl Toolpath {
     pub fn split_sheets(&self, doc: &Document) -> Vec<Toolpath> {
         let n = doc.sheet_count.max(1);
         let mut out: Vec<Toolpath> = (0..n).map(|_| Toolpath { warnings: self.warnings.clone(), groups: self.groups.clone(), notes: self.notes.clone(), ..Default::default() }).collect();
+        let sheets = Toolpath::sheets(doc);
         for c in &self.cuts {
-            let k = Toolpath::sheet_of(doc, c);
+            let k = sheets.get(&c.entity).copied().unwrap_or_else(|| doc.nearest_sheet(c.pierce));
             let d = -doc.sheet_origin(k);
             let mut c = c.clone();
-            c.pierce = c.pierce + d;
+            c.pierce += d;
             for m in &mut c.moves {
                 *m = match *m {
                     Move::Line { to } => Move::Line { to: to + d },
@@ -595,7 +608,7 @@ impl Toolpath {
             let k = doc.nearest_sheet(a.at);
             let d = -doc.sheet_origin(k);
             let mut a = a.clone();
-            a.at = a.at + d;
+            a.at += d;
             a.bbox = BBox { min: a.bbox.min + d, max: a.bbox.max + d };
             out[k].adjusted.push(a);
         }
@@ -612,13 +625,8 @@ impl Toolpath {
             let l = c.length();
             s.cut_length += l;
             s.seconds += l / c.feed.max(1.0) * 60.0;
-            // Tab restarts pierce again in full (touch-off, pierce delay), so they count too.
             if let Some(op) = doc.operations.get(c.op) {
-                s.seconds += if c.mark { op.hole.mark_delay } else if c.edge_start { 0.0 } else { op.tool.pierce_delay } + op.tool.end_delay;
-                // A common-line piece starts in an existing kerf: no touch-off there.
-                if op.tool.ihs && !c.edge_start {
-                    s.seconds += ihs_seconds;
-                }
+                s.seconds += c.wait(op, ihs_seconds) + op.tool.end_delay;
             }
             s.pierces += 1;
             pos = c.end();
@@ -628,6 +636,8 @@ impl Toolpath {
 }
 
 struct Item {
+    /// Its place in the list (a pilot or pocket made from a shape keeps the shape's).
+    at: usize,
     entity: Id,
     contour: Contour,
     poly: Vec<V2>,
@@ -1001,55 +1011,51 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
             if area < 1e-6 {
                 // A figure-8 / bow-tie loop has no area: say so instead of dropping it silently.
                 if bbox.w() > 0.1 && bbox.h() > 0.1 {
-                    tp.warnings.push(format!("A shape near {} crosses itself (figure 8) and wasn't cut: redraw it or use Modify ▸ Combine ▸ Union", at_text(doc.units, bbox.center())));
+                    tp.warn(format!("A shape near {} crosses itself (figure 8) and wasn't cut: redraw it or use Modify ▸ Combine ▸ Weld overlaps", at_text(doc.units, bbox.center())), vec![e.id]);
                 }
                 continue;
             }
             if self_crosses(&poly) {
-                tp.warnings.push(format!("A shape near {} crosses itself: only part of it may be cut correctly. Redraw it or use Modify ▸ Combine ▸ Union to clean it up", at_text(doc.units, bbox.center())));
+                tp.warn(format!("A shape near {} crosses itself: only part of it may be cut correctly. Redraw it or use Modify ▸ Combine ▸ Weld overlaps to clean it up", at_text(doc.units, bbox.center())), vec![e.id]);
             }
             let hint = e.start_hints.iter().map(|h| (*h, c.distance(*h))).filter(|(_, d)| *d < 6.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0);
-            items.push(Item { entity: e.id, contour: c, poly, bbox, area, parent: None, depth: 0, children: vec![], hint, lead: e.lead_in });
+            items.push(Item { at: 0, entity: e.id, contour: c, poly, bbox, area, parent: None, depth: 0, children: vec![], hint, lead: e.lead_in });
         }
     }
 
     // The same outline twice (common in downloaded DXFs) would be cut twice, once as a hole:
     // keep one and say so.
-    let mut dupes = 0;
-    let mut keep: Vec<Item> = Vec::with_capacity(items.len());
-    for it in items {
-        let same = keep.iter().any(|k| {
-            k.bbox.min.near(it.bbox.min, 0.05)
-                && k.bbox.max.near(it.bbox.max, 0.05)
-                && (k.area - it.area).abs() <= 0.002 * k.area.max(1e-9)
-                && it.poly.iter().step_by((it.poly.len() / 16).max(1)).all(|p| k.contour.distance(*p) < 0.05)
-        });
-        if same {
-            dupes += 1;
-        } else {
-            keep.push(it);
+    let mut copies: Vec<Id> = vec![];
+    let copy_of = region::duplicates(&items.iter().map(|i| &i.contour).collect::<Vec<_>>());
+    let mut k = 0;
+    items.retain(|it| {
+        k += 1;
+        copy_of[k - 1].is_none() || {
+            copies.push(it.entity);
+            false
         }
-    }
-    let mut items = keep;
-    if dupes > 0 {
-        tp.warnings.push(format!("{dupes} outline(s) sat exactly on top of another and were cut once. Modify ▸ Combine ▸ Remove duplicates removes the extra copies."));
+    });
+    let copy_of = region::duplicates(&opens.iter().map(|o| &o.1).collect::<Vec<_>>());
+    let mut k = 0;
+    opens.retain(|o| {
+        k += 1;
+        copy_of[k - 1].is_none() || {
+            copies.push(o.0);
+            false
+        }
+    });
+    if !copies.is_empty() {
+        tp.warn(format!("{} path(s) sat exactly on top of another and are cut once. Modify ▸ Combine ▸ Remove duplicates removes the extra copies.", copies.len()), copies);
     }
 
-    // Containment tree: sort by area descending, then each contour's parent is the smallest
-    // earlier contour that contains it.
+    // What's inside what. Largest first, so parts come before what's in them.
     items.sort_by(|a, b| b.area.total_cmp(&a.area));
+    let nest = region::nesting(&items.iter().map(|i| &i.contour).collect::<Vec<_>>());
     for i in 0..items.len() {
-        let probe = items[i].contour.seg(0).at(0.5);
-        let mut parent: Option<usize> = None;
-        for j in (0..i).rev() {
-            if items[j].bbox.contains_box(&items[i].bbox) && point_in_poly(&items[j].poly, probe) {
-                parent = Some(j);
-                break;
-            }
-        }
-        items[i].parent = parent;
-        items[i].depth = parent.map(|p| items[p].depth + 1).unwrap_or(0);
-        if let Some(p) = parent {
+        items[i].at = i;
+        items[i].parent = nest.parent[i];
+        items[i].depth = nest.depth[i];
+        if let Some(p) = nest.parent[i] {
             items[p].children.push(i);
         }
     }
@@ -1076,20 +1082,21 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
             }
         }
         if !around_loops.is_empty() {
-            let mut late = 0;
+            let mut late = vec![];
+            let ix = BoxIndex::new(around_loops.iter().map(|x| x.2).collect());
             for it in items.iter_mut() {
                 let probe = it.contour.seg(0).at(0.5);
-                let around: Vec<usize> = around_loops.iter().filter(|(_, poly, bb, a)| *a > it.area && bb.contains_box(&it.bbox) && point_in_poly(poly, probe)).map(|x| x.0).collect();
+                let around: Vec<usize> = ix.at(probe).into_iter().map(|k| &around_loops[k]).filter(|(_, poly, bb, a)| *a > it.area && bb.contains_box(&it.bbox) && point_in_poly(poly, probe)).map(|x| x.0).collect();
                 it.depth += around.len();
                 if around.len() % 2 == 1 && around.iter().any(|&oj| oj < oi) {
-                    late += 1;
+                    late.push(it.entity);
                 }
             }
-            if late > 0 {
-                tp.warnings.push(format!(
-                    "{late} hole(s) in operation \"{}\" are in parts an earlier operation cuts free first: move \"{}\" above it in the Operations list so the holes are cut while the part is still held.",
-                    op.name, op.name
-                ));
+            if !late.is_empty() {
+                tp.warn(format!(
+                    "{} hole(s) in operation \"{}\" are in parts an earlier operation cuts free first: move \"{}\" above it in the Operations list so the holes are cut while the part is still held.",
+                    late.len(), op.name, op.name
+                ), late);
             }
         }
     }
@@ -1097,26 +1104,27 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
     // Separate parts that overlap would both be cut, each through the other.
     {
         let roots: Vec<usize> = (0..items.len()).filter(|&i| items[i].parent.is_none()).collect();
+        let ix = BoxIndex::new(roots.iter().map(|&i| items[i].bbox).collect());
         let mut overlaps = 0;
+        let mut which = vec![];
         for (k, &i) in roots.iter().enumerate() {
-            for &j in &roots[k + 1..] {
-                if !items[i].bbox.intersects(&items[j].bbox) {
-                    continue;
-                }
+            for j in ix.touching(&items[i].bbox).into_iter().filter(|&n| n > k).map(|n| roots[n]) {
                 let step = |n: usize| (n / 64).max(1);
                 let hit = items[j].poly.iter().step_by(step(items[j].poly.len())).any(|p| point_in_poly(&items[i].poly, *p))
                     || items[i].poly.iter().step_by(step(items[i].poly.len())).any(|p| point_in_poly(&items[j].poly, *p));
                 if hit {
                     overlaps += 1;
+                    which.extend([items[i].entity, items[j].entity]);
                 }
             }
         }
         if overlaps > 0 {
-            tp.warnings.push(format!("{overlaps} pair(s) of parts overlap and will cut into each other: move them apart, nest, or Modify ▸ Combine ▸ Union them into one part"));
+            tp.warn(format!("{overlaps} pair(s) of parts overlap and will cut into each other: move them apart, nest, or Modify ▸ Combine ▸ Union them into one part"), which);
         }
     }
 
-    let ctx = Ctx { op, oi, items: &items, thickness: doc.sheet.thickness, units: doc.units, no_lead: std::cell::Cell::new(0) };
+    let ix = BoxIndex::new(items.iter().map(|i| i.bbox).collect());
+    let ctx = Ctx { op, oi, items: &items, ix, thickness: doc.sheet.thickness, units: doc.units, no_lead: Default::default() };
 
     // Open paths first (etching / marking happens before parts can move).
     let mut open_left: Vec<usize> = (0..opens.len()).collect();
@@ -1161,9 +1169,9 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
             }
         }
     }
-    let n = ctx.no_lead.get();
-    if n > 0 {
-        tp.warnings.push(format!("{n} cut(s) had no room for a lead-in and pierce right on the outline (a pierce mark on the part): leave more space round them"));
+    let bare = ctx.no_lead.take();
+    if !bare.is_empty() {
+        tp.warn(format!("{} cut(s) had no room for a lead-in and pierce right on the outline (a pierce mark on the part): leave more space round them", bare.len()), bare);
     }
 }
 
@@ -1190,13 +1198,19 @@ fn order_roots(items: &[Item], mut roots: Vec<usize>, start: V2, order: CutOrder
                 route.push(i);
             }
             let n = route.len();
-            if n < 4 || n > 2500 {
+            if n < 4 {
                 return route;
             }
             let pt = |k: usize, route: &[usize]| if k == 0 { start } else { c(route[k - 1]) };
+            // A fixed amount of trying, so thousands of loose parts don't freeze the window.
+            let mut tries = 20_000_000usize;
             for _pass in 0..30 {
                 let mut improved = false;
                 for i in 1..n {
+                    if tries < n {
+                        return route;
+                    }
+                    tries -= n - i;
                     for j in i + 1..=n {
                         // Reverse route[i-1..j-1] (open path from `start`).
                         let a = pt(i - 1, &route);
@@ -1342,7 +1356,9 @@ struct Ctx<'a> {
     items: &'a [Item],
     thickness: f64,
     /// Cuts where no lead-in fitted, so the torch pierces right on the outline.
-    no_lead: std::cell::Cell<usize>,
+    no_lead: std::cell::RefCell<Vec<Id>>,
+    /// Finds the items near a point.
+    ix: BoxIndex,
     units: crate::doc::Units,
 }
 
@@ -1376,7 +1392,7 @@ impl Ctx<'_> {
             CutSide::Outside => CutKind::Outer,
             CutSide::Inside => CutKind::Hole,
             CutSide::OnLine | CutSide::Auto => {
-                if depth % 2 == 0 {
+                if depth.is_multiple_of(2) {
                     CutKind::Outer
                 } else {
                     CutKind::Hole
@@ -1405,7 +1421,7 @@ impl Ctx<'_> {
         if kind != CutKind::Hole || op.side == CutSide::OnLine {
             return Treat::normal();
         }
-        if !op.hole_rules.is_empty() {
+        {
             let kerf = op.tool.kerf;
             let mut rules: Vec<&HoleRule> = op.hole_rules.iter().filter(|r| r.enabled).collect();
             rules.sort_by(|a, b| a.limit_mm(kerf, self.thickness).total_cmp(&b.limit_mm(kerf, self.thickness)));
@@ -1421,19 +1437,6 @@ impl Ctx<'_> {
                     undersize_d: r.undersize_d,
                 };
             }
-            return Treat::normal();
-        }
-        // Legacy single small-hole setting.
-        if op.hole.tiny_size > 0.0 && size <= op.hole.tiny_size {
-            let action = match op.hole.tiny_action {
-                TinyHole::Skip => HoleAction::Skip,
-                TinyHole::Mark => HoleAction::Mark,
-                TinyHole::Cut => HoleAction::BestEffort,
-            };
-            return Treat { group: "Tiny holes".into(), action, feed_pct: op.hole.feed_pct, thc_off: op.hole.thc_off, center_pierce: true, lead_out: false, small: true, undersize_d: 0.0 };
-        }
-        if op.hole.enabled && size <= op.hole.max_size {
-            return Treat { group: "Small holes".into(), action: HoleAction::Normal, feed_pct: op.hole.feed_pct, thc_off: op.hole.thc_off, center_pierce: op.hole.center_pierce, lead_out: false, small: true, undersize_d: 0.0 };
         }
         Treat::normal()
     }
@@ -1456,6 +1459,7 @@ impl Ctx<'_> {
             tp.holes.push(HoleInfo { entity: item.entity, at: circle.map(|c| c.0).unwrap_or(item.bbox.center()), size, round: circle.is_some(), group: treat.group.clone(), action: treat.action, cut_d: target });
         }
         // Undersize: cut the smaller circle instead, at the same centre.
+        let drawn = item.bbox;
         let undersized;
         let item = if treat.action == HoleAction::Undersize
             && let Some((c, r)) = circle
@@ -1472,7 +1476,7 @@ impl Ctx<'_> {
                     tp.adjusted.push(Adjustment { op: self.oi, entity: item.entity, at: c, size, kind: AdjustKind::Undersize, group: treat.group.clone(), bbox: item.bbox });
                 }
                 let cc = Contour::circle(c, tr);
-                undersized = Item { entity: item.entity, poly: cc.flatten(0.05), bbox: cc.bbox(), area: cc.area().abs(), contour: cc, parent: item.parent, depth: item.depth, children: vec![], hint: None, lead: None };
+                undersized = Item { at: item.at, entity: item.entity, poly: cc.flatten(0.05), bbox: cc.bbox(), area: cc.area().abs(), contour: cc, parent: item.parent, depth: item.depth, children: vec![], hint: None, lead: None };
                 &undersized
             } else {
                 item
@@ -1484,7 +1488,7 @@ impl Ctx<'_> {
             item
         };
         let adjust = |tp: &mut Toolpath, kind_adj: AdjustKind, group: &str| {
-            tp.adjusted.push(Adjustment { op: self.oi, entity: item.entity, at: item.bbox.center(), size, kind: kind_adj, group: group.to_string(), bbox: item.bbox });
+            tp.adjusted.push(Adjustment { op: self.oi, entity: item.entity, at: drawn.center(), size, kind: kind_adj, group: group.to_string(), bbox: drawn });
         };
         // A whole part smaller than the kerf (a speck left by tracing or an SVG export) can't be
         // cut out: the torch would burn it away, and the compensated loop plus leads draws a
@@ -1540,7 +1544,7 @@ impl Ctx<'_> {
         }
         if comp.is_empty() {
             let u = self.units;
-            tp.warnings.push(format!("A shape ({} × {} {} near {}) could not be cut", u.fmt(item.bbox.w()), u.fmt(item.bbox.h()), u.suffix(), at_text(u, item.bbox.center())));
+            tp.warn(format!("A shape ({} × {} {} near {}) could not be cut", u.fmt(item.bbox.w()), u.fmt(item.bbox.h()), u.suffix(), at_text(u, item.bbox.center())), vec![item.entity]);
             adjust(tp, AdjustKind::Skipped, &treat.group);
             return;
         }
@@ -1555,6 +1559,9 @@ impl Ctx<'_> {
         // than the kerf. They're scrap-side loops, so cut them like holes (lead inside the
         // pocket), before the outline, and report them.
         let mut paths: Vec<(Contour, CutKind)> = comp.into_iter().filter(|c| c.closed && c.verts.len() >= 2).map(|c| (c, kind)).collect();
+        if kind == CutKind::Hole && paths.len() > 1 {
+            adjust(tp, AdjustKind::NarrowNeck, "Narrow gaps");
+        }
         if kind == CutKind::Outer && paths.len() > 1 {
             let main = (0..paths.len()).max_by(|&a, &b| paths[a].0.area().abs().total_cmp(&paths[b].0.area().abs())).unwrap();
             let m = paths.remove(main);
@@ -1569,7 +1576,7 @@ impl Ctx<'_> {
             if pkind != kind {
                 // A pocket: its own little hole.
                 let poly = path.flatten(0.05);
-                let pocket = Item { entity: item.entity, contour: path.clone(), poly, bbox: path.bbox(), area: path.area().abs(), parent: None, depth: 1, children: vec![], hint: None, lead: None };
+                let pocket = Item { at: item.at, entity: item.entity, contour: path.clone(), poly, bbox: path.bbox(), area: path.area().abs(), parent: None, depth: 1, children: vec![], hint: None, lead: None };
                 let want_ccw = !op.reverse;
                 if path.is_ccw() != want_ccw {
                     path.reverse();
@@ -1677,29 +1684,18 @@ impl Ctx<'_> {
     /// Is `p` within `margin` of another part's outline (not this one's own holes, nor, for a
     /// hole, the part it's in)? A lead or pierce that close would cut into the neighbour.
     fn near_other(&self, me: &Item, p: V2, margin: f64, kind: CutKind) -> bool {
-        let me_idx = self.items.iter().position(|it| std::ptr::eq(it, me));
         let descends = |mut j: usize| -> bool {
-            for _ in 0..64 {
-                match self.items[j].parent {
-                    Some(q) if Some(q) == me_idx => return true,
-                    Some(q) => j = q,
-                    None => return false,
+            while let Some(q) = self.items[j].parent {
+                if q == me.at {
+                    return true;
                 }
+                j = q;
             }
             false
         };
-        for (j, it) in self.items.iter().enumerate() {
-            if Some(j) == me_idx || !it.bbox.expand(margin).contains(p) {
-                continue;
-            }
-            if descends(j) || (kind == CutKind::Hole && Some(j) == me.parent) {
-                continue;
-            }
-            if it.contour.distance(p) < margin {
-                return true;
-            }
-        }
-        false
+        self.ix.any(&BBox { min: p, max: p }.expand(margin), |j| {
+            j != me.at && !(kind == CutKind::Hole && Some(j) == me.parent) && !descends(j) && self.items[j].contour.distance(p) < margin
+        })
     }
 
     /// Does a lead move stay in scrap? Samples it (excluding the end that touches the profile).
@@ -1734,8 +1730,9 @@ impl Ctx<'_> {
     fn inside_other(&self, me: &Item, p: V2) -> bool {
         // Depth parity says what's material: inside an even-depth loop and not inside its holes.
         let mut depth_hit: Option<usize> = None;
-        for it in self.items {
-            if std::ptr::eq(it, me) || !it.bbox.contains(p) {
+        for j in self.ix.at(p) {
+            let it = &self.items[j];
+            if j == me.at {
                 continue;
             }
             if point_in_poly(&it.poly, p) {
@@ -1849,7 +1846,7 @@ impl Ctx<'_> {
                 done = true;
             }
             if !done {
-                self.no_lead.set(self.no_lead.get() + 1);
+                self.no_lead.borrow_mut().push(entity);
             }
         }
         let profile_start = moves.len();
@@ -2049,7 +2046,7 @@ mod tests {
     fn reversed_direction_keeps_leads_in_scrap() {
         let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)), Contour::rect(v2(30.0, 30.0), v2(70.0, 70.0))]);
         d.operations[0].reverse = true;
-        d.operations[0].hole.enabled = false;
+        d.operations[0].hole_rules.clear();
         let tp = generate(&d);
         let outer = Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0));
         let hole = Contour::rect(v2(30.0, 30.0), v2(70.0, 70.0));
@@ -2150,9 +2147,8 @@ mod tests {
     #[test]
     fn tiny_holes_marked() {
         let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)), Contour::circle(v2(50.0, 50.0), 1.5), Contour::circle(v2(20.0, 20.0), 10.0)]);
-        d.operations[0].hole_rules.clear(); // legacy setting path
-        d.operations[0].hole.tiny_size = 5.0;
-        d.operations[0].hole.tiny_action = TinyHole::Mark;
+        let mark = HoleRule { name: "Mark".into(), limit: 5.0, unit: SizeUnit::Length, action: HoleAction::Mark, ..default_hole_rules()[0].clone() };
+        d.operations[0].hole_rules = vec![HoleRule { enabled: true, ..mark }];
         let tp = generate(&d);
         assert_eq!(tp.cuts.len(), 3);
         assert_eq!(tp.cuts.iter().filter(|c| c.mark).count(), 1);
@@ -2182,7 +2178,7 @@ mod tests {
         let k = Tool::default().kerf;
         let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(50.0, 50.0)), Contour::circle(v2(25.0, 25.0), k * 0.45)]);
         d.operations[0].hole_rules.clear();
-        d.operations[0].hole.enabled = false;
+        d.operations[0].hole_rules.clear();
         let tp = generate(&d);
         assert_eq!(tp.cuts.len(), 2, "hole must still be cut");
         assert_eq!(tp.adjusted.len(), 1);
@@ -2222,11 +2218,11 @@ mod tests {
         assert_eq!(hole.kind, CutKind::Hole, "cut as a hole (inside the line), not a part");
         let r = hole.segs()[hole.profile_start..hole.profile_end].iter().map(|s| s.start().dist(v2(50.0, 50.0))).fold(0.0, f64::max);
         assert!(r < 15.0, "kerf inside the hole, path radius {r}");
-        assert!(tp.warnings.iter().all(|w| !w.contains("cuts free first")), "{:?}", tp.warnings);
+        assert!(tp.warnings.iter().all(|w| !w.msg.contains("cuts free first")), "{:?}", tp.warnings);
         // The other order: warned.
         d.operations.reverse();
         let tp = generate(&d);
-        assert!(tp.warnings.iter().any(|w| w.contains("cuts free first")), "{:?}", tp.warnings);
+        assert!(tp.warnings.iter().any(|w| w.msg.contains("cuts free first")), "{:?}", tp.warnings);
     }
 
     #[test]
@@ -2391,6 +2387,21 @@ mod tests {
         assert!((bb.min.x - (45.0 + k / 2.0)).abs() < 0.05 && (bb.max.x - (55.0 - k / 2.0)).abs() < 0.05, "{bb:?}");
     }
 
+    /// Two rooms joined by a neck the torch can't get through: both are cut, and it says so.
+    #[test]
+    fn an_opening_split_at_a_narrow_neck_is_reported() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        d.operations.push(Operation::default());
+        let n = d.operations[0].tool.kerf * 0.3;
+        d.add_entity(l, vec![Contour::rect(V2 { x: 0.0, y: 0.0 }, V2 { x: 200.0, y: 100.0 })], None);
+        let pts = [(30.0, 30.0), (80.0, 30.0), (80.0, 50.0 - n), (120.0, 50.0 - n), (120.0, 30.0), (170.0, 30.0), (170.0, 70.0), (120.0, 70.0), (120.0, 50.0 + n), (80.0, 50.0 + n), (80.0, 70.0), (30.0, 70.0)];
+        let id = d.add_entity(l, vec![Contour::polyline(&pts.map(|(x, y)| V2 { x, y }), true)], None);
+        let tp = generate(&d);
+        assert_eq!(tp.cuts.iter().filter(|c| c.kind == CutKind::Hole).count(), 2);
+        assert!(tp.adjusted.iter().any(|a| a.kind == AdjustKind::NarrowNeck && a.entity == id), "{:?}", tp.adjusted);
+    }
+
     #[test]
     fn small_round_holes_cut_undersize() {
         let i = 25.4;
@@ -2448,7 +2459,7 @@ mod tests {
         assert!((l0 - c.length()).abs() < 1e-6);
         let m = crate::library::builtin_machines().remove(0);
         let post = crate::post::builtin_posts().into_iter().find(|p| p.name.contains("FireControl")).unwrap();
-        let g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" });
+        let g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" }).unwrap();
         let h0 = g.lines().filter(|l| l.trim() == "H0").count();
         let h1 = g.lines().filter(|l| l.trim() == "H1").count();
         assert!(h0 >= 4 && h1 >= 4, "H0 {h0} H1 {h1}\n{g}");
@@ -2481,13 +2492,13 @@ mod tests {
             d.add_entity(l, cs, None);
             d.operations.push(Operation::default());
             let tp = generate(&d);
-            assert!(!tp.warnings.iter().any(|w| w.contains("lead")), "{kind}: {:?}", tp.warnings);
+            assert!(!tp.warnings.iter().any(|w| w.msg.contains("lead")), "{kind}: {:?}", tp.warnings);
         }
         let mut d = doc_with(vec![Contour::rect(v2(0.0, 0.0), v2(200.0, 120.0)), Contour::circle(v2(50.0, 60.0), 12.0), Contour::rect(v2(100.0, 40.0), v2(160.0, 80.0))]);
         d.operations[0].tool.kerf = 1.5;
         let tp = generate(&d);
         assert!(tp.cuts.iter().all(|c| c.profile_start > 0), "every cut has a lead-in");
-        assert!(!tp.warnings.iter().any(|w| w.contains("lead")), "{:?}", tp.warnings);
+        assert!(!tp.warnings.iter().any(|w| w.msg.contains("lead")), "{:?}", tp.warnings);
     }
 
 }

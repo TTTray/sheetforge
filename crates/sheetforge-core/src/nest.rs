@@ -827,6 +827,7 @@ pub fn parts_on_sheet(doc: &Document, k: usize) -> Vec<Id> {
 /// The usable leftover of sheet `k` after the parts on it are cut, in sheet-local mm.
 /// `strip` = the biggest clean rectangle along the right or top edge; otherwise a staircase
 /// outline that hugs the parts (keeps more material, for putting the same sheet back on the table).
+/// On a leftover piece that isn't a rectangle, only what lies inside its own outline counts.
 /// Returns (outline, area) or None if there's nothing worth keeping.
 pub fn leftover(doc: &Document, k: usize, clearance: f64, strip: bool) -> Option<(Contour, f64)> {
     let (sw, sh) = (doc.sheet.w, doc.sheet.h);
@@ -851,6 +852,14 @@ pub fn leftover(doc: &Document, k: usize, clearance: f64, strip: bool) -> Option
     let sheet_area = sw * sh;
     let mut best: Option<(Contour, f64)> = None;
     let mut consider = |c: Contour| {
+        // Metal the sheet doesn't have isn't left over.
+        let c = match &doc.sheet.outline {
+            Some(o) if !strip => match crate::region::combine(&[[c], [o.clone()]], crate::geom::BoolOp::Intersect).into_iter().max_by(|a, b| a.area().abs().total_cmp(&b.area().abs())) {
+                Some(c) => c,
+                None => return,
+            },
+            _ => c,
+        };
         let a = c.area().abs();
         let bb = c.bbox();
         if bb.w() < min_size || bb.h() < min_size || a < sheet_area * 0.03 {
@@ -860,7 +869,14 @@ pub fn leftover(doc: &Document, k: usize, clearance: f64, strip: bool) -> Option
             best = Some((c, a));
         }
     };
-    if strip {
+    if let Some(o) = doc.sheet.outline.as_ref().filter(|_| strip) {
+        // Cells wholly on the metal: take the outline in by a cell first.
+        let on = rasterize(&crate::geom::offset(o, -cell).iter().chain(crate::geom::offset(o, cell).iter()).min_by(|a, b| a.area().abs().total_cmp(&b.area().abs())).map(|c| c.flatten(cell * 0.5)).into_iter().collect::<Vec<_>>(), V2::ZERO, cell, gw, gh);
+        let free = |x: usize, y: usize| !bit(x, y) && on.rows[y * on.words + x / 64] >> (x % 64) & 1 == 1;
+        if let Some((x0, y0, x1, y1)) = biggest_rect(gw, gh, free) {
+            consider(Contour::rect(v2(x0 as f64 * cell, y0 as f64 * cell), v2((x1 as f64 * cell).min(sw), (y1 as f64 * cell).min(sh))));
+        }
+    } else if strip {
         let x0 = right.iter().copied().max().unwrap_or(0) as f64 * cell;
         let y0 = top.iter().copied().max().unwrap_or(0) as f64 * cell;
         if x0 < sw {
@@ -908,6 +924,29 @@ pub fn leftover(doc: &Document, k: usize, clearance: f64, strip: bool) -> Option
         }
     }
     best
+}
+
+/// The biggest rectangle of free cells in a grid: (x0, y0, x1, y1), ends not included.
+fn biggest_rect(w: usize, h: usize, free: impl Fn(usize, usize) -> bool) -> Option<(usize, usize, usize, usize)> {
+    let mut up = vec![0usize; w]; // free cells above each other, ending in this row
+    let mut best: Option<(usize, (usize, usize, usize, usize))> = None;
+    for y in 0..h {
+        let mut open: Vec<(usize, usize)> = vec![]; // (where it starts, how high), rising
+        for x in 0..=w {
+            let height = if x < w { up[x] = if free(x, y) { up[x] + 1 } else { 0 }; up[x] } else { 0 };
+            let mut start = x;
+            while let Some(&(x0, tall)) = open.last().filter(|o| o.1 >= height) {
+                open.pop();
+                start = x0;
+                let area = tall * (x - x0);
+                if area > 0 && best.is_none_or(|b| area > b.0) {
+                    best = Some((area, (x0, y + 1 - tall, x, y + 1)));
+                }
+            }
+            open.push((start, height));
+        }
+    }
+    best.map(|b| b.1)
 }
 
 /// Clean a staircase point list into a closed contour (drop repeats and collinear points).
@@ -970,7 +1009,7 @@ fn make_copies(doc: &mut Document, ids: &[Id], kerf: f64, opts: &NestOpts, copie
     }
     // Upper bound from area so "fill" can't run away.
     let cap = ((doc.sheet.w * doc.sheet.h) / (bb.w() * bb.h()).max(1.0)).ceil() as usize + 1;
-    let want = if fill { cap.min(2000) } else { copies.max(1).min(5000) };
+    let want = if fill { cap.min(2000) } else { copies.clamp(1, 5000) };
     let mut made = 1;
     // Add copies in batches; when filling, stop once something no longer fits.
     let mut batch = if fill { 4 } else { want - 1 };
@@ -1010,7 +1049,7 @@ pub fn nest_copies_sheets(doc: &mut Document, ids: &[Id], kerf: f64, opts: &Nest
     let mut all: Vec<Id> = ids.to_vec();
     let bb = doc.bbox_of(ids);
     if !bb.is_empty() {
-        for k in 1..copies.max(1).min(5000) {
+        for k in 1..copies.clamp(1, 5000) {
             let off = v2(doc.sheet_origin(doc.sheet_count).x + 50.0 + k as f64 * (bb.w() + 20.0), -bb.max.y - doc.sheet.h - 100.0);
             all.extend(doc.duplicate(ids, off));
         }
@@ -1097,7 +1136,7 @@ mod tests {
             }
         }
         // Sheet order: all of sheet 1's cuts come first.
-        let sheets: Vec<usize> = tp.cuts.iter().map(|c| crate::cam::Toolpath::sheet_of(&d, c)).collect();
+        let sheets: Vec<usize> = tp.cuts.iter().map(|c| d.nearest_sheet(d.entity(c.entity).unwrap().bbox().center())).collect();
         assert!(sheets.windows(2).all(|w| w[0] <= w[1]), "{sheets:?}");
     }
 
@@ -1116,6 +1155,25 @@ mod tests {
         let f = d.entity(fixed).unwrap().bbox();
         assert!(!placed.intersects(&f.expand(4.0)), "{placed:?} overlaps the fixed part");
         assert!(placed.max.x <= 300.0 && placed.min.y >= 0.0);
+    }
+
+    /// A leftover that's an L: what's left of it stays on the L.
+    #[test]
+    fn leftover_of_a_shaped_piece_stays_on_the_metal() {
+        let mut d = Document::default();
+        (d.sheet.w, d.sheet.h) = (600.0, 600.0);
+        let l = Contour::polyline(&[v2(0.0, 0.0), v2(600.0, 0.0), v2(600.0, 200.0), v2(200.0, 200.0), v2(200.0, 600.0), v2(0.0, 600.0)], true);
+        d.sheet.outline = Some(l.clone());
+        let layer = d.default_layer();
+        d.add_entity(layer, vec![Contour::rect(v2(10.0, 10.0), v2(150.0, 150.0))], None);
+        for strip in [true, false] {
+            let (o, area) = leftover(&d, 0, 5.0, strip).unwrap();
+            assert!(area < l.area().abs() - 140.0 * 140.0 + 1.0, "strip {strip}: {area}");
+            assert!(area > 60_000.0, "strip {strip}: {area}");
+            for p in o.flatten(1.0) {
+                assert!(l.contains(p) || l.distance(p) < 0.5, "strip {strip}: {p:?} is off the metal");
+            }
+        }
     }
 
     #[test]

@@ -742,11 +742,9 @@ impl Contour {
                     Seg::Arc { sweep, .. } => (sweep * (t1 - t0) / 4.0).tan(),
                 };
                 verts.push(Vertex { p: seg.at(t0), b: sub_b });
-                if t1 >= 1.0 - 1e-12 || i as f64 + t1 >= b - 1e-12 {
-                    if i as f64 + t1 >= b - 1e-12 {
-                        verts.push(Vertex { p: seg.at(t1), b: 0.0 });
-                        break;
-                    }
+                if i as f64 + t1 >= b - 1e-12 {
+                    verts.push(Vertex { p: seg.at(t1), b: 0.0 });
+                    break;
                 }
             }
             s = i as f64 + 1.0;
@@ -847,7 +845,7 @@ pub fn trim_contour(c: &Contour, cutters: &[&Contour], click: V2) -> Option<Vec<
     if cuts.is_empty() {
         return Some(vec![]); // nothing crosses it: the whole thing goes
     }
-    let lo = cuts.iter().copied().filter(|&x| x < sc).last();
+    let lo = cuts.iter().copied().rfind(|&x| x < sc);
     let hi = cuts.iter().copied().find(|&x| x > sc);
     let mut out = vec![];
     if c.closed {
@@ -971,7 +969,7 @@ impl Xform {
 // cavalier_contours bridge
 // ---------------------------------------------------------------------------------------------
 
-use cavalier_contours::polyline::{BooleanOp, PlineCreation, PlineSource, PlineSourceMut, PlineVertex, Polyline};
+use cavalier_contours::polyline::{PlineCreation, PlineSource, PlineSourceMut, PlineVertex, Polyline};
 
 pub fn to_cav(c: &Contour) -> Polyline<f64> {
     let mut p = Polyline::with_capacity(c.verts.len(), c.closed);
@@ -1004,20 +1002,6 @@ pub fn offset(c: &Contour, dist: f64) -> Vec<Contour> {
     p.parallel_offset(dist).iter().map(from_cav).collect()
 }
 
-/// Metal enclosed by these outlines: holes inside them taken off, whichever way each is drawn.
-pub fn net_area(cs: &[&Contour]) -> f64 {
-    let closed: Vec<(&Contour, BBox)> = cs.iter().filter(|c| c.closed && !c.verts.is_empty()).map(|c| (*c, c.bbox())).collect();
-    closed
-        .iter()
-        .enumerate()
-        .map(|(i, (c, bb))| {
-            let q = c.verts[0].p;
-            let inside = closed.iter().enumerate().filter(|(j, (o, ob))| *j != i && ob.contains_box(bb) && o.contains(q)).count();
-            if inside % 2 == 0 { c.area().abs() } else { -c.area().abs() }
-        })
-        .sum()
-}
-
 /// Offset a closed loop outward (away from its interior) regardless of orientation.
 pub fn offset_outward(c: &Contour, dist: f64) -> Vec<Contour> {
     if c.is_ccw() { offset(c, -dist) } else { offset(c, dist) }
@@ -1031,50 +1015,9 @@ pub enum BoolOp {
     Xor,
 }
 
-/// Boolean of two closed contours. Returns (positive loops, negative/hole loops).
-pub fn boolean(a: &Contour, b: &Contour, op: BoolOp) -> (Vec<Contour>, Vec<Contour>) {
-    let mut a = a.clone();
-    let mut b = b.clone();
-    a.cleanup(1e-6);
-    b.cleanup(1e-6);
-    if !a.is_ccw() {
-        a.reverse();
-    }
-    if !b.is_ccw() {
-        b.reverse();
-    }
-    let pa = to_cav(&a);
-    let pb = to_cav(&b);
-    let op = match op {
-        BoolOp::Union => BooleanOp::Or,
-        BoolOp::Subtract => BooleanOp::Not,
-        BoolOp::Intersect => BooleanOp::And,
-        BoolOp::Xor => BooleanOp::Xor,
-    };
-    let r = pa.boolean(&pb, op);
-    (
-        r.pos_plines.iter().map(|x| from_cav(&x.pline)).collect(),
-        r.neg_plines.iter().map(|x| from_cav(&x.pline)).collect(),
-    )
-}
-
-#[allow(dead_code)]
-fn _assert_traits() {
-    fn f<T: PlineSourceMut>() {}
-    f::<Polyline<f64>>();
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn net_area_ignores_drawing_direction() {
-        let a = Contour::rect(v2(0.0, 0.0), v2(10.0, 10.0));
-        let b = Contour::rect(v2(20.0, 0.0), v2(30.0, 10.0)).reversed();
-        let hole = Contour::rect(v2(2.0, 2.0), v2(4.0, 4.0));
-        assert!((net_area(&[&a, &b, &hole]) - 196.0).abs() < 1e-9);
-    }
 
     #[test]
     fn circle_area_and_bbox() {

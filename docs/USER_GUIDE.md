@@ -109,7 +109,7 @@ Finished pieces in a few clicks. Every maker shows the finished metal as you cha
 ### Sign
 One or two lines of text in any font.
 - **Cut out**: the letters are cut out of a plate. Borders: plain, rounded, or **double** (an inner frame line). With a double border, mounting holes sit on the frame line, which breaks round them.
-- **Letters**: the letters are the sign, joined by rails under each line (and over it with **Top rail**), with an optional frame. Without a frame, end posts tie the lines together and pads carry the mounting holes.
+- **Letters**: the letters are the sign, joined by rails under each line (and over it with **Top rail**), with an optional frame. Without a frame, end posts tie the lines together, pads carry the mounting holes, and dots, accents, apostrophes and hyphens get a bar to the nearest letter.
 - Set the letter height, line 2 size, margin, the rail/bridge width, and 0, 2 or 4 mounting holes.
 
 ![Sign maker](images/sign-maker.png)
@@ -162,7 +162,7 @@ Open the **Operations** tab (left panel):
 
    **Cut ▸ Holes** shows a hole preview: every small hole gets a coloured ring with its size and what will happen to it (orange = pilot, with the pilot size drawn inside; pink = drill mark; yellow = best effort; blue = normal cut).
 
-   Nothing gets skipped silently. Where two parts of an outline nearly touch (a gap whose mouth is narrower than the kerf, common between traced feathers or petals), the inside of the gap is cut like a small hole and the mouth stays joined, because cutting it would burn into both sides. These are listed as *Narrow gaps*. If a detail is too small for full kerf compensation, it's cut best-effort (compensation reduced as far as needed). A **"Some cuts were adjusted"** popup then lists every one, and pink boxes mark them on the drawing.
+   Nothing gets skipped silently. Where two parts of an outline nearly touch (a gap whose mouth is narrower than the kerf, common between traced feathers or petals), the inside of the gap is cut like a small hole and the mouth stays joined, because cutting it would burn into both sides. An opening that pinches narrower than the kerf is cut in separate parts, and the neck between them stays metal. Both are listed as *Narrow gaps*. If a detail is too small for full kerf compensation, it's cut best-effort (compensation reduced as far as needed). A **"Some cuts were adjusted"** popup then lists every one, and pink boxes mark them on the drawing.
 5. **Tabs**: micro-joints keep parts from tipping into the slats. After each tab the torch does a full pierce again (touch-off, pierce height, pierce delay), because it lands on solid metal. Each tab adds a pierce, and a small pierce mark on the part edge, so use as few as hold the part.
 6. **Corner lock** (needs THC on): the machine slows in sharp corners and tight arcs, arc voltage rises and the torch height control would dive the torch into the plate. With *THC off through corners* on, the program turns THC off (`H0`) a short way before each sharp corner and tight arc and back on (`H1`) after. Set the corner angle, the distance and the arc radius in the operation.
 7. **Tabs only on small parts**: big parts can't tip into the slats, so you can limit micro-joints to parts under a size.
@@ -229,12 +229,22 @@ The 3D view uses the graphics card (OpenGL 3.1 or WebGL 2). Without one it falls
 - probes (IHS) before each pierce, fires, waits the pierce delay, drops to cut height, and turns THC on (`H1`),
 - turns THC off (`H0`) before the torch goes off, and ends with the `(PS…)` program-speed line the THC needs.
 
-Before cutting real parts, **Save dry run…** in the G-code window gives you the same program with the torch and THC disabled, so you can watch the motion and probing safely.
+Before cutting real parts, **Save dry run…** in the G-code window gives you the same program with the torch and THC disabled, so you can watch the motion and probing safely. A job on several sheets has a button per sheet at the top of that window.
+
+If the drawing is set up for a machine that isn't in your list, SheetForge won't write G-code until you pick one of yours: a guess could mean the wrong program for your table.
 
 ## Machines and posts
 
 - **Cut ▸ Machine** edits bed size, rapid speed, probe settings and switch offset. Duplicate a profile for a home-built table.
-- **Cut ▸ Posts** edits the G-code templates (TOML). `{?ihs}…{/ihs}` blocks appear only when a setting is on. Change the `name` to save it as a new post. Posts live in `~/.config/sheetforge/posts/`.
+- **Cut ▸ Cut chart** holds your amps, kerf, speeds and heights. The material and thickness of an entry are what let SheetForge pick it for a sheet.
+- Changes to machines and the cut chart save themselves.
+- **Cut ▸ Posts** edits the G-code templates (TOML). `{?ihs}…{/ihs}` blocks appear only when a setting is on. Change the `name` to save it as a new post. A built-in post you changed can be put back as it was. Posts live in `~/.config/sheetforge/posts/`.
+
+## Unsaved work
+
+SheetForge keeps a copy of unsaved work once a minute, for each window on its own. If it crashes or the computer goes down, the next start offers it back under *Recover unsaved work?*
+
+Files dropped in the inbox folder go to `Inbox/imported` once they're in the drawing. One that can't be read goes to `Inbox/failed`, and the **Log** (bottom right) says why.
 
 ## In a browser (web version)
 
@@ -246,6 +256,7 @@ SheetForge also runs in a web browser on a phone, tablet or any computer, built 
 - **Touch:** tap a shape to pick it; drag a picked shape to move it; drag anywhere else to pan (so a stray finger can't move a part); pinch to zoom; press and hold for the shape menu (duplicate, rotate, mirror, group…). **Box** switches one-finger drags to drawing a selection box. In Simulate, one finger orbits, two fingers pan, pinch zooms.
 - **Put it online** so it works anywhere: `scripts/publish-web.sh OWNER/REPO` publishes it to GitHub Pages (any static web host works: upload the `web/` folder). The host only hands out the app's files; all the work happens on your phone, and your drawings never leave it. On the phone, open the link and choose **Add to Home Screen**: it gets an icon, opens full screen, and works offline after the first visit.
 - Fonts: the web version carries its own (DejaVu Sans and Serif), since a browser can't read the device's fonts.
+- Unsaved work is kept in the browser and offered back the next time you open the page there. It holds one drawing, so save your work if you use two tabs.
 - Not in the web version: the inbox folder, recent files and the AI control port.
 
 ## Shortcuts

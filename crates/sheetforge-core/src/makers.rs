@@ -1,22 +1,12 @@
 //! Makers: signs, monograms and stacked-layer art, ready to cut as one piece. Letters are welded,
 //! anything that would fall out gets bridges, and mounting/spacer holes are placed for you.
 
-use crate::geom::{BBox, Contour, V2, point_in_poly, v2};
+use crate::geom::{BBox, BoolOp, Contour, V2, point_in_poly, v2};
+use crate::region::{combine, nesting, weld};
 use crate::text::{Align, FontLib, TextSpec};
 use serde::{Deserialize, Serialize};
 
 const TOL: f64 = 0.05;
-
-fn paths(cs: &[Contour]) -> Vec<Vec<[f64; 2]>> {
-    cs.iter()
-        .filter(|c| c.closed && c.area().abs() > 1e-9)
-        .map(|c| {
-            let mut p = c.flatten(TOL * 0.5);
-            p.pop();
-            p.into_iter().map(|q| [q.x, q.y]).collect()
-        })
-        .collect()
-}
 
 fn from_shapes(shapes: Vec<Vec<Vec<[f64; 2]>>>) -> Vec<Contour> {
     let mut out = vec![];
@@ -39,15 +29,10 @@ fn from_shapes(shapes: Vec<Vec<Vec<[f64; 2]>>>) -> Vec<Contour> {
 pub fn grow(cs: &[Contour], d: f64) -> Vec<Contour> {
     use i_overlay::mesh::float::outline::offset::OutlineOffset;
     use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
-    let polys: Vec<Vec<V2>> = cs.iter().map(|c| c.flatten(TOL)).collect();
+    let nest = nesting(cs);
     let mut shapes: Vec<Vec<Vec<[f64; 2]>>> = vec![];
-    for (i, c) in cs.iter().enumerate() {
-        if !c.closed || c.area().abs() < 1e-6 {
-            continue;
-        }
-        let probe = c.start();
-        let a = c.area().abs();
-        if cs.iter().enumerate().any(|(j, o)| j != i && o.area().abs() > a && o.bbox().contains_box(&c.bbox()) && point_in_poly(&polys[j], probe)) {
+    for (c, depth) in cs.iter().zip(&nest.depth) {
+        if !c.closed || c.area().abs() < 1e-6 || *depth > 0 {
             continue;
         }
         let mut k = c.clone();
@@ -86,47 +71,24 @@ fn clean(cs: Vec<Contour>) -> Vec<Contour> {
 
 /// Merge everything into clean regions (outer loops counter-clockwise, holes clockwise).
 pub fn union(cs: &[Contour]) -> Vec<Contour> {
-    crate::generators::weld(cs, TOL)
+    clean(weld(cs))
 }
 
 /// Union of separate solid pieces (each piece a region of its own: a ring, a letter, a bar).
 /// Each is normalised on its own first, so overlapping pieces simply add up: no guessing which
 /// loop is a hole from what it happens to sit inside.
 pub fn union_pieces(pieces: &[Vec<Contour>]) -> Vec<Contour> {
-    use i_overlay::core::fill_rule::FillRule;
-    use i_overlay::float::simplify::SimplifyShape;
-    let mut all: Vec<Vec<[f64; 2]>> = vec![];
-    for p in pieces {
-        all.extend(paths(&union(p)));
-    }
-    if all.is_empty() {
-        return vec![];
-    }
-    from_shapes(all.simplify_shape(FillRule::NonZero))
+    clean(combine(&pieces.iter().map(|p| weld(p)).collect::<Vec<_>>(), BoolOp::Union))
 }
 
 /// `a` minus `b`, both read as regions (loops inside loops are holes).
 pub fn subtract(a: &[Contour], b: &[Contour]) -> Vec<Contour> {
-    use i_overlay::core::fill_rule::FillRule;
-    use i_overlay::core::overlay_rule::OverlayRule;
-    use i_overlay::float::single::SingleFloatOverlay;
-    let (pa, pb) = (paths(&union(a)), paths(&union(b)));
-    if pb.is_empty() {
-        return union(a);
-    }
-    from_shapes(pa.overlay(&pb, OverlayRule::Difference, FillRule::NonZero))
+    clean(combine(&[weld(a), weld(b)], BoolOp::Subtract))
 }
 
 /// `a` ∩ `b` as regions.
 pub fn intersect(a: &[Contour], b: &[Contour]) -> Vec<Contour> {
-    use i_overlay::core::fill_rule::FillRule;
-    use i_overlay::core::overlay_rule::OverlayRule;
-    use i_overlay::float::single::SingleFloatOverlay;
-    let (pa, pb) = (paths(&union(a)), paths(&union(b)));
-    if pa.is_empty() || pb.is_empty() {
-        return vec![];
-    }
-    from_shapes(pa.overlay(&pb, OverlayRule::Intersect, FillRule::NonZero))
+    clean(combine(&[weld(a), weld(b)], BoolOp::Intersect))
 }
 
 /// Region membership: inside an odd number of loops.
@@ -140,65 +102,44 @@ pub fn inside(cs: &[Contour], polys: &[Vec<V2>], p: V2) -> bool {
     n % 2 == 1
 }
 
+/// Does bridge `a` reach island `b`: a corner of one on the edge of the other, or right round it
+/// (a bridge can be wider than the dot it holds)?
+fn touching(a: &Contour, b: &Contour) -> bool {
+    let on = |a: &Contour, b: &Contour| a.verts.iter().any(|v| b.distance(v.p) < 0.1);
+    on(a, b) || on(b, a) || a.bbox().contains_box(&b.bbox())
+}
+
 /// Find pieces that would drop out (a loop of metal sitting inside a cut-out) and tie each one
 /// to the metal around it with bridges across the gap: vertical, plus horizontal for big ones.
 pub fn bridge_islands(metal: &[Contour], width: f64) -> (Vec<Contour>, usize) {
     let mut metal = union(metal);
     let mut added = 0;
     for _round in 0..6 {
-        let polys: Vec<Vec<V2>> = metal.iter().map(|c| c.flatten(TOL)).collect();
-        let areas: Vec<f64> = metal.iter().map(|c| c.area().abs()).collect();
-        // Depth of every loop: islands are outer loops (even depth ≥ 2).
-        let depth = |i: usize| -> usize {
-            let probe = metal[i].start();
-            (0..metal.len()).filter(|&j| j != i && areas[j] > areas[i] && metal[j].bbox().contains_box(&metal[i].bbox()) && point_in_poly(&polys[j], probe)).count()
-        };
+        let nest = nesting(&metal);
         let mut bridges: Vec<Contour> = vec![];
         for i in 0..metal.len() {
-            let d = depth(i);
+            // Islands are outer loops inside a cut-out: even depth, 2 or more.
+            let d = nest.depth[i];
             if d < 2 || d % 2 == 1 {
                 continue;
             }
-            // The cut-out (hole) it sits in: the smallest odd-depth loop around it.
-            let probe = metal[i].start();
-            let hole = (0..metal.len())
-                .filter(|&j| j != i && areas[j] > areas[i] && depth(j) % 2 == 1 && metal[j].bbox().contains_box(&metal[i].bbox()) && point_in_poly(&polys[j], probe))
-                .min_by(|&a, &b| areas[a].total_cmp(&areas[b]));
-            let Some(h) = hole else { continue };
+            let Some(h) = nest.parent[i] else { continue };
             let (ib, hb) = (metal[i].bbox(), metal[h].bbox());
             let c = ib.center();
             let mut strips = vec![Contour::rect(v2(c.x - width * 0.5, hb.min.y - 1.0), v2(c.x + width * 0.5, hb.max.y + 1.0))];
             if ib.w() > width * 12.0 || ib.w() > ib.h() * 1.6 {
                 strips.push(Contour::rect(v2(hb.min.x - 1.0, c.y - width * 0.5), v2(hb.max.x + 1.0, c.y + width * 0.5)));
             }
-            // Keep each strip inside this cut-out only.
-            let hole_region = vec![{
-                let mut k = metal[h].clone();
-                if !k.is_ccw() {
-                    k.reverse();
-                }
-                k
-            }];
-            // …and only across the gap: not over the island itself (or anything else sitting in
-            // the same cut-out), so a bridge spans just the cut it crosses.
-            let mut solid_inside: Vec<Contour> = vec![];
-            for k in 0..metal.len() {
-                if k == h {
-                    continue;
-                }
-                let dk = depth(k);
-                if dk >= 2 && dk % 2 == 0 && metal[h].bbox().contains_box(&metal[k].bbox()) && point_in_poly(&polys[h], metal[k].start()) {
-                    let mut c = metal[k].clone();
-                    if !c.is_ccw() {
-                        c.reverse();
-                    }
-                    solid_inside.push(c);
-                }
-            }
+            // Keep each strip inside this cut-out, and only across the gap: not over the island
+            // itself (or anything else sitting in the same cut-out).
+            let hole_region = [metal[h].clone()];
+            let solid_inside: Vec<Contour> = nest.children(h).map(|k| metal[k].clone()).collect();
             for st in strips {
                 let across = intersect(&[st], &hole_region);
                 let gap_only = if solid_inside.is_empty() { across } else { subtract(&across, &solid_inside) };
-                bridges.extend(gap_only);
+                // Only the pieces that reach this island: further along the strip they'd be bars
+                // that hold nothing.
+                bridges.extend(gap_only.into_iter().filter(|b| touching(b, &metal[i])));
             }
         }
         if bridges.is_empty() {
@@ -210,6 +151,91 @@ pub fn bridge_islands(metal: &[Contour], width: f64) -> (Vec<Contour>, usize) {
         metal = union_pieces(&pieces);
     }
     (metal, added)
+}
+
+/// Tie on pieces that sit loose outside the main one (the dot of an i, an apostrophe, a hyphen):
+/// each gets one bar to the nearest metal, straight up, down or sideways where that's about as
+/// short as any.
+pub fn tie_loose(metal: Vec<Contour>, width: f64) -> (Vec<Contour>, usize) {
+    let mut metal = metal;
+    let mut added = 0;
+    loop {
+        let nest = nesting(&metal);
+        let outer: Vec<usize> = (0..metal.len()).filter(|&i| nest.depth[i] == 0).collect();
+        let Some(&main) = outer.iter().max_by(|&&a, &&b| metal[a].area().abs().total_cmp(&metal[b].area().abs())) else { break };
+        let body = metal[main].flatten(TOL);
+        // The loose piece with the shortest way to the main one goes first: it may be what the
+        // next one is tied to.
+        let best = outer.iter().filter(|&&i| i != main).filter_map(|&i| tie_line(&metal[i].flatten(TOL), &body)).min_by(|a, b| (a.1 - a.0).len().total_cmp(&(b.1 - b.0).len()));
+        let Some((p, q, dir)) = best else { break };
+        // Half a width into the metal at both ends, so the bar is part of both.
+        let (p, q, n) = (p - dir * (width * 0.5), q + dir * (width * 0.5), v2(-dir.y, dir.x) * (width * 0.5));
+        let bar = Contour::polyline(&[p - n, q - n, q + n, p + n], true);
+        let next = union_pieces(&[metal.clone(), vec![bar]]);
+        let left = nesting(&next).depth.iter().filter(|d| **d == 0).count();
+        if left >= outer.len() {
+            break;
+        }
+        metal = next;
+        added += 1;
+    }
+    (metal, added)
+}
+
+/// Where a bar from loop `a` to loop `b` (one outside the other) should run: from, to, direction.
+fn tie_line(a: &[V2], b: &[V2]) -> Option<(V2, V2, V2)> {
+    let edges = |l: &[V2]| (0..l.len()).map(|i| (l[i], l[(i + 1) % l.len()])).collect::<Vec<_>>();
+    let (ea, eb) = (edges(a), edges(b));
+    // Nearest corner of one to an edge of the other, both ways round.
+    let mut near: Option<(V2, V2)> = None;
+    let mut offer = |p: V2, q: V2| {
+        if near.is_none_or(|(a, b)| (q - p).len() < (b - a).len()) {
+            near = Some((p, q));
+        }
+    };
+    let foot = |p: V2, (s, e): (V2, V2)| {
+        let d = e - s;
+        s + d * ((p - s).dot(d) / d.dot(d).max(1e-12)).clamp(0.0, 1.0)
+    };
+    for &p in a {
+        for &e in &eb {
+            offer(p, foot(p, e));
+        }
+    }
+    for &q in b {
+        for &e in &ea {
+            offer(foot(q, e), q);
+        }
+    }
+    let (p, q) = near?;
+    let mid = a.iter().fold(BBox::EMPTY, |b, p| b.union(&BBox { min: *p, max: *p })).center();
+    let short = (q - p).len();
+    // Straight through the middle of the piece looks better than corner to corner.
+    let mut straight: Option<(V2, V2)> = None;
+    for up in [true, false] {
+        let at = |l: &[(V2, V2)]| -> Vec<f64> {
+            l.iter().filter_map(|&(s, e)| {
+                let (u0, u1, w0, w1, m) = if up { (s.x, e.x, s.y, e.y, mid.x) } else { (s.y, e.y, s.x, e.x, mid.y) };
+                ((u0 > m) != (u1 > m)).then(|| w0 + (w1 - w0) * (m - u0) / (u1 - u0))
+            }).collect()
+        };
+        for &w in &at(&ea) {
+            for &z in &at(&eb) {
+                let (s, e) = if up { (v2(mid.x, w), v2(mid.x, z)) } else { (v2(w, mid.y), v2(z, mid.y)) };
+                if (e - s).len() <= short * 1.5 + 0.5 && straight.is_none_or(|(a, b)| (e - s).len() < (b - a).len()) {
+                    straight = Some((s, e));
+                }
+            }
+        }
+    }
+    let (p, q) = straight.unwrap_or((p, q));
+    let dir = if (q - p).len() > 1e-6 { (q - p).norm() } else { (q - mid).norm() };
+    Some((p, q, dir))
+}
+
+/// A length for a message, in both units (makers don't know which the drawing uses).
+fn both(mm: f64) -> String {
+    format!("{:.2}\" ({:.1} mm)", mm / 25.4, mm)
 }
 
 fn bbox_of(cs: &[Contour]) -> BBox {
@@ -308,7 +334,7 @@ pub struct Made {
 /// A size setting must be a real number within sensible limits (mm).
 fn check_size(what: &str, v: f64, lo: f64, hi: f64) -> Result<(), String> {
     if !v.is_finite() || v < lo || v > hi {
-        return Err(format!("{what} must be between {:.2}\" and {:.0}\"", lo / 25.4, hi / 25.4));
+        return Err(format!("{what} must be between {} and {}", both(lo), both(hi)));
     }
     Ok(())
 }
@@ -349,8 +375,13 @@ pub fn make_sign(fonts: &FontLib, o: &SignOpts) -> Result<Made, String> {
         let need = if o.border == SignBorder::Double { (1.5 * web + o.hole_d * 0.5) / 0.55 } else { o.hole_d + 2.0 * web };
         if m < need {
             m = need;
-            notes.push(format!("Margin widened to {:.2}\" to fit the mounting holes", m / 25.4));
+            notes.push(format!("Margin widened to {} to fit the mounting holes", both(m)));
         }
+    }
+    // The frame line of a double border keeps a full `web` of metal between it and the letters.
+    if o.style == SignStyle::CutOut && o.border == SignBorder::Double && m < 2.0 * web / 0.55 {
+        m = 2.0 * web / 0.55;
+        notes.push(format!("Margin widened to {} to fit the double border", both(m)));
     }
     if o.style == SignStyle::Connected && o.border == SignBorder::None && o.holes > 2 {
         notes.push("Letters without a border take 2 mounting holes, at the ends of the bottom rail".into());
@@ -469,6 +500,10 @@ pub fn make_sign(fonts: &FontLib, o: &SignOpts) -> Result<Made, String> {
     if n > 0 {
         notes.push(format!("{n} bridge(s) added so letter centres and the middle don't fall out"));
     }
+    let (metal, n) = tie_loose(metal, web);
+    if n > 0 {
+        notes.push(format!("{n} bar(s) added to hold loose bits (dots, accents, hyphens)"));
+    }
     let bb = bbox_of(&metal);
     Ok(Made { contours: clean(translate(metal, -bb.min)), notes })
 }
@@ -576,10 +611,17 @@ pub fn make_monogram(fonts: &FontLib, o: &MonogramOpts) -> Result<Made, String> 
         }
         let mut cap = o.name_size;
         let mut name = text_shapes(fonts, o.name.trim(), &o.family, o.bold, cap, Align::Center);
-        let nw = bbox_of(&name).w();
-        if nw > max_text_w {
-            cap *= max_text_w / nw;
-            notes.push(format!("Name shrunk to {:.2}\" tall to fit the banner", cap / 25.4));
+        // The longer of the two lines has to stay clear of the ends and of the notches in them,
+        // or a letter opens into the notch and its centre drops out. The notches get smaller
+        // with the letters (the banner is as tall as its text).
+        let has_sub = !o.subtitle.trim().is_empty();
+        let sub_w = if has_sub { bbox_of(&text_shapes(fonts, o.subtitle.trim(), &o.family, o.bold, cap * 0.45, Align::Center)).w() } else { 0.0 };
+        let per_cap = bbox_of(&name).w().max(sub_w) / cap.max(1e-6);
+        let tall = if has_sub { 1.8 } else { 1.0 };
+        let fits = (max_text_w / per_cap.max(1e-6)).min((bw - 2.0 * o.web.max(1.0) - 1.4 * pad) / (per_cap + 0.7 * tall));
+        if cap > fits {
+            cap = fits;
+            notes.push(format!("Name shrunk to {} tall to fit the banner", both(cap)));
             name = text_shapes(fonts, o.name.trim(), &o.family, o.bold, cap, Align::Center);
         }
         let sub_cap = cap * 0.45;
@@ -639,6 +681,10 @@ pub fn make_monogram(fonts: &FontLib, o: &MonogramOpts) -> Result<Made, String> 
     let (metal, n) = bridge_islands(&metal, o.web.max(1.0));
     if n > 0 {
         notes.push(format!("{n} bridge(s) added so letter centres don't fall out"));
+    }
+    let (metal, n) = tie_loose(metal, o.web.max(1.0));
+    if n > 0 {
+        notes.push(format!("{n} bar(s) added to hold loose bits (dots, accents, hyphens)"));
     }
     let bb = bbox_of(&metal);
     Ok(Made { contours: clean(translate(metal, -bb.min)), notes })
@@ -790,6 +836,51 @@ mod tests {
                 let (outers, isl) = islands(&m.contours);
                 assert_eq!(isl, 0, "{style:?}/{border:?}: islands left");
                 assert_eq!(outers, 1, "{style:?}/{border:?}: {outers} separate pieces");
+            }
+        }
+    }
+
+    /// Dots, accents, hyphens and quotes hang on nothing without a frame: they're tied on.
+    #[test]
+    fn loose_bits_of_letters_are_tied_on() {
+        let Some(f) = fonts() else { return };
+        for (line1, line2) in [("Jo-Ann's", ""), ("Ñandú i!", "est. 1999"), ("B:B;", "% & @")] {
+            for top_rail in [false, true] {
+                let o = SignOpts { style: SignStyle::Connected, border: SignBorder::None, line1: line1.into(), line2: line2.into(), top_rail, ..Default::default() };
+                let m = make_sign(&f, &o).unwrap();
+                assert_eq!(islands(&m.contours), (1, 0), "{line1:?} top rail {top_rail}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_double_border_stays_off_the_letters() {
+        let Some(f) = fonts() else { return };
+        let o = SignOpts { border: SignBorder::Double, line1: "HHH".into(), line2: String::new(), margin: 1.0, web: 6.0, holes: 0, ..Default::default() };
+        let m = make_sign(&f, &o).unwrap();
+        assert!(m.notes.iter().any(|n| n.contains("double border")), "{:?}", m.notes);
+        assert_eq!(islands(&m.contours), (1, 0));
+        // Frame line pieces and letters are all openings of their own, a web apart.
+        let holes: Vec<&Contour> = m.contours.iter().filter(|c| !c.is_ccw()).collect();
+        for (i, a) in holes.iter().enumerate() {
+            for b in &holes[i + 1..] {
+                let gap = a.flatten(0.05).iter().map(|p| b.distance(*p)).fold(f64::INFINITY, f64::min);
+                assert!(gap > 3.0, "openings only {gap} mm apart");
+            }
+        }
+    }
+
+    /// A long name mustn't reach the notches in the banner's ends: its first letter opened into
+    /// one and the letter's centre fell out.
+    #[test]
+    fn long_names_stay_clear_of_the_notches() {
+        let Some(f) = fonts() else { return };
+        for (name, sub) in [("O'BRIEN-WASHINGTON", ""), ("OO", "ESTABLISHED IN NINETEEN NINETY NINE"), ("OSBOURNE-DOO", "EST. 2024")] {
+            for ring in [true, false] {
+                let o = MonogramOpts { initial: "S".into(), name: name.into(), subtitle: sub.into(), ring, holes: 0, ..Default::default() };
+                let m = make_monogram(&f, &o).unwrap();
+                assert_eq!(islands(&m.contours), (1, 0), "{name:?} {sub:?} ring {ring}");
+                assert!(!m.notes.iter().any(|n| n.contains("loose")), "{:?}", m.notes);
             }
         }
     }

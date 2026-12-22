@@ -2,10 +2,12 @@
 //! the table. One list shared by the app's Design check, the check before saving G-code and the
 //! API, so they never disagree.
 
-use crate::cam::{CutSide, Tool, Toolpath};
-use crate::doc::{Document, Id};
-use crate::geom::{BBox, Contour, V2, v2};
-use crate::library::{self, Machine};
+use crate::cam::{AdjustKind, CutSide, Tool, Toolpath};
+use crate::doc::{Document, Entity, Id};
+use crate::geom::{BBox, Contour, v2};
+use crate::library::{self, Library, Machine};
+use crate::region;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Level {
@@ -52,7 +54,7 @@ pub fn ops_cutting(doc: &Document, layer: Id) -> Vec<usize> {
 }
 
 /// Operation `oi`'s cut chart is for another material or thickness than the sheet (None when
-/// it matches, or when the entry's name doesn't say what it's for). Cheap: fine every frame.
+/// it matches, or when the row doesn't say what it's for). Cheap: fine every frame.
 pub fn chart_mismatch(doc: &Document, oi: usize, tools: &[Tool]) -> Option<Finding> {
     let op = doc.operations.get(oi)?;
     let u = doc.units;
@@ -62,41 +64,60 @@ pub fn chart_mismatch(doc: &Document, oi: usize, tools: &[Tool]) -> Option<Findi
     if !op.enabled || op.side == CutSide::OnLine || doc.sheet.thickness <= 0.0 {
         return None;
     }
-    let (_, mat, th) = library::tool_spec(&t.name)?;
-    if library::same_material(&mat, &doc.sheet.material) && library::same_thickness(th, doc.sheet.thickness) {
+    if !t.has_spec() || (library::same_material(&t.material, &doc.sheet.material) && library::same_thickness(t.thickness, doc.sheet.thickness)) {
         return None;
     }
     let sheet = library::thickness_name(&doc.sheet.material, doc.sheet.thickness).unwrap_or_else(|| len(doc.sheet.thickness));
-    let chart = library::thickness_name(&mat, th).unwrap_or_else(|| len(th));
+    let chart = library::thickness_name(&t.material, t.thickness).unwrap_or_else(|| len(t.thickness));
     let mut f = Finding::new(
         Level::Warn,
         format!(
             "Operation \"{name}\" uses the cut chart for {chart} {}, but the sheet is {sheet} {}: wrong speed and amps (it may not cut through, or it will warp the sheet).",
-            mat.to_lowercase(),
+            t.material.to_lowercase(),
             doc.sheet.material.to_lowercase()
         ),
         vec![],
     );
-    if let Some(better) = library::tool_for_sheet(tools, &t.name, &doc.sheet.material, doc.sheet.thickness) {
+    if let Some(better) = library::tool_for_sheet(tools, t, &doc.sheet.material, doc.sheet.thickness) {
         f.fix = Some(Fix::UseChart { op: oi, tool: better.name.clone() });
     }
     Some(f)
 }
 
-/// Everything to check before cutting. `tp` is the toolpath of this document; `tools` is the
-/// cut-chart library (for spotting typos and sheet/chart mismatches).
-pub fn job_check(doc: &Document, tp: &Toolpath, machine: Option<&Machine>, tools: &[Tool]) -> Vec<Finding> {
+/// Everything to check before cutting. `tp` is the toolpath of this document.
+pub fn job_check(doc: &Document, tp: &Toolpath, lib: &Library) -> Vec<Finding> {
     let mut out: Vec<Finding> = vec![];
+    let tools = &lib.tools;
     let u = doc.units;
     let len = |mm: f64| format!("{} {}", u.fmt(mm), u.suffix());
     let feed = |mm_min: f64| format!("{:.0} {}", u.from_mm(mm_min), u.feed_suffix());
 
+    // Which table, and how to talk to it. Without either there's no program to write.
+    let machine: Option<&Machine> = match lib.machine_of(doc) {
+        Ok(m) => {
+            match lib.post_of(m) {
+                Err(e) => out.push(Finding::new(Level::Block, e, vec![])),
+                Ok(p) => {
+                    let bad = p.problems();
+                    if !bad.is_empty() {
+                        out.push(Finding::new(Level::Block, format!("The post-processor \"{}\" has mistakes in it: {}. Fix them in the Posts window.", p.name, bad.join("; ")), vec![]));
+                    }
+                }
+            }
+            Some(m)
+        }
+        Err(e) => {
+            out.push(Finding::new(Level::Block, e, vec![]));
+            None
+        }
+    };
+
     // What gets cut, and by which operations.
-    let mut cut_ids: Vec<Id> = vec![];
+    let mut cut: Vec<&Entity> = vec![];
     let mut no_op: Vec<Id> = vec![];
     let mut reference: Vec<Id> = vec![];
     let mut hidden: Vec<(String, usize)> = vec![];
-    let mut ops_of: std::collections::HashMap<Id, Vec<usize>> = Default::default();
+    let mut ops_of: HashMap<Id, Vec<usize>> = HashMap::new();
     for e in &doc.entities {
         if e.contours.is_empty() {
             continue;
@@ -119,13 +140,13 @@ pub fn job_check(doc: &Document, tp: &Toolpath, machine: Option<&Machine>, tools
                 None => hidden.push((l.name.clone(), 1)),
             }
         }
-        cut_ids.push(e.id);
+        cut.push(e);
         ops_of.insert(e.id, ops);
     }
 
     if !doc.operations.iter().any(|o| o.enabled) {
         out.push(Finding::new(Level::Block, "No cut operation is turned on, so nothing would be cut. Turn one on in the Operations tab.".into(), vec![]));
-    } else if cut_ids.is_empty() && !doc.entities.is_empty() {
+    } else if cut.is_empty() && !doc.entities.is_empty() {
         out.push(Finding::new(
             Level::Block,
             format!("None of the {} shapes will be cut: they're on reference layers or on layers no operation cuts. Turn on ✂ for their layer (Objects ▸ Layers) or add the layer to an operation.", doc.entities.len()),
@@ -134,9 +155,11 @@ pub fn job_check(doc: &Document, tp: &Toolpath, machine: Option<&Machine>, tools
     }
 
     // Off the table: the torch would run into the end stops.
+    let mut told: HashSet<Id> = HashSet::new();
     if let Some(m) = machine {
-        let off: Vec<Id> = doc.off_bed(m.bed_w, m.bed_h).into_iter().filter(|id| cut_ids.contains(id)).collect();
+        let off: Vec<Id> = doc.off_bed(m.bed_w, m.bed_h).into_iter().filter(|id| ops_of.contains_key(id)).collect();
         if !off.is_empty() {
+            told.extend(&off);
             out.push(Finding::new(
                 Level::Block,
                 format!("{} shape(s) are outside the table's cutting area ({} × {}): the torch would run into the end of its travel. Move them onto the sheet or use Nest (parts Nest couldn't fit wait below the sheet: delete them or add a sheet).", off.len(), len(m.bed_w), len(m.bed_h)),
@@ -145,30 +168,21 @@ pub fn job_check(doc: &Document, tp: &Toolpath, machine: Option<&Machine>, tools
         }
     }
     // Off the sheet: cutting air, and height control can dive off the edge.
-    let sheets: Vec<BBox> = (0..doc.sheet_count.max(1))
-        .map(|k| {
-            let o = doc.sheet_origin(k);
-            BBox::from_pts(o, o + v2(doc.sheet.w, doc.sheet.h))
-        })
-        .collect();
-    let eps = 1e-3;
-    let off_sheet: Vec<Id> = doc
-        .entities
-        .iter()
-        .filter(|e| cut_ids.contains(&e.id))
-        .filter(|e| {
-            let bb = e.bbox();
-            !bb.is_empty() && !sheets.iter().any(|s| bb.min.x >= s.min.x - eps && bb.min.y >= s.min.y - eps && bb.max.x <= s.max.x + eps && bb.max.y <= s.max.y + eps)
-        })
-        .map(|e| e.id)
-        .collect();
+    let sheet = BBox::from_pts(v2(0.0, 0.0), v2(doc.sheet.w, doc.sheet.h));
+    let on_sheet = |bb: &BBox| {
+        let o = doc.sheet_origin(doc.nearest_sheet(bb.center()));
+        sheet.expand(1e-3).contains_box(&BBox { min: bb.min - o, max: bb.max - o })
+    };
+    let off_sheet: Vec<Id> = cut.iter().filter(|e| !e.bbox().is_empty() && !on_sheet(&e.bbox())).map(|e| e.id).collect();
     if !off_sheet.is_empty() {
+        told.extend(&off_sheet);
         out.push(Finding::new(
             Level::Warn,
             format!("{} shape(s) hang off the sheet: the torch would cut air there and the height control can dive at the edge. Parts Nest couldn't fit are parked beside the sheet; delete them or add a sheet.", off_sheet.len()),
             off_sheet,
         ));
     }
+    out.extend(path_past_the_edge(doc, tp, machine, &told));
 
     // Each operation's settings.
     let has_z = machine.is_none_or(|m| m.has_z);
@@ -226,7 +240,7 @@ pub fn job_check(doc: &Document, tp: &Toolpath, machine: Option<&Machine>, tools
     for (name, n) in &hidden {
         out.push(Finding::new(Level::Warn, format!("Layer \"{name}\" is hidden, but its {n} shape(s) WILL be cut. Turn off ✂ for the layer if they shouldn't be."), vec![]));
     }
-    if !no_op.is_empty() && !cut_ids.is_empty() {
+    if !no_op.is_empty() && !cut.is_empty() {
         out.push(Finding::new(Level::Warn, format!("{} shape(s) aren't on a layer any operation cuts, so they won't be cut.", no_op.len()), no_op));
     }
     if !reference.is_empty() {
@@ -238,7 +252,10 @@ pub fn job_check(doc: &Document, tp: &Toolpath, machine: Option<&Machine>, tools
     let mut open = vec![];
     let mut sub_kerf = vec![];
     let mut tiny_holes = vec![];
-    for e in doc.entities.iter().filter(|e| cut_ids.contains(&e.id)) {
+    // Details the hole groups already deal with (a pilot hole, a drill mark) are listed below.
+    let place = |id: Id, b: &BBox| (id, [b.min.x, b.min.y, b.max.x, b.max.y].map(|v| (v * 1000.0).round() as i64));
+    let handled: HashSet<_> = tp.adjusted.iter().filter(|a| !matches!(a.kind, AdjustKind::Skipped | AdjustKind::NarrowGap | AdjustKind::NarrowNeck)).map(|a| place(a.entity, &a.bbox)).collect();
+    for e in &cut {
         let ops = &ops_of[&e.id];
         let on_line = ops.iter().all(|&i| doc.operations[i].side == CutSide::OnLine);
         let kerf = ops.iter().map(|&i| doc.operations[i].tool.kerf).fold(0.0, f64::max);
@@ -248,6 +265,9 @@ pub fn job_check(doc: &Document, tp: &Toolpath, machine: Option<&Machine>, tools
             }
             let bb = c.bbox();
             let size = bb.w().min(bb.h());
+            if handled.contains(&place(e.id, &bb)) {
+                continue;
+            }
             if c.closed && !on_line && size < kerf * 1.2 {
                 sub_kerf.push(e.id);
             } else if c.closed && size < thick.max(0.1) {
@@ -275,57 +295,104 @@ pub fn job_check(doc: &Document, tp: &Toolpath, machine: Option<&Machine>, tools
             tiny_holes,
         ));
     }
-    // Duplicates stacked on top of each other: cut twice.
-    let cut_ents: Vec<&crate::doc::Entity> = doc.entities.iter().filter(|e| cut_ids.contains(&e.id)).collect();
-    let mut dups = vec![];
-    for (i, a) in cut_ents.iter().enumerate().take(3000) {
-        for b in &cut_ents[i + 1..] {
-            if a.contours.len() == b.contours.len()
-                && a.contours.iter().zip(&b.contours).all(|(x, y)| x.verts.len() == y.verts.len() && x.bbox().min.near(y.bbox().min, 1e-3) && x.bbox().max.near(y.bbox().max, 1e-3) && (x.area() - y.area()).abs() < 1e-3)
-            {
-                dups.push(b.id);
-            }
-        }
-    }
-    dups.dedup();
-    if !dups.is_empty() {
-        out.push(Finding::new(Level::Warn, format!("{} duplicate shape(s) sit exactly on top of others: they'd be cut twice. Modify ▸ Combine ▸ Remove duplicates.", dups.len()), dups));
-    }
-    // Pieces that drop free inside cut-outs (letter centres).
-    {
-        let loops: Vec<(Id, &Contour, Vec<V2>)> = cut_ents.iter().flat_map(|e| e.contours.iter().filter(|c| c.closed).map(move |c| (e.id, c, c.flatten(0.2)))).collect();
-        if loops.len() < 3000 {
-            let mut islands = vec![];
-            for (i, (id, c, _)) in loops.iter().enumerate() {
-                let probe = c.start();
-                let depth = loops
-                    .iter()
-                    .enumerate()
-                    .filter(|(j, (_, o, poly))| *j != i && o.area().abs() > c.area().abs() && o.bbox().contains_box(&c.bbox()) && crate::geom::point_in_poly(poly, probe))
-                    .count();
-                if depth >= 2 && depth % 2 == 0 {
-                    islands.push(*id);
-                }
-            }
-            islands.dedup();
-            if !islands.is_empty() {
-                out.push(Finding::new(
-                    Level::Info,
-                    format!("{} piece(s) sit inside cut-outs and will drop free (letter centres like O, A, e?). Use Modify ▸ Bridges if they should stay.", islands.len()),
-                    islands,
-                ));
-            }
-        }
+    // Pieces that drop free inside cut-outs (letter centres). Copies drawn on top of each other
+    // are the toolpath's own warning: it cuts them once.
+    let loops: Vec<(Id, &Contour)> = cut.iter().flat_map(|e| e.contours.iter().filter(|c| c.closed).map(move |c| (e.id, c))).collect();
+    let outlines: Vec<&Contour> = loops.iter().map(|l| l.1).collect();
+    let copy = region::duplicates(&outlines);
+    let single: Vec<usize> = (0..loops.len()).filter(|&i| copy[i].is_none()).collect();
+    let nest = region::nesting(&single.iter().map(|&i| outlines[i]).collect::<Vec<_>>());
+    let mut islands: Vec<Id> = single.iter().zip(&nest.depth).filter(|(_, d)| **d >= 2 && **d % 2 == 0).map(|(&i, _)| loops[i].0).collect();
+    islands.dedup();
+    if !islands.is_empty() {
+        out.push(Finding::new(
+            Level::Info,
+            format!("{} piece(s) sit inside cut-outs and will drop free (letter centres like O, A, e?). Use Modify ▸ Bridges if they should stay.", islands.len()),
+            islands,
+        ));
     }
 
     for w in &tp.warnings {
-        out.push(Finding::new(Level::Warn, w.clone(), vec![]));
+        out.push(Finding::new(Level::Warn, w.msg.clone(), w.ids.clone()));
     }
     if !tp.adjusted.is_empty() {
         let ids: Vec<Id> = tp.adjusted.iter().map(|a| a.entity).collect();
         out.push(Finding::new(Level::Info, format!("{} small detail(s) get a special cut (pilot hole, drill mark or best effort). They're boxed in pink; the ⚑ list says what happens to each.", tp.adjusted.len()), ids));
     }
-    out.sort_by(|a, b| b.level.cmp(&a.level));
+    out.sort_by_key(|f| std::cmp::Reverse(f.level));
+    out
+}
+
+/// Cuts whose shape is fine but whose torch path isn't: outlines are cut half a kerf outside the
+/// line and the lead-in starts further out still, so a part in the very corner of the sheet sends
+/// the torch past it. `told` are shapes already reported for being off the sheet or table.
+fn path_past_the_edge(doc: &Document, tp: &Toolpath, machine: Option<&Machine>, told: &HashSet<Id>) -> Vec<Finding> {
+    let len = |mm: f64| format!("{} {}", doc.units.fmt(mm), doc.units.suffix());
+    const EPS: f64 = 0.01;
+    let mut out = vec![];
+    let mut past_table: Vec<Id> = vec![];
+    let mut past_sheet: Vec<Id> = vec![];
+    let (mut over_table, mut over_sheet, mut behind) = (0.0f64, 0.0f64, 0.0f64);
+    let mut reach: HashMap<usize, (BBox, Vec<Id>)> = HashMap::new();
+    for c in &tp.cuts {
+        let mut bb = BBox::from_pts(c.pierce, c.pierce);
+        for s in c.segs() {
+            bb = bb.union(&s.bbox());
+        }
+        // The sheet the program puts this cut on: its shape's.
+        let k = doc.entity(c.entity).map(|e| doc.nearest_sheet(e.bbox().center())).unwrap_or(0);
+        let o = doc.sheet_origin(k);
+        let bb = BBox { min: bb.min - o, max: bb.max - o };
+        let r = reach.entry(k).or_insert((BBox::EMPTY, vec![]));
+        r.0 = r.0.union(&bb);
+        r.1.push(c.entity);
+        if told.contains(&c.entity) {
+            continue;
+        }
+        if let Some(m) = machine {
+            let over = (bb.max.x - m.bed_w).max(bb.max.y - m.bed_h);
+            if over > EPS {
+                over_table = over_table.max(over);
+                past_table.push(c.entity);
+                continue;
+            }
+        }
+        let back = (-bb.min.x).max(-bb.min.y);
+        let over = back.max(bb.max.x - doc.sheet.w).max(bb.max.y - doc.sheet.h);
+        if over > EPS {
+            over_sheet = over_sheet.max(over);
+            behind = behind.max(back);
+            past_sheet.push(c.entity);
+        }
+    }
+    past_table.dedup();
+    past_sheet.dedup();
+    if let Some(m) = machine
+        && !past_table.is_empty()
+    {
+        out.push(Finding::new(
+            Level::Block,
+            format!("The torch path of {} shape(s) runs {} past the end of the table ({} × {}): the shape fits, but the kerf and lead-in are outside it. Move them in by that much, or put the lead-in somewhere else.", past_table.len(), len(over_table), len(m.bed_w), len(m.bed_h)),
+            past_table,
+        ));
+    } else if let Some(m) = machine
+        && let Some((_, (bb, ids))) = reach.into_iter().find(|(_, (bb, ids))| !ids.iter().any(|i| told.contains(i)) && (bb.w() > m.bed_w + EPS || bb.h() > m.bed_h + EPS))
+    {
+        // Each end is only just over, but together it's more than the machine can travel.
+        out.push(Finding::new(
+            Level::Block,
+            format!("With kerf and lead-ins this job needs {} × {} of travel, and the table only has {} × {}. Move the parts closer together or put the lead-ins inside.", len(bb.w()), len(bb.h()), len(m.bed_w), len(m.bed_h)),
+            ids,
+        ));
+    }
+    if !past_sheet.is_empty() {
+        let zero = if behind > EPS { format!(" Zeroed in the table's corner, the torch would also run {} into the end stop.", len(behind)) } else { String::new() };
+        out.push(Finding::new(
+            Level::Warn,
+            format!("The torch path of {} shape(s) runs up to {} off the edge of the sheet (kerf and lead-in): it would pierce or cut air there.{zero} Move them in from the edge.", past_sheet.len(), len(over_sheet)),
+            past_sheet,
+        ));
+    }
     out
 }
 
@@ -339,6 +406,7 @@ mod tests {
         d.sheet.w = 48.0 * 25.4;
         d.sheet.h = 30.0 * 25.4;
         d.sheet.thickness = 0.0598 * 25.4;
+        d.machine = library::builtin_machines().into_iter().find(|m| m.has_z).unwrap().name;
         d.operations.push(crate::cam::Operation::default());
         let l = d.default_layer();
         for c in shapes {
@@ -347,39 +415,34 @@ mod tests {
         d
     }
 
-    fn machine() -> Machine {
-        library::builtin_machines().into_iter().find(|m| m.has_z).unwrap()
+    fn check(d: &Document) -> Vec<Finding> {
+        job_check(d, &crate::cam::generate(d), &Library::builtin())
     }
 
     #[test]
     fn checks_catch_the_dangerous_things() {
-        let tools = library::builtin_tools();
         // A clean job: nothing blocks or warns.
         let d = doc_with(vec![Contour::rect(v2(25.0, 25.0), v2(125.0, 75.0))]);
-        let tp = crate::cam::generate(&d);
-        let f = job_check(&d, &tp, Some(&machine()), &tools);
+        let f = check(&d);
         assert!(f.iter().all(|f| f.level == Level::Info), "{f:?}");
 
         // Off the table blocks.
         let d = doc_with(vec![Contour::rect(v2(3000.0, 25.0), v2(3100.0, 75.0))]);
-        let tp = crate::cam::generate(&d);
-        let f = job_check(&d, &tp, Some(&machine()), &tools);
+        let f = check(&d);
         assert!(f.iter().any(|f| f.level == Level::Block && f.msg.contains("cutting area")), "{f:?}");
 
         // Pierce height below cut height blocks; a 10× feed typo warns.
         let mut d = doc_with(vec![Contour::rect(v2(25.0, 25.0), v2(125.0, 75.0))]);
         d.operations[0].tool.pierce_height = 0.5;
         d.operations[0].tool.feed *= 10.0;
-        let tp = crate::cam::generate(&d);
-        let f = job_check(&d, &tp, Some(&machine()), &tools);
+        let f = check(&d);
         assert!(f.iter().any(|f| f.level == Level::Block && f.msg.contains("pierce height")), "{f:?}");
         assert!(f.iter().any(|f| f.level == Level::Warn && f.msg.contains("cut chart's")), "{f:?}");
 
         // 1/4" plate on the 16 ga chart: warned, with the right entry offered.
         let mut d = doc_with(vec![Contour::rect(v2(25.0, 25.0), v2(125.0, 75.0))]);
         d.sheet.thickness = 0.25 * 25.4;
-        let tp = crate::cam::generate(&d);
-        let f = job_check(&d, &tp, Some(&machine()), &tools);
+        let f = check(&d);
         let m = f.iter().find(|f| f.msg.contains("cut chart for")).expect("mismatch found");
         assert_eq!(m.fix, Some(Fix::UseChart { op: 0, tool: "CUT60 · Mild steel 1/4\"".into() }));
 
@@ -387,15 +450,47 @@ mod tests {
         let mut d = doc_with(vec![Contour::rect(v2(25.0, 25.0), v2(125.0, 75.0))]);
         let l = d.default_layer();
         d.layers.iter_mut().find(|x| x.id == l).unwrap().visible = false;
-        let tp = crate::cam::generate(&d);
-        let f = job_check(&d, &tp, Some(&machine()), &tools);
+        let f = check(&d);
         assert!(f.iter().any(|f| f.level == Level::Warn && f.msg.contains("hidden")), "{f:?}");
         let mut d = doc_with(vec![Contour::rect(v2(25.0, 25.0), v2(125.0, 75.0))]);
         let r = d.layer_named("BEND_LINES");
         d.add_entity(r, vec![Contour::polyline(&[v2(30.0, 30.0), v2(30.0, 60.0)], false)], None);
-        let tp = crate::cam::generate(&d);
-        let f = job_check(&d, &tp, Some(&machine()), &tools);
+        let f = check(&d);
         assert!(f.iter().all(|f| f.level == Level::Info), "{f:?}");
         assert!(f.iter().any(|f| f.msg.contains("reference layers")), "{f:?}");
+    }
+
+    #[test]
+    fn the_whole_torch_path_has_to_fit_not_just_the_shape() {
+        let m = library::builtin_machines().into_iter().find(|m| m.has_z).unwrap();
+        let blocks = |d: &Document| check(d).into_iter().filter(|f| f.level == Level::Block).map(|f| f.msg).collect::<Vec<_>>();
+        // Right up to the far edge of the table: the outside cut is past it.
+        let mut d = doc_with(vec![Contour::rect(v2(m.bed_w - 60.0, 50.0), v2(m.bed_w - 0.1, 100.0))]);
+        (d.sheet.w, d.sheet.h) = (m.bed_w, m.bed_h);
+        assert!(blocks(&d).iter().any(|b| b.contains("past the end of the table")), "{:?}", blocks(&d));
+        // The same part an inch further in is fine.
+        let d = doc_with(vec![Contour::rect(v2(m.bed_w - 90.0, 50.0), v2(m.bed_w - 30.0, 100.0))]);
+        assert!(blocks(&d).is_empty(), "{:?}", blocks(&d));
+        // In the corner of the second sheet: measured from that sheet, not the first.
+        let mut d = doc_with(vec![]);
+        d.sheet_count = 2;
+        let o = d.sheet_origin(1);
+        let l = d.default_layer();
+        let id = d.add_entity(l, vec![Contour::rect(o, o + v2(50.0, 50.0))], None);
+        let f = check(&d);
+        let w = f.iter().find(|f| f.msg.contains("off the edge of the sheet")).expect("lead-in off the sheet");
+        assert_eq!((w.level, w.ids.clone()), (Level::Warn, vec![id]));
+        assert!(w.msg.contains("end stop"), "{}", w.msg);
+    }
+
+    #[test]
+    fn a_missing_machine_or_post_stops_the_job() {
+        let mut d = doc_with(vec![Contour::rect(v2(25.0, 25.0), v2(125.0, 75.0))]);
+        let tp = crate::cam::generate(&d);
+        let mut lib = Library::builtin();
+        lib.posts.retain(|p| !p.name.contains("FireControl"));
+        assert!(job_check(&d, &tp, &lib).iter().any(|f| f.level == Level::Block && f.msg.contains("post-processor")));
+        d.machine = "Dad's table".into();
+        assert!(check(&d).iter().any(|f| f.level == Level::Block && f.msg.contains("Dad's table")));
     }
 }

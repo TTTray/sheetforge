@@ -9,7 +9,7 @@ Both integrations hand SheetForge a DXF the same way:
    file in its config folder; the add-ins read it from there).
 2. **Through the inbox folder** otherwise: `~/SheetForge/Inbox` (Windows:
    `%USERPROFILE%\SheetForge\Inbox`). SheetForge imports whatever lands there as soon as it's
-   running, then moves the file to `Inbox/imported`. A project (`.sfg`) dropped there adds its shapes
+   running, then moves the file to `Inbox/imported` (or `Inbox/failed` if it can't be read). A project (`.sfg`) dropped there adds its shapes
    to the drawing; it never replaces the one you're working on. To use another folder (for example a synced
    or network folder shared between two PCs), set it in **File ▸ Inbox folder**.
 

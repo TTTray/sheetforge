@@ -86,7 +86,7 @@ fn arc_fits(pts: &[V2], i: usize, j: usize, tol: f64) -> Option<f64> {
         while d < -std::f64::consts::PI {
             d += std::f64::consts::TAU;
         }
-        if total != 0.0 && d.signum() != (total as f64).signum() && d.abs() > 1e-9 {
+        if total != 0.0 && (d < 0.0) != (total < 0.0) && d.abs() > 1e-9 {
             return None;
         }
         // Points must be reasonably spaced; a big jump means we are skipping geometry.
@@ -231,10 +231,14 @@ pub fn fillet_vertex(c: &Contour, vi: usize, r: f64, chamfer: bool) -> Contour {
 }
 
 /// Round (or chamfer) every sharp line-line corner of a contour.
-pub fn fillet_corners(c: &Contour, r: f64, chamfer: bool) -> Contour {
+///
+/// Also returns how many corners were rounded, and how many of those got a smaller radius
+/// because the edges beside them are too short for the full one.
+pub fn fillet_corners(c: &Contour, r: f64, chamfer: bool) -> (Contour, usize, usize) {
     let n = c.verts.len();
+    let (mut rounded, mut smaller) = (0, 0);
     if n < 3 || r <= 0.0 {
-        return c.clone();
+        return (c.clone(), 0, 0);
     }
     let mut out: Vec<Vertex> = Vec::with_capacity(n * 2);
     for i in 0..n {
@@ -264,6 +268,8 @@ pub fn fillet_corners(c: &Contour, r: f64, chamfer: bool) -> Contour {
             out.push(v);
             continue;
         }
+        rounded += 1;
+        smaller += (t < r * half - 1e-9) as usize;
         let p_in = v.p - d0 * t;
         let p_out = v.p + d1 * t;
         out.push(Vertex { p: p_in, b: if chamfer { 0.0 } else { (turn / 4.0).tan() } });
@@ -271,7 +277,7 @@ pub fn fillet_corners(c: &Contour, r: f64, chamfer: bool) -> Contour {
     }
     let mut res = Contour::new(out, c.closed);
     res.cleanup(1e-9);
-    res
+    (res, rounded, smaller)
 }
 
 /// Re-fit a contour with fewer lines/arcs within `tol` (cleans up traced or dense imported art).
@@ -290,11 +296,11 @@ mod more_tests {
     #[test]
     fn fillet_square() {
         let sq = Contour::rect(v2(0.0, 0.0), v2(10.0, 10.0));
-        let f = fillet_corners(&sq, 2.0, false);
+        let f = fillet_corners(&sq, 2.0, false).0;
         assert_eq!(f.verts.len(), 8);
         let want = 100.0 - (4.0 - std::f64::consts::PI) * 4.0;
         assert!((f.area() - want).abs() < 1e-9, "{}", f.area());
-        let ch = fillet_corners(&sq, 2.0, true);
+        let ch = fillet_corners(&sq, 2.0, true).0;
         assert!((ch.area() - (100.0 - 4.0 * 2.0)).abs() < 1e-9);
     }
 }

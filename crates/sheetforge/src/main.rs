@@ -1,6 +1,7 @@
 //! SheetForge — free, open-source 2D CAD/CAM for CNC plasma tables.
 
 mod app;
+mod autosave;
 mod canvas;
 mod control;
 mod dialogs;
@@ -114,8 +115,8 @@ fn forward_to_running(path: &std::path::Path) -> Result<(), String> {
     let addr = std::net::SocketAddr::from(([127, 0, 0, 1], control::DEFAULT_PORT));
     let mut s = std::net::TcpStream::connect_timeout(&addr, std::time::Duration::from_millis(300)).map_err(|e| e.to_string())?;
     s.set_read_timeout(Some(std::time::Duration::from_secs(60))).ok();
-    let token = sheetforge_core::control_auth::read_token(&app::config_dir()).ok_or("no control token")?;
-    let msg = serde_json::json!({"id": 1, "method": "open_file", "params": {"path": abs}, "token": token});
+    let token = sheetforge_core::control_auth::read_token(&sheetforge_core::control_auth::default_config_dir()).ok_or("no control token")?;
+    let msg = serde_json::json!({"id": 1, "method": "open_file", "params": {"path": abs, "ask": true}, "token": token});
     writeln!(s, "{msg}").map_err(|e| e.to_string())?;
     let mut line = String::new();
     BufReader::new(s).read_line(&mut line).map_err(|e| e.to_string())?;

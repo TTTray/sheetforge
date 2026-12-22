@@ -1,9 +1,11 @@
-//! Built-in machine profiles and starter cut charts. Everything here can be overridden by the
-//! user's own files in the config folder.
+//! Built-in machine profiles and starter cut charts, and the [`Library`] that holds them together
+//! with the user's own from the config folder.
 
 use crate::cam::Tool;
 use crate::doc::Units;
+use crate::post::Post;
 use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
 
 const IN: f64 = 25.4;
 
@@ -285,9 +287,9 @@ impl Default for Machine {
     }
 }
 
-/// Read a list saved as JSON (machines, cut chart), entry by entry: an entry that can't be read
-/// is skipped (and reported) instead of throwing the whole list away.
-pub fn load_list<T: serde::de::DeserializeOwned>(text: &str) -> Result<(Vec<T>, usize), String> {
+/// Read a JSON list entry by entry, so one that can't be read (an older or newer version wrote
+/// it, or a typo) loses itself and not everything: (entries, how many were unreadable).
+fn parse_list<T: serde::de::DeserializeOwned>(text: &str) -> Result<(Vec<T>, usize), String> {
     let v: Vec<serde_json::Value> = serde_json::from_str(text).map_err(|e| e.to_string())?;
     let n = v.len();
     let ok: Vec<T> = v.into_iter().filter_map(|x| serde_json::from_value(x).ok()).collect();
@@ -295,10 +297,203 @@ pub fn load_list<T: serde::de::DeserializeOwned>(text: &str) -> Result<(Vec<T>, 
     Ok((ok, bad))
 }
 
-// Langmuir's tables. Travel and top rapid speed are what the tables themselves use: FireControl
-// 24.1.6 holds 48.25 × 33.3 in for the CrossFire PRO and 48.05 × 96.05 in for the XR, and allows
-// rapids up to 300 and 400 in/min. The others are the cutting envelopes on langmuirsystems.com
-// (checked 2026-12-21): CrossFire 25 × 23, XL 25 × 33, PRO 48 × 33, PRO MAX 48 × 48, XR 48 × 96.
+/// Load a list file. Whatever can't be read is copied to `<name>.bak` first, because the next
+/// save writes the file again without it.
+fn read_list<T: serde::de::DeserializeOwned>(path: &Path, fallback: fn() -> Vec<T>, problems: &mut Vec<String>) -> Vec<T> {
+    let Ok(text) = std::fs::read_to_string(path) else { return fallback() };
+    let bak = path.with_extension("json.bak");
+    match parse_list::<T>(&text) {
+        Ok((v, 0)) => v,
+        Ok((v, bad)) => {
+            let _ = std::fs::copy(path, &bak);
+            problems.push(format!("{bad} of the entries in {} couldn't be read. The original file is kept as {}.", path.display(), bak.display()));
+            v
+        }
+        Err(e) => {
+            let _ = std::fs::copy(path, &bak);
+            problems.push(format!("{} couldn't be read ({e}), so the built-in list is used. The original file is kept as {}.", path.display(), bak.display()));
+            fallback()
+        }
+    }
+}
+
+fn write_json<T: Serialize + ?Sized>(path: &Path, v: &T) -> Result<(), String> {
+    let s = serde_json::to_string_pretty(v).map_err(|e| e.to_string())?;
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("{}: {e}", d.display()))?;
+    }
+    crate::util::write_atomic(path, s.as_bytes()).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Everything kept between jobs: machines, posts, cut charts, saved parts and leftover sheets.
+/// The app, the MCP server and the tests all use this one, so they agree on what's in it.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct Library {
+    /// The config folder. None = it's only kept in memory (tests; the browser version, which
+    /// keeps the whole library in the browser's own storage).
+    #[serde(skip)]
+    pub dir: Option<PathBuf>,
+    pub machines: Vec<Machine>,
+    pub posts: Vec<Post>,
+    pub tools: Vec<Tool>,
+    pub parts: Vec<LibraryPart>,
+    pub remnants: Vec<Remnant>,
+    /// What couldn't be read while loading, for the user to see.
+    #[serde(skip)]
+    pub problems: Vec<String>,
+}
+
+impl Library {
+    /// Only what comes with SheetForge.
+    pub fn builtin() -> Library {
+        Library { machines: builtin_machines(), posts: crate::post::builtin_posts(), tools: builtin_tools(), ..Default::default() }
+    }
+
+    pub fn load(dir: &Path) -> Library {
+        let mut problems = vec![];
+        let mut posts = crate::post::builtin_posts();
+        for (path, text) in post_files(dir) {
+            match Post::from_toml(&text) {
+                Ok(p) => {
+                    posts.retain(|q| q.name != p.name);
+                    posts.push(p);
+                }
+                Err(e) => problems.push(format!("The post-processor {} couldn't be read: {e}", path.display())),
+            }
+        }
+        let mut machines = read_list(&dir.join("machines.json"), builtin_machines, &mut problems);
+        if machines.is_empty() {
+            machines = builtin_machines();
+        }
+        correct_machines(&mut machines);
+        let mut tools = read_list(&dir.join("tools.json"), builtin_tools, &mut problems);
+        if tools.is_empty() {
+            tools = builtin_tools();
+        }
+        tools.iter_mut().for_each(Tool::fill_from_name);
+        let remnants = read_list(&remnants_path(dir), Vec::new, &mut problems);
+        Library { dir: Some(dir.to_path_buf()), machines, posts, tools, parts: load_parts(dir), remnants, problems }
+    }
+
+    /// The machine this drawing is set up for. Never some other one: a program for the wrong
+    /// table can have the wrong size, the wrong heights and the wrong commands in it.
+    pub fn machine_of(&self, doc: &crate::doc::Document) -> Result<&Machine, String> {
+        self.machines.iter().find(|m| m.name == doc.machine).ok_or_else(|| {
+            if doc.machine.is_empty() {
+                "No machine is chosen. Pick yours in the Machine window.".to_string()
+            } else {
+                format!("This drawing is set up for the machine \"{}\", which isn't in your machine list. Pick your machine in the Machine window.", doc.machine)
+            }
+        })
+    }
+
+    pub fn post_of(&self, m: &Machine) -> Result<&Post, String> {
+        self.posts.iter().find(|p| p.name == m.post).ok_or_else(|| format!("The machine \"{}\" uses the post-processor \"{}\", which isn't in your list. Pick another one in the Machine window.", m.name, m.post))
+    }
+
+    pub fn save_machines(&self) -> Result<(), String> {
+        self.dir.as_ref().map_or(Ok(()), |d| write_json(&d.join("machines.json"), &self.machines))
+    }
+
+    pub fn save_tools(&self) -> Result<(), String> {
+        self.dir.as_ref().map_or(Ok(()), |d| write_json(&d.join("tools.json"), &self.tools))
+    }
+
+    /// Save a post and put it in the list (replacing the one with its name).
+    pub fn save_post(&mut self, p: &Post) -> Result<(), String> {
+        if p.name.trim().is_empty() {
+            return Err("give the post-processor a name".into());
+        }
+        if let Some(dir) = &self.dir {
+            std::fs::create_dir_all(dir.join("posts")).map_err(|e| e.to_string())?;
+            let path = post_file(dir, &p.name).unwrap_or_else(|| {
+                let stem: String = p.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
+                crate::util::free_name(&dir.join("posts"), &stem, "toml")
+            });
+            crate::util::write_atomic(&path, p.to_toml().as_bytes()).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        match self.posts.iter_mut().find(|q| q.name == p.name) {
+            Some(q) => *q = p.clone(),
+            None => self.posts.push(p.clone()),
+        }
+        Ok(())
+    }
+
+    /// Delete a saved post. A built-in one goes back to how it came.
+    pub fn delete_post(&mut self, name: &str) -> Result<(), String> {
+        if let Some(f) = self.dir.as_ref().and_then(|d| post_file(d, name)) {
+            std::fs::remove_file(&f).map_err(|e| format!("{}: {e}", f.display()))?;
+        }
+        match (self.posts.iter().position(|p| p.name == name), crate::post::builtin_posts().into_iter().find(|p| p.name == name)) {
+            (Some(i), Some(b)) => self.posts[i] = b,
+            (Some(i), None) => {
+                self.posts.remove(i);
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// Save a part (replacing the one with its name). Returns where it went.
+    pub fn save_part(&mut self, part: &LibraryPart) -> Result<String, String> {
+        if let Some(dir) = &self.dir {
+            let path = save_part(dir, part)?;
+            self.parts = load_parts(dir);
+            return Ok(path.display().to_string());
+        }
+        self.parts.retain(|p| p.name != part.name);
+        self.parts.push(part.clone());
+        self.parts.sort_by_key(|p| p.name.to_lowercase());
+        Ok(part.name.clone())
+    }
+
+    pub fn delete_part(&mut self, name: &str) -> Result<(), String> {
+        if let Some(dir) = &self.dir {
+            delete_part(dir, name)?;
+        }
+        self.parts.retain(|p| p.name != name);
+        Ok(())
+    }
+
+    /// Change the leftovers. The file is read again first: the app and an assistant working
+    /// without it can both have it open.
+    fn edit_remnants(&mut self, f: impl FnOnce(&mut Vec<Remnant>)) -> Result<(), String> {
+        if let Some(dir) = &self.dir {
+            self.remnants = load_remnants(dir);
+        }
+        let before = self.remnants.clone();
+        f(&mut self.remnants);
+        let saved = self.dir.as_ref().map_or(Ok(()), |d| save_remnants(d, &self.remnants));
+        if saved.is_err() {
+            self.remnants = before;
+        }
+        saved
+    }
+
+    pub fn add_remnant(&mut self, r: Remnant) -> Result<(), String> {
+        self.edit_remnants(|l| l.push(r))
+    }
+
+    /// Take a leftover off the list (it's been used or thrown out).
+    pub fn remove_remnant(&mut self, r: &Remnant) -> Result<(), String> {
+        self.edit_remnants(|l| {
+            if let Some(i) = l.iter().position(|x| x == r) {
+                l.remove(i);
+            }
+        })
+    }
+}
+
+fn post_files(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut v: Vec<PathBuf> = std::fs::read_dir(dir.join("posts")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")).collect();
+    v.sort();
+    v.into_iter().filter_map(|p| std::fs::read_to_string(&p).ok().map(|t| (p, t))).collect()
+}
+
+fn post_file(dir: &Path, name: &str) -> Option<PathBuf> {
+    post_files(dir).into_iter().find(|(_, t)| Post::from_toml(t).is_ok_and(|p| p.name == name)).map(|(p, _)| p)
+}
+
 const PRO: &str = "Langmuir CrossFire PRO 4x3 (THC)";
 const PRO_MAX: &str = "Langmuir CrossFire PRO MAX 4x4 (THC)";
 const XR: &str = "Langmuir CrossFire XR (THC)";
@@ -409,8 +604,11 @@ struct Row {
 }
 
 fn tool(r: &Row, cutter: &str, material: &str) -> Tool {
-    Tool {
+    let mut t = Tool {
         name: format!("{cutter} · {material} {}", r.name),
+        cutter: String::new(),
+        material: String::new(),
+        thickness: 0.0,
         amps: r.amps,
         kerf: r.kerf_in * IN,
         feed: r.feed_ipm * IN,
@@ -423,7 +621,9 @@ fn tool(r: &Row, cutter: &str, material: &str) -> Tool {
         ihs: true,
         air_psi: 0.0,
         notes: "Starting point only — verify against your cutter's cut chart and test on scrap.".into(),
-    }
+    };
+    t.fill_from_name();
+    t
 }
 
 /// Starter cut charts (approximate): PrimeWeld CUT60 and generic 45 A air plasma.
@@ -471,6 +671,9 @@ pub fn builtin_tools() -> Vec<Tool> {
     }));
     v.push(Tool {
         name: "Etch / mark (low amp, on line)".into(),
+        cutter: String::new(),
+        material: String::new(),
+        thickness: 0.0,
         amps: 15.0,
         kerf: 0.03 * IN,
         feed: 400.0 * IN,
@@ -518,10 +721,26 @@ pub fn thickness_name(material: &str, mm: f64) -> Option<String> {
     None
 }
 
-/// What a cut-chart entry is for, read from its name ("CUT60 · Mild steel 16 ga",
-/// "45A · Aluminum 1/8\""): (cutter, material, thickness in mm). None for entries named some
-/// other way (yours, or the etch entry), which are then never second-guessed.
-pub fn tool_spec(name: &str) -> Option<(String, String, f64)> {
+impl Tool {
+    /// Charts saved before rows had their own material and thickness carry them in the name
+    /// ("CUT60 · Mild steel 16 ga"): read them from there, once. Anything already set stays.
+    pub fn fill_from_name(&mut self) {
+        if self.material.is_empty()
+            && self.thickness <= 0.0
+            && let Some((cutter, material, thickness)) = spec_in_name(&self.name)
+        {
+            (self.cutter, self.material, self.thickness) = (cutter, material, thickness);
+        }
+    }
+
+    /// Does this row say which metal and thickness it's for?
+    pub fn has_spec(&self) -> bool {
+        !self.material.is_empty() && self.thickness > 0.0
+    }
+}
+
+/// (cutter, material, thickness in mm) from a name like "45A · Aluminum 1/8\"".
+fn spec_in_name(name: &str) -> Option<(String, String, f64)> {
     let (cutter, rest) = name.split_once(" · ")?;
     let materials = ["Mild steel", "Stainless", "Aluminum", "Galvanized", "Brass", "Copper"];
     let mat = materials.iter().find(|m| rest.to_ascii_lowercase().starts_with(&m.to_ascii_lowercase()))?;
@@ -560,15 +779,15 @@ pub fn same_thickness(a_mm: f64, b_mm: f64) -> bool {
     (a_mm - b_mm).abs() <= 0.12 * a_mm.max(b_mm).max(0.1)
 }
 
-/// The cut-chart entry for this sheet on the same cutter as `current` (closest thickness).
-pub fn tool_for_sheet<'a>(tools: &'a [Tool], current: &str, material: &str, thickness_mm: f64) -> Option<&'a Tool> {
-    let (cutter, _, _) = tool_spec(current)?;
+/// The cut-chart row for this sheet on the same cutter as `current` (closest thickness).
+pub fn tool_for_sheet<'a>(tools: &'a [Tool], current: &Tool, material: &str, thickness_mm: f64) -> Option<&'a Tool> {
+    if !current.has_spec() {
+        return None;
+    }
     tools
         .iter()
-        .filter_map(|t| tool_spec(&t.name).map(|s| (t, s)))
-        .filter(|(_, (c, m, th))| *c == cutter && same_material(m, material) && same_thickness(*th, thickness_mm))
-        .min_by(|a, b| (a.1.2 - thickness_mm).abs().total_cmp(&(b.1.2 - thickness_mm).abs()))
-        .map(|(t, _)| t)
+        .filter(|t| t.has_spec() && t.cutter == current.cutter && same_material(&t.material, material) && same_thickness(t.thickness, thickness_mm))
+        .min_by(|a, b| (a.thickness - thickness_mm).abs().total_cmp(&(b.thickness - thickness_mm).abs()))
 }
 
 pub fn default_tool() -> Tool {
@@ -586,7 +805,7 @@ pub struct LibraryPart {
 }
 
 impl LibraryPart {
-    pub fn from_entities(name: &str, ents: &[crate::doc::Entity]) -> LibraryPart {
+    pub fn from_entities(name: &str, ents: &[crate::doc::Shared<crate::doc::Entity>]) -> LibraryPart {
         let bb = ents.iter().fold(crate::geom::BBox::EMPTY, |b, e| b.union(&e.bbox()));
         let xf = crate::geom::Xform::translate(-bb.min);
         let contours = ents.iter().flat_map(|e| e.contours.iter().map(|c| c.transformed(&xf))).collect();
@@ -597,16 +816,11 @@ impl LibraryPart {
     }
 }
 
-pub fn parts_dir(config: &std::path::Path) -> std::path::PathBuf {
+fn parts_dir(config: &Path) -> PathBuf {
     config.join("parts")
 }
 
-pub fn file_name_for(name: &str) -> String {
-    let s: String = name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '_' }).collect();
-    format!("{s}.sfpart")
-}
-
-pub fn load_parts(config: &std::path::Path) -> Vec<LibraryPart> {
+fn load_parts(config: &Path) -> Vec<LibraryPart> {
     let mut v: Vec<LibraryPart> = std::fs::read_dir(parts_dir(config))
         .into_iter()
         .flatten()
@@ -615,20 +829,20 @@ pub fn load_parts(config: &std::path::Path) -> Vec<LibraryPart> {
         .filter_map(|e| std::fs::read_to_string(e.path()).ok())
         .filter_map(|s| serde_json::from_str::<LibraryPart>(&s).ok())
         .collect();
-    v.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    v.sort_by_key(|p| p.name.to_lowercase());
     v
 }
 
 /// The file that holds the part named exactly `name`, if there is one (file names are a
 /// simplified form of the name, so "Bracket A" and "bracket_a" could share one).
-fn part_file(config: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+fn part_file(config: &Path, name: &str) -> Option<PathBuf> {
     let rd = std::fs::read_dir(parts_dir(config)).ok()?;
     rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "sfpart")).find(|p| {
         std::fs::read_to_string(p).ok().and_then(|t| serde_json::from_str::<LibraryPart>(&t).ok()).is_some_and(|lp| lp.name == name)
     })
 }
 
-pub fn save_part(config: &std::path::Path, part: &LibraryPart) -> Result<std::path::PathBuf, String> {
+fn save_part(config: &Path, part: &LibraryPart) -> Result<PathBuf, String> {
     if part.name.trim().is_empty() {
         return Err("give the part a name".into());
     }
@@ -639,22 +853,15 @@ pub fn save_part(config: &std::path::Path, part: &LibraryPart) -> Result<std::pa
     let path = match part_file(config, &part.name) {
         Some(p) => p,
         None => {
-            let base = file_name_for(&part.name);
-            let stem = base.trim_end_matches(".sfpart").to_string();
-            let mut path = dir.join(&base);
-            let mut k = 2;
-            while path.exists() {
-                path = dir.join(format!("{stem}-{k}.sfpart"));
-                k += 1;
-            }
-            path
+            let stem: String = part.name.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' { c.to_ascii_lowercase() } else { '_' }).collect();
+            crate::util::free_name(&dir, &stem, "sfpart")
         }
     };
     crate::util::write_atomic(&path, serde_json::to_string_pretty(part).unwrap_or_default().as_bytes()).map_err(|e| e.to_string())?;
     Ok(path)
 }
 
-pub fn delete_part(config: &std::path::Path, name: &str) -> Result<(), String> {
+fn delete_part(config: &Path, name: &str) -> Result<(), String> {
     let path = part_file(config, name).ok_or_else(|| format!("no saved part named \"{name}\""))?;
     std::fs::remove_file(path).map_err(|e| e.to_string())
 }
@@ -684,18 +891,16 @@ impl Remnant {
     }
 }
 
-fn remnants_path(config: &std::path::Path) -> std::path::PathBuf {
+fn remnants_path(config: &Path) -> PathBuf {
     config.join("remnants.json")
 }
 
-pub fn load_remnants(config: &std::path::Path) -> Vec<Remnant> {
-    std::fs::read_to_string(remnants_path(config)).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+fn load_remnants(config: &Path) -> Vec<Remnant> {
+    read_list(&remnants_path(config), Vec::new, &mut vec![])
 }
 
-pub fn save_remnants(config: &std::path::Path, list: &[Remnant]) -> Result<(), String> {
-    std::fs::create_dir_all(config).map_err(|e| e.to_string())?;
-    let s = serde_json::to_string_pretty(list).map_err(|e| e.to_string())?;
-    std::fs::write(remnants_path(config), s).map_err(|e| e.to_string())
+fn save_remnants(config: &Path, list: &[Remnant]) -> Result<(), String> {
+    write_json(&remnants_path(config), list)
 }
 
 /// Turn a leftover outline (sheet-local) into a remnant. A strip is re-based to its own corner.
@@ -764,26 +969,29 @@ mod chart_tests {
     use super::*;
 
     #[test]
-    fn chart_names_tell_material_and_thickness() {
-        let (c, m, t) = tool_spec("CUT60 · Mild steel 16 ga").unwrap();
+    fn a_row_knows_its_material_and_thickness() {
+        let (c, m, t) = spec_in_name("CUT60 · Mild steel 16 ga").unwrap();
         assert_eq!((c.as_str(), m.as_str()), ("CUT60", "Mild steel"));
         assert!((t - 0.0598 * IN).abs() < 1e-6);
-        let (_, _, t) = tool_spec("CUT60 · Mild steel 11 ga (1/8\")").unwrap();
+        let (_, _, t) = spec_in_name("CUT60 · Mild steel 11 ga (1/8\")").unwrap();
         assert!((t - 0.1196 * IN).abs() < 1e-6);
-        let (_, m, t) = tool_spec("45A · Aluminum 1/4\"").unwrap();
+        let (_, m, t) = spec_in_name("45A · Aluminum 1/4\"").unwrap();
         assert_eq!(m, "Aluminum");
         assert!((t - 6.35).abs() < 1e-6);
-        assert!(tool_spec("Etch / mark (low amp, on line)").is_none());
-        assert!(tool_spec("My fast setting").is_none());
+        assert!(spec_in_name("Etch / mark (low amp, on line)").is_none());
+        assert!(spec_in_name("My fast setting").is_none());
         // Every built-in row except the etch entry is understood.
         let tools = builtin_tools();
-        assert_eq!(tools.iter().filter(|t| tool_spec(&t.name).is_none()).count(), 1);
+        assert_eq!(tools.iter().filter(|t| !t.has_spec()).count(), 1);
+        let now = tools.iter().find(|t| t.name == "CUT60 · Mild steel 16 ga").unwrap();
+        // Renaming a row doesn't change what it's for.
+        let now = &Tool { name: "My 16 ga".into(), ..now.clone() };
         // 14 ga mild steel on the CUT60 chart.
-        let t = tool_for_sheet(&tools, "CUT60 · Mild steel 16 ga", "Mild steel", 0.0747 * IN).unwrap();
+        let t = tool_for_sheet(&tools, now, "Mild steel", 0.0747 * IN).unwrap();
         assert_eq!(t.name, "CUT60 · Mild steel 14 ga");
-        let t = tool_for_sheet(&tools, "CUT60 · Mild steel 16 ga", "Galvanized", 0.25 * IN).unwrap();
+        let t = tool_for_sheet(&tools, now, "Galvanized", 0.25 * IN).unwrap();
         assert_eq!(t.name, "CUT60 · Mild steel 1/4\"");
-        assert!(tool_for_sheet(&tools, "CUT60 · Mild steel 16 ga", "Brass", 0.0598 * IN).is_none());
+        assert!(tool_for_sheet(&tools, now, "Brass", 0.0598 * IN).is_none());
         assert_eq!(thickness_name("Mild steel", 0.0598 * IN).as_deref(), Some("16 ga"));
         assert_eq!(thickness_name("Mild steel", 0.25 * IN).as_deref(), Some("1/4\""));
         assert_eq!(thickness_name("Mild steel", 2.0), None);

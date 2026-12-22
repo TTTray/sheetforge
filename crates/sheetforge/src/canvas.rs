@@ -244,7 +244,7 @@ pub fn tangent_arc(a: V2, t: V2, b: V2) -> Option<Prim> {
 
 /// Triangulated "finished metal" preview: world-space triangles per part region.
 pub struct MetalCache {
-    pub source: Vec<sheetforge_core::doc::Entity>,
+    pub source: Vec<sheetforge_core::doc::Shared<sheetforge_core::doc::Entity>>,
     /// Layers too: hiding one hides its parts from the preview.
     pub layers: Vec<sheetforge_core::doc::Layer>,
     pub meshes: Vec<(Vec<V2>, Vec<u32>)>,
@@ -319,29 +319,27 @@ pub struct SimStep {
 }
 
 impl SimPlan {
-    pub fn build(app: &App) -> Option<SimPlan> {
-        let tp = app.toolpath.as_ref()?;
-        let m = app.machine();
+    /// The same times as `Toolpath::stats`, laid out along the path.
+    pub fn build(doc: &sheetforge_core::Document, tp: &sheetforge_core::cam::Toolpath, m: &sheetforge_core::library::Machine) -> SimPlan {
         let mut steps = vec![];
         let mut t = 0.0;
         let mut pos = V2::ZERO;
+        let mut step = |t: &mut f64, dur: f64, seg: Option<Seg>, from: V2, to: V2, cut: usize| {
+            let cutting = seg.is_some();
+            steps.push(SimStep { t0: *t, dur, seg, from, to, cutting, cut });
+            *t += dur;
+        };
         for (ci, cut) in tp.cuts.iter().enumerate() {
-            let d = pos.dist(cut.pierce);
-            let dur = d / m.rapid.max(1.0) * 60.0;
-            steps.push(SimStep { t0: t, dur, seg: None, from: pos, to: cut.pierce, cutting: false, cut: ci });
-            t += dur;
-            let tool = &app.doc.operations.get(cut.op).map(|o| o.tool.clone()).unwrap_or_default();
-            let pd = if cut.edge_start { 0.05 } else { tool.pierce_delay + if tool.ihs { m.touch_off_time() } else { 0.0 } };
-            steps.push(SimStep { t0: t, dur: pd, seg: None, from: cut.pierce, to: cut.pierce, cutting: false, cut: ci });
-            t += pd;
+            step(&mut t, pos.dist(cut.pierce) / m.rapid.max(1.0) * 60.0, None, pos, cut.pierce, ci);
+            let op = doc.operations.get(cut.op);
+            step(&mut t, op.map_or(0.0, |o| cut.wait(o, m.touch_off_time())), None, cut.pierce, cut.pierce, ci);
             for s in cut.segs() {
-                let dur = s.length() / cut.feed.max(1.0) * 60.0;
-                steps.push(SimStep { t0: t, dur, seg: Some(s), from: s.start(), to: s.end(), cutting: true, cut: ci });
-                t += dur;
+                step(&mut t, s.length() / cut.feed.max(1.0) * 60.0, Some(s), s.start(), s.end(), ci);
             }
             pos = cut.end();
+            step(&mut t, op.map_or(0.0, |o| o.tool.end_delay), None, pos, pos, ci);
         }
-        Some(SimPlan { steps, total: t })
+        SimPlan { steps, total: t }
     }
     /// Torch position, current cut index and whether it's firing at time t.
     pub fn at(&self, t: f64) -> (V2, usize, bool) {
@@ -398,10 +396,11 @@ impl App {
         let (resp, painter) = ui.allocate_painter(ui.available_size(), Sense::click_and_drag());
         let rect = resp.rect;
         if self.view.rect != rect {
-            let first = self.view.rect.width() == 800.0 && self.view.rect.height() == 600.0;
             self.view.rect = rect;
-            if first {
-                self.zoom_sheet();
+            if !self.first_fit {
+                // (The sheet, or the drawing SheetForge was started with.)
+                self.zoom_extents();
+                self.first_fit = self.layout_checked;
             }
         }
         let view = self.view;
@@ -2488,5 +2487,21 @@ mod tests {
         assert!(dir.near(v2(0.0, 1.0), 1e-9), "{dir:?}");
         let p1 = c + V2::from_angle(start + sweep) * r;
         assert!(p1.near(v2(-3.0, 9.0), 1e-9));
+    }
+
+    /// "Preview cut" and the time estimate can't disagree about how long the job takes.
+    #[test]
+    fn the_preview_takes_as_long_as_the_estimate() {
+        let mut doc = sheetforge_core::Document::default();
+        let l = doc.default_layer();
+        doc.add_entity(l, vec![Contour::rect(v2(50.0, 50.0), v2(250.0, 150.0)), Contour::circle(v2(100.0, 100.0), 20.0), Contour::circle(v2(200.0, 100.0), 0.4)], None);
+        let mut op = sheetforge_core::cam::Operation { tabs: 3, ..Default::default() };
+        op.tool.end_delay = 0.3;
+        doc.operations.push(op);
+        let tp = sheetforge_core::cam::generate(&doc);
+        assert!(tp.cuts.iter().any(|c| c.mark), "a drill mark is in it too");
+        let m = &sheetforge_core::library::builtin_machines()[0];
+        let plan = SimPlan::build(&doc, &tp, m);
+        assert!((plan.total - tp.stats(&doc, m.rapid, m.touch_off_time()).seconds).abs() < 1e-6);
     }
 }

@@ -90,3 +90,14 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     }
     Ok(())
 }
+
+/// `<stem>.<ext>`, or `<stem>-2.<ext>`… when that's taken by something else.
+pub fn free_name(dir: &Path, stem: &str, ext: &str) -> PathBuf {
+    let mut path = dir.join(format!("{stem}.{ext}"));
+    let mut k = 2;
+    while path.exists() {
+        path = dir.join(format!("{stem}-{k}.{ext}"));
+        k += 1;
+    }
+    path
+}

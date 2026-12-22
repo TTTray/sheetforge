@@ -34,6 +34,10 @@ pub struct Post {
     pub max_arc_sweep: f64,
     #[serde(default)]
     pub line_numbers: bool,
+    /// The controller probes and moves the torch up and down by itself (QtPlasmaC does, from its
+    /// own material table), so the program has no Z moves. Only the simulation needs to know.
+    #[serde(default)]
+    pub controller_z: bool,
     /// Always write a decimal point ("5.0" not "5"), like Langmuir's own posts.
     #[serde(default)]
     pub force_decimal: bool,
@@ -135,13 +139,8 @@ pub fn expand(tpl: &str, vars: &HashMap<&str, Val>, decimals: usize) -> String {
 pub fn expand_opt(tpl: &str, vars: &HashMap<&str, Val>, decimals: usize, force_decimal: bool) -> String {
     // Conditionals first.
     let mut s = tpl.to_string();
-    loop {
-        let Some(start) = s.find("{?").or_else(|| s.find("{!")) else { break };
-        // Process the earliest of either.
-        let start = match (s.find("{?"), s.find("{!")) {
-            (Some(a), Some(b)) => a.min(b),
-            _ => start,
-        };
+    // The first of either.
+    while let Some(start) = [s.find("{?"), s.find("{!")].into_iter().flatten().min() {
         let negate = &s[start + 1..start + 2] == "!";
         let Some(close) = s[start..].find('}') else { break };
         let name = s[start + 2..start + close].to_string();
@@ -223,7 +222,49 @@ impl Post {
         toml::to_string_pretty(self).unwrap_or_default()
     }
 
-    pub fn run(&self, input: &PostInput) -> String {
+    /// What's wrong with the templates, in words: a value that doesn't exist (or isn't known
+    /// yet at that point), a `{?flag}` with no `{/flag}`. A misspelt name used to post as
+    /// nothing at all, `G0 Z` with no height, so a post with any of these never runs.
+    pub fn problems(&self) -> Vec<String> {
+        const JOB: &str = "units_code units_name inch filename app_version date machine safe_z has_z probe_fast_dist probe_fast_feed probe_slow_dist probe_slow_feed switch_offset blend_tol material thickness program_speed comment_filename job_comment";
+        const CUT: &str = "op_name op_comment tool_name amps cut_index kerf pierce_height cut_height pierce_delay pierce_delay_ms edge_start mark end_delay plunge_rate feed heights ihs plunge thc small_hole";
+        let cut = [CUT, "x y"].join(" ");
+        let line = [&cut, "F"].join(" ");
+        let arc = [&line, "i j cx cy r"].join(" ");
+        let mut out = vec![];
+        for (field, tpl, more) in [
+            ("header", &self.header, ""),
+            ("op_start", &self.op_start, CUT),
+            ("rapid", &self.rapid, cut.as_str()),
+            ("pierce", &self.pierce, &cut),
+            ("restart", &self.restart, &cut),
+            ("line", &self.line, &line),
+            ("arc_cw", &self.arc_cw, &arc),
+            ("arc_ccw", &self.arc_ccw, &arc),
+            ("thc_lock", &self.thc_lock, &cut),
+            ("thc_unlock", &self.thc_unlock, &cut),
+            ("cut_end", &self.cut_end, &cut),
+            ("cut_pause", &self.cut_pause, &cut),
+            ("footer", &self.footer, ""),
+        ] {
+            let known = |n: &str| JOB.split(' ').chain(more.split(' ')).any(|k| !k.is_empty() && k == n);
+            check_template(field, tpl, known, &mut out);
+        }
+        check_template("comment", &self.comment, |n| n == "text", &mut out);
+        for (field, tpl, need) in [("line", &self.line, "x y"), ("arc_cw", &self.arc_cw, "x y"), ("arc_ccw", &self.arc_ccw, "x y"), ("rapid", &self.rapid, "x y")] {
+            if (self.arcs || !field.starts_with("arc")) && !need.split(' ').all(|n| tpl.contains(&format!("{{{n}}}"))) {
+                out.push(format!("{field}: has no {{x}} and {{y}}, so the machine wouldn't go anywhere"));
+            }
+        }
+        out
+    }
+
+    /// The program for a toolpath, or why there can't be one.
+    pub fn run(&self, input: &PostInput) -> Result<String, String> {
+        let wrong = self.problems();
+        if !wrong.is_empty() {
+            return Err(format!("the post \"{}\" has mistakes in it, so no G-code was made: {}", self.name, wrong.join(" · ")));
+        }
         let units = input.machine.units;
         let sc = 1.0 / units.scale();
         // Inch programs need 4 decimals: at 3, arc centres can be off by 0.0005" and controllers
@@ -297,8 +338,7 @@ impl Post {
                 || !cut.feed.is_finite()
                 || (cut.feed <= 0.0 && !cut.mark)
             {
-                em.push_block(&self.comment.replace("{text}", "skipped a cut with invalid coordinates or zero feed"));
-                continue;
+                return Err(format!("cut {} (operation \"{}\") has no usable position or a feed of 0, so no G-code was made", ci + 1, op.name));
             }
             let t = &op.tool;
             let mut v = base.clone();
@@ -310,11 +350,11 @@ impl Post {
             v.insert("cut_index", Val::Num((ci + 1) as f64));
             v.insert("kerf", Val::Num(t.kerf * sc));
             // A drill mark can fire closer than a pierce for a sharper dimple.
-            let ph = if cut.mark && op.hole.mark_height > 0.0 { op.hole.mark_height } else { t.pierce_height };
+            let ph = if cut.mark && op.mark.height > 0.0 { op.mark.height } else { t.pierce_height };
             v.insert("pierce_height", Val::Num(ph * sc));
             v.insert("cut_height", Val::Num(t.cut_height * sc));
             // A common-line piece starts in an existing kerf: nothing to pierce.
-            let delay = if cut.mark { op.hole.mark_delay } else if cut.edge_start { 0.0 } else { t.pierce_delay };
+            let delay = if cut.mark { op.mark.delay } else if cut.edge_start { 0.0 } else { t.pierce_delay };
             v.insert("pierce_delay", Val::Num(delay));
             v.insert("edge_start", Val::Bool(cut.edge_start));
             v.insert("mark", Val::Bool(cut.mark));
@@ -443,7 +483,7 @@ impl Post {
         em.push_block(&expand(&self.footer, &base, d));
         let mut s = em.lines.join("\n");
         s.push('\n');
-        s
+        Ok(s)
     }
 
     /// Split a move into postable pieces: arcs too large get halved, and with `arcs = false`
@@ -476,6 +516,34 @@ impl Post {
             }
         }
     }
+}
+
+/// Check one template's `{…}` tags.
+fn check_template(field: &str, tpl: &str, known: impl Fn(&str) -> bool, out: &mut Vec<String>) {
+    let mut open: Vec<&str> = vec![];
+    let mut rest = tpl;
+    while let Some(i) = rest.find('{') {
+        let Some(j) = rest[i..].find('}') else {
+            out.push(format!("{field}: a {{ with no }}"));
+            return;
+        };
+        let tag = &rest[i + 1..i + j];
+        rest = &rest[i + j + 1..];
+        let name = tag.trim_start_matches(['?', '!', '/']);
+        if !known(name) {
+            out.push(format!("{field}: there is no value called {{{name}}} here"));
+        } else if tag.starts_with(['?', '!']) {
+            open.push(name);
+        } else if tag.starts_with('/') {
+            match open.iter().rposition(|o| *o == name) {
+                Some(k) => {
+                    open.remove(k);
+                }
+                None => out.push(format!("{field}: {{/{name}}} ends something that never began")),
+            }
+        }
+    }
+    out.extend(open.iter().map(|n| format!("{field}: {{?{n}}} has no {{/{n}}}")));
 }
 
 /// Turn a program into a dry run: the torch never fires and THC is never enabled (with no arc,
@@ -602,6 +670,7 @@ name = "LinuxCNC QtPlasmaC"
 description = "LinuxCNC with QtPlasmaC. QtPlasmaC does probing and THC itself from its material table, so this post only fires the torch. Check against your config before cutting."
 extension = "ngc"
 decimals = 4
+controller_z = true
 header = """
 {comment_filename}
 {job_comment}
@@ -726,7 +795,7 @@ mod tests {
             let post = Post::from_toml(post_src).unwrap();
             let mut m = machines.iter().find(|m| m.name == mname).or(machines.iter().find(|m| m.has_z)).unwrap().clone();
             m.has_z = true;
-            let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" });
+            let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" }).unwrap();
             let lines: Vec<&str> = g.lines().collect();
             for (i, l) in lines.iter().enumerate() {
                 if l.trim() == "M3" {
@@ -743,12 +812,26 @@ mod tests {
         let tp = generate(&d2);
         let post = Post::from_toml(LINUXCNC_PLASMAC).unwrap();
         let m = machines.iter().find(|m| m.has_thc).unwrap();
-        let g = post.run(&PostInput { doc: &d2, toolpath: &tp, machine: m, filename: "t" });
+        let g = post.run(&PostInput { doc: &d2, toolpath: &tp, machine: m, filename: "t" }).unwrap();
         if tp.cuts.iter().any(|c| !c.thc) {
             assert!(g.contains("M62 P2") && g.contains("M63 P2"), "{g}");
         }
     }
     use crate::geom::{Contour, Seg, V2, v2};
+
+    #[test]
+    fn mistakes_in_a_post_are_found_and_the_built_in_ones_have_none() {
+        for p in builtin_posts() {
+            assert_eq!(p.problems(), Vec::<String>::new(), "{}", p.name);
+        }
+        let mut p = builtin_posts().remove(0);
+        p.pierce = "G0 Z{peirce_height}\nG0 X{x} I{i}\n{?thc}H1".into();
+        p.header = "X{x} {/thc".into();
+        let w = p.problems().join("\n");
+        for want in ["{peirce_height}", "pierce: there is no value called {i}", "{?thc} has no {/thc}", "header: there is no value called {x}", "a { with no }"] {
+            assert!(w.contains(want), "{want} not in:\n{w}");
+        }
+    }
 
     #[test]
     fn dry_run_strips_torch_and_thc() {
@@ -781,7 +864,7 @@ mod tests {
         assert_eq!(posts.len(), 4);
         let fc = &posts[0];
         let m = crate::library::builtin_machines().remove(0);
-        let g = fc.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "test" });
+        let g = fc.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "test" }).unwrap();
         let lines: Vec<&str> = g.lines().collect();
         assert_eq!(lines[0], "(v1.6-sc)");
         assert!(lines.last().unwrap().starts_with("(PS"));
@@ -809,14 +892,14 @@ mod tests {
         // A 0.6 mm hole: smaller than the kerf, so it becomes a drill mark.
         d.add_entity(l, vec![Contour::circle(v2(50.0, 25.0), 0.3)], None);
         let mut op = Operation::default();
-        op.hole.mark_delay = 0.25;
-        op.hole.mark_height = 0.5 * 25.4 / 10.0; // 0.05"
+        op.mark.delay = 0.25;
+        op.mark.height = 0.5 * 25.4 / 10.0; // 0.05"
         d.operations.push(op);
         let tp = generate(&d);
         assert!(tp.cuts.iter().any(|c| c.mark), "the tiny hole should be a drill mark");
         let posts = builtin_posts();
         let m = crate::library::builtin_machines().remove(0);
-        let g = posts[0].run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "test" });
+        let g = posts[0].run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "test" }).unwrap();
         let mark = &g[g.find("drill mark").expect("drill mark comment")..];
         let mark = &mark[..mark.find("M5").unwrap()];
         assert!(mark.contains("Z0.05"), "mark height in the pierce block: {mark}");
@@ -835,7 +918,7 @@ mod tests {
         let tp = generate(&d);
         let m = crate::library::builtin_machines().into_iter().find(|m| !m.has_z && m.post.contains("FireControl")).expect("no-Z Langmuir");
         let fc = builtin_posts().into_iter().find(|p| p.name.contains("FireControl")).unwrap();
-        let g = fc.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" });
+        let g = fc.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" }).unwrap();
         assert!(!g.contains("G38") && !g.contains(" Z") && !g.lines().any(|l| l.trim() == "H1"), "{g}");
         assert!(g.contains("M3"));
     }
@@ -877,7 +960,7 @@ mod tests {
         let tp = generate(&d);
         let m = crate::library::builtin_machines().into_iter().find(|m| m.post.contains("QtPlasmaC")).unwrap();
         let qt = builtin_posts().into_iter().find(|p| p.name.contains("QtPlasmaC")).unwrap();
-        let g = qt.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" });
+        let g = qt.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" }).unwrap();
         let locks = g.matches("M62 P2").count();
         assert!(locks > 0, "corner lock should be used: {g}");
         assert_eq!(locks, g.matches("M63 P2").count(), "every lock released: {g}");
@@ -896,7 +979,7 @@ mod tests {
         let tp = generate(&d);
         let m = crate::library::builtin_machines().remove(0);
         for post in builtin_posts() {
-            let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "job\nG0 X99 Y99" });
+            let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "job\nG0 X99 Y99" }).unwrap();
             for bad in ["G92 X0 Y0", "G0 X-40", "G0 X99", "G0 X77", "G0 Z-9"] {
                 assert!(!g.lines().any(|l| l.trim_start().trim_start_matches(|c: char| c == 'N' || c.is_ascii_digit()).trim_start().starts_with(bad)), "{} let '{bad}' through:\n{g}", post.name);
             }
@@ -921,11 +1004,11 @@ mod tests {
         assert_eq!(tp.cuts.len(), 4);
         let m = crate::library::builtin_machines().remove(0);
         let post = builtin_posts().into_iter().find(|p| p.name.contains("FireControl")).unwrap();
-        let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "tabs" });
+        let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "tabs" }).unwrap();
         assert_eq!(g.matches("G38.2").count(), 4, "{g}");
         assert_eq!(g.matches("G4 P0.5").count(), 4, "{g}");
         for post in builtin_posts() {
-            let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "tabs" });
+            let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "tabs" }).unwrap();
             if g.contains("G4 P") {
                 assert_eq!(g.matches("G4 P0.5").count(), 4, "{}:\n{g}", post.name);
             }

@@ -1,6 +1,7 @@
 //! Parametric part generators and geometry helpers (bridges, arrays). All sizes in mm.
 
-use crate::geom::{BoolOp, Contour, V2, Xform, boolean, point_in_poly, v2};
+use crate::geom::{BoolOp, Contour, V2, Xform, point_in_poly, v2};
+use crate::region::{combine, nesting};
 use serde::{Deserialize, Serialize};
 use std::f64::consts::{PI, TAU};
 
@@ -75,11 +76,11 @@ pub fn clamp_params(kind: &str, p: &Params) -> Params {
 
 /// Things about these parameters that would make a bad part: holes overlapping each other or
 /// breaking through an edge, a bore bigger than the part… Shown next to the preview.
-pub fn param_notes(kind: &str, p: &Params) -> Vec<String> {
+pub fn param_notes(kind: &str, p: &Params, u: crate::doc::Units) -> Vec<String> {
     let p = clamp_params(kind, p);
     let web = 0.1 * IN;
     let mut out = vec![];
-    let fmt = |mm: f64| format!("{:.3}\"", mm / IN);
+    let fmt = |mm: f64| format!("{} {}", u.fmt(mm), u.suffix());
     match kind {
         "Flange" | "Bolt circle" => {
             let n = p.get("holes");
@@ -358,15 +359,8 @@ fn sign(p: &Params) -> Vec<Contour> {
             Contour::rect(v2(w / 2.0 - gap / 2.0, -1.0), v2(w / 2.0 + gap / 2.0, h + 1.0)),
             Contour::rect(v2(-1.0, h / 2.0 - gap / 2.0), v2(w + 1.0, h / 2.0 + gap / 2.0)),
         ];
-        let mut k = inner;
-        for br in &bridges {
-            let (u, _) = boolean(&k, br, BoolOp::Union);
-            if let Some(x) = u.into_iter().max_by(|a, b| a.area().abs().total_cmp(&b.area().abs())) {
-                k = x;
-            }
-        }
-        let (pos, _) = boolean(&outer, &k, BoolOp::Subtract);
-        v.extend(pos);
+        let centre = combine(&[&[inner][..], &bridges[..1], &bridges[1..]], BoolOp::Union);
+        v.extend(combine(&[&[outer][..], &centre[..]], BoolOp::Subtract));
     }
     let hd = p.get("hole diameter");
     if hd > 0.0 {
@@ -440,72 +434,31 @@ fn kerf_test(p: &Params) -> Vec<Contour> {
 /// Add stencil bridges: for each "cut-out" loop that has islands inside it, cut thin bands
 /// across so the islands stay attached. Returns the new set of contours.
 pub fn add_bridges(contours: &[Contour], width: f64, vertical: bool, cutout_depth_odd: bool) -> Vec<Contour> {
-    let n = contours.len();
-    let polys: Vec<Vec<V2>> = contours.iter().map(|c| c.flatten(0.05)).collect();
-    let areas: Vec<f64> = contours.iter().map(|c| c.area().abs()).collect();
-    let mut parent: Vec<Option<usize>> = vec![None; n];
-    for i in 0..n {
-        if !contours[i].closed {
-            continue;
-        }
-        let probe = contours[i].seg(0).at(0.5);
-        let mut best: Option<usize> = None;
-        for j in 0..n {
-            if i == j || !contours[j].closed || areas[j] <= areas[i] {
-                continue;
-            }
-            if contours[j].bbox().contains_box(&contours[i].bbox()) && point_in_poly(&polys[j], probe) && best.is_none_or(|b| areas[j] < areas[b]) {
-                best = Some(j);
-            }
-        }
-        parent[i] = best;
-    }
-    let depth = |mut i: usize| {
-        let mut d = 0;
-        while let Some(p) = parent[i] {
-            d += 1;
-            i = p;
-        }
-        d
-    };
+    let nest = nesting(contours);
     let mut out: Vec<Contour> = vec![];
-    let mut consumed = vec![false; n];
-    for i in 0..n {
-        if !contours[i].closed || (depth(i) % 2 == 1) != cutout_depth_odd {
+    let mut consumed = vec![false; contours.len()];
+    for (i, cut) in contours.iter().enumerate() {
+        let kids: Vec<usize> = nest.children(i).collect();
+        if !cut.closed || kids.is_empty() || (nest.depth[i] % 2 == 1) != cutout_depth_odd {
             continue;
         }
-        let kids: Vec<usize> = (0..n).filter(|&k| parent[k] == Some(i)).collect();
-        if kids.is_empty() {
-            continue;
-        }
-        let obb = contours[i].bbox();
-        let mut pieces = vec![contours[i].clone()];
+        let bb = cut.bbox();
+        let mut stays: Vec<Vec<Contour>> = vec![];
         for &k in &kids {
-            let kb = contours[k].bbox();
-            let c = kb.center();
-            let band = if vertical {
-                Contour::rect(v2(c.x - width / 2.0, obb.min.y - 1.0), v2(c.x + width / 2.0, obb.max.y + 1.0))
+            let c = contours[k].bbox().center();
+            stays.push(vec![contours[k].clone()]);
+            stays.push(vec![if vertical {
+                Contour::rect(v2(c.x - width / 2.0, bb.min.y - 1.0), v2(c.x + width / 2.0, bb.max.y + 1.0))
             } else {
-                Contour::rect(v2(obb.min.x - 1.0, c.y - width / 2.0), v2(obb.max.x + 1.0, c.y + width / 2.0))
-            };
-            let (u, _) = boolean(&contours[k], &band, BoolOp::Union);
-            let Some(kb2) = u.into_iter().max_by(|a, b| a.area().abs().total_cmp(&b.area().abs())) else { continue };
-            let mut next = vec![];
-            for pc in &pieces {
-                let (pos, _neg) = boolean(pc, &kb2, BoolOp::Subtract);
-                next.extend(pos);
-            }
-            pieces = next;
+                Contour::rect(v2(bb.min.x - 1.0, c.y - width / 2.0), v2(bb.max.x + 1.0, c.y + width / 2.0))
+            }]);
             consumed[k] = true;
         }
         consumed[i] = true;
-        out.extend(pieces);
+        stays.insert(0, vec![cut.clone()]);
+        out.extend(combine(&stays, BoolOp::Subtract));
     }
-    for i in 0..n {
-        if !consumed[i] {
-            out.push(contours[i].clone());
-        }
-    }
+    out.extend(contours.iter().zip(consumed).filter(|(_, used)| !used).map(|(c, _)| c.clone()));
     out
 }
 
@@ -594,96 +547,26 @@ pub fn pattern_fill(boundary: &Contour, holes: &[Contour], o: &PatternOpts) -> V
     out
 }
 
-/// Weld overlapping shapes (script lettering, layered art) into clean outlines with holes.
-/// Uses nesting depth to tell holes from fills, so it works for any imported art.
-pub fn weld(contours: &[Contour], tol: f64) -> Vec<Contour> {
-    use i_overlay::core::fill_rule::FillRule;
-    use i_overlay::float::simplify::SimplifyShape;
-    let closed: Vec<&Contour> = contours.iter().filter(|c| c.closed && c.area().abs() > 1e-9).collect();
-    let polys: Vec<Vec<V2>> = closed.iter().map(|c| c.flatten(tol * 0.5)).collect();
-    let mut paths: Vec<Vec<[f64; 2]>> = vec![];
-    for (i, c) in closed.iter().enumerate() {
-        let probe = c.start();
-        let depth = closed
-            .iter()
-            .enumerate()
-            .filter(|(j, o)| *j != i && o.area().abs() > c.area().abs() && o.bbox().contains_box(&c.bbox()) && point_in_poly(&polys[*j], probe))
-            .count();
-        let mut pts: Vec<V2> = polys[i].clone();
-        pts.pop(); // flatten repeats the first point
-        let ccw = c.area() > 0.0;
-        if ccw != (depth % 2 == 0) {
-            pts.reverse();
-        }
-        paths.push(pts.iter().map(|p| [p.x, p.y]).collect());
-    }
-    let shapes = paths.simplify_shape(FillRule::NonZero);
-    let mut out = vec![];
-    for shape in shapes {
-        for contour in shape {
-            let pts: Vec<V2> = contour.iter().map(|p| v2(p[0], p[1])).collect();
-            if pts.len() >= 3 {
-                let c = crate::curves::fit_arcs(&pts, true, tol);
-                if c.verts.len() >= 2 && c.area().abs() > 1e-9 {
-                    out.push(c);
-                }
+/// A solid backing plate around art: every outer loop grown by `dist` with round corners, the
+/// overlapping ones merged and any gaps between them filled.
+pub fn outline(contours: &[Contour], dist: f64) -> Vec<Contour> {
+    let nest = nesting(contours);
+    let grown: Vec<Vec<Contour>> = contours
+        .iter()
+        .zip(&nest.depth)
+        .filter(|(c, d)| c.closed && c.area().abs() > 1e-9 && **d == 0)
+        .filter_map(|(c, _)| {
+            let mut g = crate::geom::offset_outward(c, dist);
+            if g.is_empty() {
+                // The exact arc offset gave up (many tiny arcs): fall back to a polygon offset.
+                g = crate::makers::grow(std::slice::from_ref(c), dist);
             }
-        }
-    }
-    out
-}
-
-/// A solid backing plate around art: offset every outer loop outward by `dist`, then merge the
-/// overlapping results into as few outlines as possible (holes inside are filled).
-pub fn outline(contours: &[Contour], dist: f64, corner_round: bool) -> Vec<Contour> {
-    let closed: Vec<&Contour> = contours.iter().filter(|c| c.closed && c.area().abs() > 1e-9).collect();
-    let polys: Vec<Vec<V2>> = closed.iter().map(|c| c.flatten(0.1)).collect();
-    // Outer loops only (not inside another loop).
-    let mut loops: Vec<Contour> = vec![];
-    for (i, c) in closed.iter().enumerate() {
-        let probe = c.start();
-        let inside = closed.iter().enumerate().any(|(j, o)| j != i && o.area().abs() > c.area().abs() && o.bbox().contains_box(&c.bbox()) && point_in_poly(&polys[j], probe));
-        if inside {
-            continue;
-        }
-        let mut grown = crate::geom::offset_outward(c, dist); // offsets round outside corners
-        if grown.is_empty() {
-            // The exact arc offset gave up (many tiny arcs): fall back to a polygon offset.
-            grown = crate::makers::grow(std::slice::from_ref(*c), dist);
-        }
-        let _ = corner_round;
-        if let Some(g) = grown.into_iter().max_by(|a, b| a.area().abs().total_cmp(&b.area().abs())) {
-            let mut g = g;
-            if !g.is_ccw() {
-                g.reverse();
-            }
-            loops.push(g);
-        }
-    }
-    // Merge overlapping loops until nothing changes.
-    let mut changed = true;
-    while changed {
-        changed = false;
-        'outer: for i in 0..loops.len() {
-            for j in i + 1..loops.len() {
-                if !loops[i].bbox().intersects(&loops[j].bbox()) {
-                    continue;
-                }
-                let (pos, _neg) = boolean(&loops[i], &loops[j], BoolOp::Union);
-                if pos.len() == 1 {
-                    let mut m = pos.into_iter().next().unwrap();
-                    if !m.is_ccw() {
-                        m.reverse();
-                    }
-                    loops[i] = m;
-                    loops.remove(j);
-                    changed = true;
-                    break 'outer;
-                }
-            }
-        }
-    }
-    loops
+            g.into_iter().max_by(|a, b| a.area().abs().total_cmp(&b.area().abs())).map(|g| vec![g])
+        })
+        .collect();
+    let all = combine(&grown, BoolOp::Union);
+    let nest = nesting(&all);
+    all.into_iter().zip(nest.depth).filter(|(_, d)| *d == 0).map(|(c, _)| c).collect()
 }
 
 #[cfg(test)]
@@ -713,7 +596,7 @@ mod tests {
         let plate = Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0));
         let hole = Contour::circle(v2(50.0, 50.0), 15.0);
         let o = PatternOpts { size: 5.0, pitch: 8.0, margin: 3.0, ..Default::default() };
-        let cs = pattern_fill(&plate, &[hole.clone()], &o);
+        let cs = pattern_fill(&plate, std::slice::from_ref(&hole), &o);
         assert!(cs.len() > 50, "{}", cs.len());
         for c in &cs {
             let ctr = c.bbox().center();
@@ -727,7 +610,7 @@ mod tests {
         let a = Contour::rect(v2(0.0, 0.0), v2(10.0, 10.0));
         let b = Contour::rect(v2(5.0, 5.0), v2(15.0, 15.0)).reversed();
         let hole = Contour::rect(v2(1.0, 1.0), v2(3.0, 3.0));
-        let w = weld(&[a, b, hole], 0.01);
+        let w = crate::region::weld(&[a, b, hole]);
         assert_eq!(w.len(), 2);
         let total: f64 = w.iter().map(|c| c.area()).sum::<f64>().abs();
         assert!((total - (175.0 - 4.0)).abs() < 1e-6, "{total}");
@@ -738,7 +621,7 @@ mod tests {
         let a = Contour::rect(v2(0.0, 0.0), v2(10.0, 10.0));
         let b = Contour::rect(v2(12.0, 0.0), v2(22.0, 10.0));
         let hole = Contour::circle(v2(5.0, 5.0), 2.0);
-        let o = outline(&[a, b, hole], 2.0, true);
+        let o = outline(&[a, b, hole], 2.0);
         assert_eq!(o.len(), 1);
         assert!(o[0].bbox().w() > 25.9);
     }
@@ -771,8 +654,8 @@ mod limit_tests {
         let mut f = defaults("Flange");
         f.set("holes", 12.0);
         f.set("hole diameter", 1.25 * IN);
-        assert!(param_notes("Flange", &f).iter().any(|n| n.contains("overlap")));
-        assert!(param_notes("Flange", &defaults("Flange")).is_empty());
+        assert!(param_notes("Flange", &f, Default::default()).iter().any(|n| n.contains("overlap")));
+        assert!(param_notes("Flange", &defaults("Flange"), Default::default()).is_empty());
         // A chamfer bigger than the leg doesn't fold the gusset over itself.
         let mut gu = defaults("Gusset");
         gu.set("chamfer", 5.0 * IN);
@@ -786,7 +669,7 @@ mod limit_tests {
         for h in &cs[1..] {
             let bb = h.bbox();
             assert!(outline.bbox().contains_box(&bb));
-            let (inter, _) = crate::geom::boolean(&outline, h, BoolOp::Intersect);
+            let inter = combine(&[&[outline.clone()][..], std::slice::from_ref(h)], BoolOp::Intersect);
             let a: f64 = inter.iter().map(|c| c.area().abs()).sum();
             assert!((a - h.area().abs()).abs() < 1e-3, "hole breaks out");
         }

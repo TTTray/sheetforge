@@ -6,6 +6,63 @@ use serde::{Deserialize, Serialize};
 
 pub type Id = u64;
 
+/// A value whose copies share it until one of them is changed. The undo list keeps hundreds of
+/// whole drawings, and "has anything changed?" is asked every frame: with this a copy of the
+/// drawing costs a pointer per shape, and comparing two copies skips every shape they share.
+/// Reads and writes like the value itself.
+pub struct Shared<T>(std::sync::Arc<T>);
+
+impl<T> Shared<T> {
+    pub fn new(v: T) -> Shared<T> {
+        Shared(std::sync::Arc::new(v))
+    }
+    /// The very same value (not merely an equal one): nothing has touched it since the copy.
+    pub fn same(&self, o: &Shared<T>) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &o.0)
+    }
+}
+impl<T> From<T> for Shared<T> {
+    fn from(v: T) -> Shared<T> {
+        Shared::new(v)
+    }
+}
+impl<T> Clone for Shared<T> {
+    fn clone(&self) -> Shared<T> {
+        Shared(self.0.clone())
+    }
+}
+impl<T> std::ops::Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
+}
+impl<T: Clone> std::ops::DerefMut for Shared<T> {
+    fn deref_mut(&mut self) -> &mut T {
+        std::sync::Arc::make_mut(&mut self.0)
+    }
+}
+impl<T: PartialEq> PartialEq for Shared<T> {
+    fn eq(&self, o: &Shared<T>) -> bool {
+        self.same(o) || self.0 == o.0
+    }
+}
+impl<T: std::fmt::Debug> std::fmt::Debug for Shared<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0.fmt(f)
+    }
+}
+impl<T: Serialize> Serialize for Shared<T> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(s)
+    }
+}
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Shared<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Shared<T>, D::Error> {
+        T::deserialize(d).map(Shared::new)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum Units {
     #[default]
@@ -149,8 +206,10 @@ impl Prim {
                 if !axis_aligned || (!sim && *radius > 0.0) {
                     return false;
                 }
-                *a = xf.apply(*a);
-                *b = xf.apply(*b);
+                // Lower left and upper right again, so a turned one hasn't a negative width.
+                let (p, q) = (xf.apply(*a), xf.apply(*b));
+                *a = v2(p.x.min(q.x), p.y.min(q.y));
+                *b = v2(p.x.max(q.x), p.y.max(q.y));
                 *radius *= s;
                 true
             }
@@ -340,7 +399,7 @@ pub struct Document {
     pub units: Units,
     pub sheet: Sheet,
     pub layers: Vec<Layer>,
-    pub entities: Vec<Entity>,
+    pub entities: Vec<Shared<Entity>>,
     #[serde(default)]
     pub groups: Vec<Group>,
     pub operations: Vec<Operation>,
@@ -500,7 +559,7 @@ impl Document {
         // as null in the project file, which then can't be opened again.
         contours.retain(contour_ok);
         let id = self.new_id();
-        self.entities.push(Entity { id, layer, group: None, contours, prim, start_hints: vec![], lead_in: None });
+        self.entities.push(Entity { id, layer, group: None, contours, prim, start_hints: vec![], lead_in: None }.into());
         id
     }
     pub fn add_group(&mut self, name: &str) -> Id {
@@ -509,10 +568,10 @@ impl Document {
         id
     }
     pub fn entity(&self, id: Id) -> Option<&Entity> {
-        self.entities.iter().find(|e| e.id == id)
+        self.entities.iter().find(|e| e.id == id).map(|e| &**e)
     }
     pub fn entity_mut(&mut self, id: Id) -> Option<&mut Entity> {
-        self.entities.iter_mut().find(|e| e.id == id)
+        self.entities.iter_mut().find(|e| e.id == id).map(|e| &mut **e)
     }
     pub fn bbox(&self) -> BBox {
         self.entities.iter().fold(BBox::EMPTY, |b, e| b.union(&e.bbox()))
@@ -533,7 +592,7 @@ impl Document {
     }
     pub fn duplicate(&mut self, ids: &[Id], offset: V2) -> Vec<Id> {
         let set = IdSet::new(ids);
-        let src: Vec<Entity> = self.entities.iter().filter(|e| set.has(e.id)).cloned().collect();
+        let src: Vec<Shared<Entity>> = self.entities.iter().filter(|e| set.has(e.id)).cloned().collect();
         let mut out = vec![];
         let mut group_map: Vec<(Id, Id)> = vec![];
         for mut e in src {
@@ -558,45 +617,78 @@ impl Document {
     }
     /// Expand a selection so that grouped entities are all selected together.
     pub fn expand_groups(&self, ids: &[Id]) -> Vec<Id> {
-        let groups: Vec<Id> = self.entities.iter().filter(|e| ids.contains(&e.id)).filter_map(|e| e.group).collect();
+        let set = IdSet::new(ids);
+        let groups: std::collections::HashSet<Id> = self.entities.iter().filter(|e| set.has(e.id)).filter_map(|e| e.group).collect();
         self.entities
             .iter()
-            .filter(|e| ids.contains(&e.id) || e.group.is_some_and(|g| groups.contains(&g)))
+            .filter(|e| set.has(e.id) || e.group.is_some_and(|g| groups.contains(&g)))
             .map(|e| e.id)
             .collect()
     }
-    /// Remove entities that duplicate an earlier one (same contours within 0.01 mm). Returns how
-    /// many were removed. Downloaded DXFs often contain stacked copies that would be cut twice.
+    /// The shapes with these ids, in the drawing's order.
+    pub fn picked(&self, ids: &[Id]) -> Vec<Shared<Entity>> {
+        let set = IdSet::new(ids);
+        self.entities.iter().filter(|e| set.has(e.id)).cloned().collect()
+    }
+
+    /// An empty drawing for the same machine, sheet and units, with the operation that cuts the
+    /// parts out (not an etch that happens to be first).
+    pub fn fresh(&self) -> Document {
+        let mut op = self.main_cut_op().cloned().unwrap_or_default();
+        // The old drawing's layers aren't in the new one: naming one would cut nothing.
+        op.layers.clear();
+        op.enabled = true;
+        let mut d = Document { units: self.units, machine: self.machine.clone(), sheet: self.sheet.clone(), operations: vec![op], ..Default::default() };
+        d.upgrade();
+        d
+    }
+
+    /// The operation that cuts the parts out: the first one on that isn't an etch, else the
+    /// first there is. Its kerf and leads are "the" kerf and leads wherever a tool needs one.
+    pub fn main_cut_op(&self) -> Option<&Operation> {
+        use crate::cam::CutSide::OnLine;
+        let ops = &self.operations;
+        ops.iter().find(|o| o.enabled && o.side != OnLine).or(ops.iter().find(|o| o.side != OnLine)).or(ops.first())
+    }
+    /// The main operation's kerf, mm.
+    pub fn main_kerf(&self) -> f64 {
+        self.main_cut_op().map_or(1.5, |o| o.tool.kerf)
+    }
+
+    /// Remove shapes that sit exactly on top of an earlier one on the same layer, and outlines
+    /// repeated inside one shape (common in downloaded DXFs). A copy on another layer stays: it
+    /// may be there to be etched as well as cut. Returns how many were removed.
     pub fn remove_duplicates(&mut self, ids: &[Id]) -> usize {
-        // Same shape in the same place: the same corner points (in any order, so a copy drawn
-        // from another start point or the other way round still matches) and the same length.
-        // A mirror image in the same box has different corners, so it's kept.
-        let key = |e: &Entity| -> Vec<Vec<i64>> {
-            let q = |v: f64| (v * 100.0).round() as i64;
-            let mut k: Vec<Vec<i64>> = e
-                .contours
-                .iter()
-                .map(|c| {
-                    let mut pts: Vec<(i64, i64, i64)> = c.verts.iter().map(|v| (q(v.p.x), q(v.p.y), q(v.b.abs()))).collect();
-                    pts.sort_unstable();
-                    // The area tells an arc bulging out from the same arc bulging in.
-                    let mut out = vec![c.closed as i64, q(c.length()), q(c.area().abs())];
-                    out.extend(pts.into_iter().flat_map(|(x, y, b)| [x, y, b]));
-                    out
-                })
-                .collect();
-            k.sort();
-            k
-        };
-        let mut seen = std::collections::HashSet::new();
-        let mut drop = vec![];
-        for e in self.entities.iter().filter(|e| ids.contains(&e.id)) {
-            if !seen.insert(key(e)) {
-                drop.push(e.id);
+        let set = IdSet::new(ids);
+        let mut layers: std::collections::BTreeMap<Id, Vec<(usize, usize)>> = Default::default();
+        for (i, e) in self.entities.iter().enumerate().filter(|(_, e)| set.has(e.id)) {
+            layers.entry(e.layer).or_default().extend((0..e.contours.len()).map(|k| (i, k)));
+        }
+        let mut gone = vec![];
+        let mut repeats: Vec<(usize, usize)> = vec![];
+        for list in layers.values() {
+            let cs: Vec<&Contour> = list.iter().map(|&(i, k)| &self.entities[i].contours[k]).collect();
+            let copy_of = crate::region::duplicates(&cs);
+            let mut k = 0;
+            while k < list.len() {
+                let i = list[k].0;
+                let n = self.entities[i].contours.len();
+                let of = |j: usize| copy_of[j].map(|c| list[c].0);
+                if (k..k + n).all(|j| of(j).is_some_and(|x| x != i)) {
+                    gone.push(self.entities[i].id);
+                } else {
+                    repeats.extend((k..k + n).filter(|&j| of(j) == Some(i)).map(|j| list[j]));
+                }
+                k += n;
             }
         }
-        self.remove_entities(&drop);
-        drop.len()
+        for &(i, k) in repeats.iter().rev() {
+            let e = &mut *self.entities[i];
+            e.contours.remove(k);
+            e.prim = None;
+        }
+        self.remove_entities(&gone);
+        gone.len() + repeats.len()
     }
 
     pub fn save_json(&self) -> String {
@@ -628,6 +720,7 @@ impl Document {
         self.machine = crate::library::current_name(&self.machine).to_string();
         for op in &mut self.operations {
             crate::cam::upgrade_hole_rules(&mut op.hole_rules);
+            op.tool.fill_from_name();
         }
         self.sanitize();
     }
@@ -655,7 +748,7 @@ impl Document {
         // Shapes with impossible coordinates (NaN, infinity, light-years away) are dropped.
         let ok = contour_ok;
         for e in &mut self.entities {
-            e.contours.retain(|c| ok(c));
+            e.contours.retain(&ok);
         }
         self.entities.retain(|e| !e.contours.is_empty() || e.prim.is_some());
         // New ids must not collide with ones already in the file (a hand-edited or damaged file

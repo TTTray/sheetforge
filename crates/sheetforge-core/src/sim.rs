@@ -1,7 +1,8 @@
 //! Machine simulation ("digital twin"): runs a G-code program the way the table would. It
 //! tracks the torch tip's real height above the plate through `G92` offsets, `G38.2`/`G38.4`
 //! probing (IHS), pierce and cut heights and retracts, torch on/off (`M3`/`M5`) and THC on/off
-//! (`H1`/`H0`), so what you watch is what the program will actually do.
+//! (`H1`/`H0`), so what you watch is what the program will actually do. Programs for controllers
+//! that move the torch up and down themselves (QtPlasmaC) get those moves from [`Firing`].
 
 use crate::geom::{V2, v2};
 
@@ -69,6 +70,24 @@ impl Step {
             }
         }
     }
+    /// The part of the table this step passes over.
+    pub fn xy_bbox(&self) -> crate::geom::BBox {
+        let mut bb = crate::geom::BBox::from_pts(self.a.xy(), self.b.xy());
+        if let Some((c, ccw)) = self.arc {
+            let (a0, a1) = arc_angles(self.a.xy(), self.b.xy(), c, ccw);
+            let r = (self.a.xy() - c).len();
+            let (lo, hi) = (a0.min(a1), a0.max(a1));
+            // The quarter points the arc passes are where it reaches furthest.
+            let q = std::f64::consts::FRAC_PI_2;
+            let mut k = (lo / q).ceil();
+            while k * q <= hi {
+                let p = c + V2::from_angle(k * q) * r;
+                bb = bb.union(&crate::geom::BBox::from_pts(p, p));
+                k += 1.0;
+            }
+        }
+        bb
+    }
     pub fn xy_len(&self) -> f64 {
         match self.arc {
             None => self.a.xy().dist(self.b.xy()),
@@ -96,8 +115,24 @@ fn arc_angles(a: V2, b: V2, c: V2, ccw: bool) -> (f64, f64) {
     (a0, a1)
 }
 
+/// Torch height on a table with no Z axis, where it's set by hand (mm).
+pub const HAND_SET_HEIGHT: f64 = 1.5;
+
+/// Higher than this and the arc never reaches the plate (mm).
+const TOO_HIGH: f64 = 12.7;
+
+/// One pierce as a controller that does its own Z moves makes it: probe, go to pierce height,
+/// fire, wait, come down to cut height; and back up when the torch goes off.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Firing {
+    pub pierce: f64,
+    pub cut: f64,
+    /// Seconds at pierce height.
+    pub delay: f64,
+}
+
 /// Machine numbers the twin needs.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct TwinParams {
     /// XY rapid speed, mm/min.
     pub rapid_xy: f64,
@@ -108,11 +143,18 @@ pub struct TwinParams {
     pub float_travel: f64,
     /// Torch height above the plate when the program starts (mm).
     pub start_height: f64,
+    /// How far the machine can move. The program is taken to start in the table's corner.
+    pub bed: Option<V2>,
+    /// For controllers that do the Z moves themselves: each firing, in program order. Empty when
+    /// the program moves Z.
+    pub firings: Vec<Firing>,
+    /// Seconds a controller's own touch-off takes.
+    pub touch_off: f64,
 }
 
 impl Default for TwinParams {
     fn default() -> Self {
-        TwinParams { rapid_xy: 400.0 * 25.4, rapid_z: 100.0 * 25.4, float_travel: 0.02 * 25.4, start_height: 25.4 }
+        TwinParams { rapid_xy: 400.0 * 25.4, rapid_z: 100.0 * 25.4, float_travel: 0.02 * 25.4, start_height: 25.4, bed: None, firings: vec![], touch_off: 0.0 }
     }
 }
 
@@ -143,6 +185,13 @@ pub struct Track {
     pub warnings: Vec<String>,
 }
 
+/// A length for a message, in the units the program is in (`scale`: mm per unit).
+fn length_in(mm: f64, scale: f64) -> String {
+    let (d, u) = if scale > 1.0 { (100.0, "in") } else { (10.0, "mm") };
+    // (`+ 0.0` turns -0 into 0.)
+    format!("{} {u}", (mm / scale * d).round() / d + 0.0)
+}
+
 /// Run a program.
 pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
     let mut tr = Track { lines: gcode.lines().map(|l| l.to_string()).collect(), ..Default::default() };
@@ -156,7 +205,13 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
     let (mut torch, mut thc) = (false, false);
     let mut cut = 0usize;
     let mut t = 0.0;
-    let mut crashed = false;
+    // Each kind of trouble is reported once, where it first happens.
+    let mut said: std::collections::HashSet<&str> = Default::default();
+    let mut warn = |tr: &mut Track, kind: &'static str, line: usize, msg: String| {
+        if said.insert(kind) {
+            tr.warnings.push(format!("Line {}: {msg}", line + 1));
+        }
+    };
     let push = |tr: &mut Track, t: &mut f64, a: V3, b: V3, arc: Option<(V2, bool)>, kind: StepKind, speed: f64, dwell: f64, torch: bool, thc: bool, line: usize, cut: usize, feed: f64| {
         let mut s = Step { t0: *t, dur: 0.0, a, b, arc, kind, torch, thc, line, feed, cut };
         s.dur = if kind == StepKind::Dwell {
@@ -176,6 +231,9 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
         if words.is_empty() {
             continue;
         }
+        let was_on = torch;
+        let mut end = false;
+        let mut f_word = None;
         let mut gs: Vec<i32> = vec![];
         let (mut x, mut y, mut z, mut i, mut j, mut pw) = (None, None, None, None, None, None);
         for &(l, v) in &words {
@@ -187,7 +245,7 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
                 'I' => i = Some(v),
                 'J' => j = Some(v),
                 'P' => pw = Some(v),
-                'F' => feed = v * scale,
+                'F' => f_word = Some(v),
                 'M' => match v as i32 {
                     3 | 4 => {
                         torch = true;
@@ -195,6 +253,7 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
                         tr.cut_starts.push(t);
                     }
                     5 => torch = false,
+                    2 | 30 => end = true,
                     _ => {}
                 },
                 'H' => thc = v as i32 == 1,
@@ -212,7 +271,37 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
                 _ => {}
             }
         }
-        // F was read with the old scale if G20/G21 is on the same line: fine for real posts.
+        if let Some(f) = f_word {
+            feed = f * scale;
+        }
+        if torch && !was_on {
+            if let Some(f) = p.firings.get(cut - 1) {
+                // The controller's own touch-off: down to the plate, then up to pierce height.
+                let on = v3(pos.x, pos.y, 0.0);
+                let up = v3(pos.x, pos.y, f.pierce);
+                let down = v3(pos.x, pos.y, f.cut);
+                push(&mut tr, &mut t, pos, on, None, StepKind::Probe, p.rapid_z, 0.0, false, thc, ln, cut, feed);
+                push(&mut tr, &mut t, on, on, None, StepKind::Dwell, 1.0, p.touch_off, false, thc, ln, cut, feed);
+                push(&mut tr, &mut t, on, up, None, StepKind::Rapid, p.rapid_z, 0.0, false, thc, ln, cut, feed);
+                if let Some(s) = tr.cut_starts.last_mut() {
+                    *s = t;
+                }
+                push(&mut tr, &mut t, up, up, None, StepKind::Dwell, 1.0, f.delay, true, thc, ln, cut, feed);
+                push(&mut tr, &mut t, up, down, None, StepKind::Feed, p.rapid_z, 0.0, true, thc, ln, cut, feed);
+                pos = down;
+            }
+            if pos.z > TOO_HIGH {
+                warn(&mut tr, "high", ln, format!("the torch fires {} above the plate, too high for the arc to reach it", length_in(pos.z, scale)));
+            }
+        } else if was_on && !torch && !p.firings.is_empty() {
+            let up = v3(pos.x, pos.y, p.start_height);
+            push(&mut tr, &mut t, pos, up, None, StepKind::Rapid, p.rapid_z, 0.0, false, thc, ln, cut, feed);
+            pos = up;
+        }
+        if end {
+            // Anything after the end of the program (Langmuir's "(PS100)" lines) isn't run.
+            break;
+        }
         if gs.contains(&40) {
             let secs = pw.unwrap_or(0.0);
             push(&mut tr, &mut t, pos, pos, None, StepKind::Dwell, 1.0, secs, torch, thc, ln, cut, feed);
@@ -257,11 +346,17 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
             continue;
         }
         let mut b = target(pos);
-        if b.z < -p.float_travel - 1e-6 && !crashed {
-            tr.warnings.push(format!("Line {}: torch would go {:.2} mm into the plate", ln + 1, -b.z - p.float_travel));
-            crashed = true;
+        if b.z < -p.float_travel - 1e-6 {
+            warn(&mut tr, "crash", ln, format!("the torch would go {} into the plate", length_in(-b.z - p.float_travel, scale)));
         }
         b.z = b.z.max(-p.float_travel);
+        let travels = pos.xy().dist(b.xy()) > 1e-6 || full_circle;
+        if travels && mode == 0 && torch {
+            warn(&mut tr, "rapid", ln, "a rapid move with the torch on".into());
+        }
+        if travels && !torch && pos.z.max(b.z) < 1e-6 {
+            warn(&mut tr, "drag", ln, "the torch is dragged along the plate".into());
+        }
         match mode {
             20 | 30 => {
                 let c = pos.xy() + v2(i.unwrap_or(0.0), j.unwrap_or(0.0)) * scale;
@@ -275,7 +370,21 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
                 push(&mut tr, &mut t, pos, b, None, StepKind::Rapid, speed, 0.0, torch, thc, ln, cut, feed);
             }
         }
+        if let Some(bed) = p.bed {
+            let moved = tr.steps.last().filter(|s| s.line == ln).map(|s| s.xy_bbox()).unwrap_or_else(|| crate::geom::BBox::from_pts(b.xy(), b.xy()));
+            const EPS: f64 = 0.01;
+            if moved.max.x > bed.x + EPS || moved.max.y > bed.y + EPS {
+                warn(&mut tr, "far", ln, format!("the torch goes to X {}, Y {}, but the table ends at X {}, Y {}", length_in(moved.max.x, scale), length_in(moved.max.y, scale), length_in(bed.x, scale), length_in(bed.y, scale)));
+            }
+            if moved.min.x < -EPS || moved.min.y < -EPS {
+                warn(&mut tr, "zero", ln, format!("the torch goes to X {}, Y {}, behind the program's zero: start at least that far in from the table's corner", length_in(moved.min.x.min(0.0), scale), length_in(moved.min.y.min(0.0), scale)));
+            }
+        }
         pos = b;
+    }
+    if torch {
+        let ln = tr.lines.len().saturating_sub(1);
+        warn(&mut tr, "on", ln, "the program ends with the torch still on".into());
     }
     tr.total = t;
     tr.cuts = cut;
@@ -355,7 +464,7 @@ impl Track {
             if s.t0 > t {
                 break;
             }
-            let cutting = s.torch && s.kind == StepKind::Feed && s.a.z < 12.0 && s.xy_len() > 1e-9;
+            let cutting = s.torch && s.kind == StepKind::Feed && s.a.z < TOO_HIGH && s.xy_len() > 1e-9;
             if !cutting {
                 if cur.len() > 1 {
                     out.push(std::mem::take(&mut cur));
@@ -430,6 +539,29 @@ mod tests {
     }
 
     #[test]
+    fn dangerous_programs_are_called_out() {
+        let bed = TwinParams { bed: Some(v2(100.0, 100.0)), start_height: 1.5, ..Default::default() };
+        let run = |g: &str, p: &TwinParams| simulate(g, p).warnings.join("\n");
+        assert_eq!(run("G21 G90\nG0 X10 Y10\nM3\nG1 X20 F1000\nM5\nM30\n", &bed), "");
+        assert!(run("G21 G90\nG0 X10 Y10\nM3\nG0 X20\nM5\n", &bed).contains("Line 4: a rapid move with the torch on"));
+        assert!(run("G21 G90\nG0 X10 Y10\nM3\nG1 X20 F1000\n", &bed).contains("still on"));
+        assert!(run("G21 G90\nG0 X150 Y10\n", &bed).contains("table ends"));
+        assert!(run("G21 G90\nG0 X-4 Y10\n", &bed).contains("X -4 mm, Y 0 mm, behind the program's zero"));
+        // In the program's own units.
+        assert!(run("G20 G90\nG0 X-0.5 Y1\n", &bed).contains("X -0.5 in, Y 0 in, behind the program's zero"));
+        // An arc that only bulges past the edge.
+        assert!(run("G21 G90\nG0 X95 Y40\nM3\nG3 X95 Y60 I0 J10 F1000\nM5\n", &bed).contains("table ends"));
+        assert!(run("G21 G90\nG0 X10 Y10 Z30\nM3\nG1 X20 F1000\nM5\n", &bed).contains("30 mm above the plate"));
+        assert!(run("G21 G90\nG0 X10 Y10 Z0\nG0 X20\n", &bed).contains("dragged"));
+        // Nothing runs after the end of the program.
+        let tr = simulate("G21 G90\nG0 X10 Y10\nM30\nG0 X500\nM3\n", &bed);
+        assert!(tr.warnings.is_empty() && tr.cuts == 0 && tr.steps.len() == 1, "{:?}", tr.warnings);
+        // Units and feed on one line: the feed is in the new units.
+        let tr = simulate("G20 G1 X1 F60\n", &TwinParams::default());
+        assert!((tr.total - 1.0).abs() < 1e-9, "{}", tr.total);
+    }
+
+    #[test]
     fn real_program_runs_clean() {
         let mut d = crate::Document::default();
         let l = d.default_layer();
@@ -438,7 +570,7 @@ mod tests {
         let tp = crate::cam::generate(&d);
         let m = crate::library::builtin_machines().remove(0);
         let post = crate::post::builtin_posts().into_iter().find(|p| p.name.contains("FireControl")).unwrap();
-        let g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" });
+        let g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" }).unwrap();
         let tr = simulate(&g, &TwinParams::default());
         assert!(tr.warnings.is_empty(), "{:?}", tr.warnings);
         assert_eq!(tr.cuts, 2);
@@ -457,7 +589,7 @@ mod tests {
         let tp = crate::cam::generate(&d);
         let m = crate::library::builtin_machines().into_iter().find(|m| !m.has_z).unwrap();
         let post = crate::post::builtin_posts().into_iter().find(|p| p.name == m.post).unwrap();
-        let g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" });
+        let g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" }).unwrap();
         let tr = simulate(&g, &TwinParams { start_height: 1.5, ..Default::default() });
         assert_eq!(tr.cuts, 1);
         let burnt: f64 = tr.burnt(tr.total).iter().map(|p| p.windows(2).map(|w| w[0].dist(w[1])).sum::<f64>()).sum();
@@ -474,7 +606,7 @@ mod tests {
         let tp = crate::cam::generate(&d);
         let m = crate::library::builtin_machines().into_iter().find(|m| m.has_z).unwrap();
         let post = crate::post::builtin_posts().into_iter().find(|p| p.name.contains("Generic")).unwrap();
-        let g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" });
+        let g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" }).unwrap();
         assert!(g.contains("G31"));
         let tr = simulate(&g, &TwinParams::default());
         assert!(tr.warnings.is_empty(), "{:?}", tr.warnings);
@@ -523,7 +655,7 @@ mod perf {
         eprintln!("job: {} cuts", tp.cuts.len());
         time("cam::generate (toolpath)", 10, &mut || tp = crate::cam::generate(&d));
         let mut g = String::new();
-        time("post.run (G-code text)", 10, &mut || g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" }));
+        time("post.run (G-code text)", 10, &mut || g = post.run(&crate::post::PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "t" }).unwrap());
         eprintln!("program: {} lines", g.lines().count());
         let mut tr = Track::default();
         time("sim::simulate", 10, &mut || tr = simulate(&g, &TwinParams::default()));

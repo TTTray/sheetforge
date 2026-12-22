@@ -4,8 +4,9 @@
 use crate::app::{App, len_edit};
 use crate::theme;
 use egui::RichText;
+use sheetforge_core::edit;
 use sheetforge_core::generators::{self, Params};
-use sheetforge_core::geom::{Contour, V2, Xform, v2};
+use sheetforge_core::geom::{Contour, V2, v2};
 use sheetforge_core::import;
 use sheetforge_core::nest::{self, NestOpts};
 use sheetforge_core::check::{Finding, Fix, Level};
@@ -94,6 +95,9 @@ pub enum ArrayKind {
     Circular,
 }
 
+/// What the shown program was made from: the toolpath, machine, post, file name and sheet.
+type GcodeKey = (u64, sheetforge_core::library::Machine, Option<sheetforge_core::post::Post>, String, usize);
+
 pub struct Dialogs {
     /// Part generator preview: (kind, values, shapes, notes) last built.
     pub gen_cache: Option<(String, generators::Params, Vec<Contour>, Vec<String>)>,
@@ -151,9 +155,11 @@ pub struct Dialogs {
     pub kerf_meas_square: f64,
     pub kerf_meas_hole: f64,
     pub kerf_used: f64,
-    pub gcode_gen: u64,
     /// What the shown program was posted from: (toolpath generation, machine, post).
-    pub gcode_key: Option<(u64, sheetforge_core::library::Machine, Option<sheetforge_core::post::Post>)>,
+    pub gcode_key: Option<GcodeKey>,
+    /// Sheets with a program, and which of them is shown.
+    pub gcode_sheets: Vec<usize>,
+    pub gcode_sheet: usize,
     pub plate_open: bool,
     pub plate_dist: f64,
     pub plate_layer: bool,
@@ -230,8 +236,9 @@ impl Default for Dialogs {
             kerf_meas_square: 25.4,
             kerf_meas_hole: 12.7,
             kerf_used: 0.0,
-            gcode_gen: 0,
             gcode_key: None,
+            gcode_sheets: vec![],
+            gcode_sheet: 0,
             plate_open: false,
             plate_dist: 0.375 * 25.4,
             plate_layer: true,
@@ -512,16 +519,8 @@ fn pattern_window(app: &mut App, ctx: &egui::Context) {
         return;
     }
     let u = app.doc.units;
-    // The boundary: largest closed loop in the selection; holes: other loops inside it.
-    let boundary = app
-        .doc
-        .entities
-        .iter()
-        .filter(|e| app.sel.contains(&e.id))
-        .flat_map(|e| e.contours.iter())
-        .filter(|c| c.closed)
-        .max_by(|a, b| a.area().abs().total_cmp(&b.area().abs()))
-        .cloned();
+    // The biggest of the selected closed shapes gets the holes.
+    let target = app.sel.iter().filter_map(|id| Some((*id, edit::pattern_area(&app.doc, *id).ok()?))).max_by(|a, b| a.1.0.area().abs().total_cmp(&b.1.0.area().abs()));
     let mut go = false;
     egui::Window::new("Pattern fill").open(&mut open).default_width(300.0).show(ctx, |ui| {
         let o = &mut app.dialogs.pattern;
@@ -551,11 +550,9 @@ fn pattern_window(app: &mut App, ctx: &egui::Context) {
         if o.pitch < o.size + 0.03 * 25.4 {
             ui.label(RichText::new("Spacing is tighter than size + a minimal web — the webs will burn away.").color(theme::WARN).small());
         }
-        match &boundary {
-            Some(b) => {
-                let bb = b.bbox();
-                let holes: Vec<Contour> = app.doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| c.closed && *c != b && bb.contains_box(&c.bbox())).cloned().collect();
-                let n = generators::pattern_fill(b, &holes, o).len();
+        match &target {
+            Some((_, (outline, holes))) => {
+                let n = generators::pattern_fill(outline, holes, o).len();
                 ui.label(format!("{n} holes will be added"));
                 if ui.add_enabled(n > 0, egui::Button::new(RichText::new("Fill").strong())).clicked() {
                     go = true;
@@ -567,16 +564,12 @@ fn pattern_window(app: &mut App, ctx: &egui::Context) {
         }
     });
     app.dialogs.pattern_open = open;
-    if go && let Some(b) = boundary {
-        let bb = b.bbox();
-        let holes: Vec<Contour> = app.doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| c.closed && **c != b && bb.contains_box(&c.bbox())).cloned().collect();
-        let cs = generators::pattern_fill(&b, &holes, &app.dialogs.pattern);
-        app.checkpoint();
-        let layer = app.active_layer();
-        let n = cs.len();
-        let id = app.doc.add_entity(layer, cs, None);
-        app.sel.push(id);
-        app.status(format!("Added {n} pattern holes"));
+    if go && let Some((id, _)) = target {
+        let o = app.dialogs.pattern;
+        if let Some((new, n)) = app.edit(|d, _| edit::pattern_fill(d, id, &o)) {
+            app.sel.push(new);
+            app.status(format!("Added {n} pattern holes"));
+        }
     }
 }
 
@@ -596,21 +589,16 @@ fn plate_window(app: &mut App, ctx: &egui::Context) {
         }
     });
     app.dialogs.plate_open = open;
-    if go && !app.sel.is_empty() {
-        let cs: Vec<Contour> = app.doc.entities.iter().filter(|e| app.sel.contains(&e.id)).flat_map(|e| e.contours.clone()).collect();
-        let out = generators::outline(&cs, app.dialogs.plate_dist, true);
-        if out.is_empty() {
-            app.error("Select closed shapes first".into());
-            return;
+    if go {
+        let (dist, own_layer) = (app.dialogs.plate_dist, app.dialogs.plate_layer);
+        let made = app.edit(|d, ids| {
+            let layer = if own_layer { d.layer_named("Plate") } else { d.default_layer() };
+            edit::backing_plate(d, ids, dist, layer)
+        });
+        if let Some(ids) = made {
+            app.sel.extend(ids);
+            app.status("Backing plate added".into());
         }
-        app.checkpoint();
-        let layer = if app.dialogs.plate_layer { app.doc.layer_named("Plate") } else { app.active_layer() };
-        let mut ids = app.sel.clone();
-        for c in out {
-            ids.push(app.doc.add_entity(layer, vec![c], None));
-        }
-        app.sel = ids;
-        app.status("Backing plate added".into());
     }
 }
 
@@ -709,19 +697,27 @@ fn gcode_window(app: &mut App, ctx: &egui::Context) {
     if app.dialogs.gcode_open && !app.dialogs.gcode_external {
         app.refresh_toolpath();
         let m = app.machine();
-        let key = (app.tp_gen, m.clone(), app.post_for(&m).cloned());
-        if app.dialogs.gcode_key.as_ref() != Some(&key) || app.dialogs.gcode_gen == 0 {
-            app.dialogs.gcode_gen = app.tp_gen.max(1);
-            app.dialogs.gcode_text = match app.post_gcode() {
-                Ok(g) => g,
+        let post = app.lib.post_of(&m).ok().cloned();
+        let key = (app.tp_gen, m, post, app.file_stem(""), app.dialogs.gcode_sheet);
+        if app.dialogs.gcode_key.as_ref() != Some(&key) {
+            let progs = app.programs(false);
+            let d = &mut app.dialogs;
+            d.gcode_sheets = progs.iter().flatten().map(|p| p.sheet).collect();
+            d.gcode_text = match progs {
+                Ok(p) => {
+                    let shown = p.iter().find(|p| p.sheet == d.gcode_sheet).unwrap_or(&p[0]);
+                    d.gcode_sheet = shown.sheet;
+                    shown.gcode.clone()
+                }
                 Err(e) => format!("(no program: {e})"),
             };
-            app.dialogs.gcode_key = Some(key);
+            d.gcode_key = Some((key.0, key.1, key.2, key.3, d.gcode_sheet));
         }
     }
     let mut open = app.dialogs.gcode_open;
     egui::Window::new(if app.dialogs.gcode_external { "G-code preview (external file)" } else { "G-code" })
         .open(&mut open)
+        .default_pos([20.0, 160.0])
         .default_size([520.0, 560.0])
         .show(ctx, |ui| {
             let text = &app.dialogs.gcode_text;
@@ -737,6 +733,11 @@ fn gcode_window(app: &mut App, ctx: &egui::Context) {
             });
             if !app.dialogs.gcode_external {
                 ui.horizontal(|ui| {
+                    if app.dialogs.gcode_sheets.len() > 1 {
+                        for k in app.dialogs.gcode_sheets.clone() {
+                            ui.selectable_value(&mut app.dialogs.gcode_sheet, k, format!("Sheet {}", k + 1));
+                        }
+                    }
                     if ui.button("Save G-code file…").clicked() {
                         app.save_gcode_dialog();
                     }
@@ -1120,7 +1121,7 @@ fn straighten_ui(ui: &mut egui::Ui, st: &mut TraceState, img: &std::sync::Arc<im
             Ok(flat) => {
                 let name = if PAPERS[sg.paper].1 > 0.0 { PAPERS[sg.paper].0.split(" (").next().unwrap_or("paper").to_string() } else { format!("{} × {}", u.fmt(pw), u.fmt(ph)) };
                 // Keep a copy, so "Use as reference image" shows the flat picture too.
-                let dir = crate::app::config_dir().join("straightened");
+                let dir = sheetforge_core::control_auth::default_config_dir().join("straightened");
                 let stem = st.path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "photo".into());
                 let out = dir.join(format!("{}-straightened.png", stem.trim_end_matches("-straightened")));
                 if crate::files::WEB {
@@ -1221,7 +1222,7 @@ fn nest_window(app: &mut App, ctx: &egui::Context) {
         };
         if ui.add(egui::Button::new(RichText::new(label).strong())).clicked() {
             let ids: Vec<Id> = if app.sel.is_empty() { app.doc.entities.iter().map(|e| e.id).collect() } else { app.sel.clone() };
-            let kerf = app.main_cut_op().map(|o| o.tool.kerf).unwrap_or(1.5);
+            let kerf = app.doc.main_kerf();
             let t = web_time::Instant::now();
             app.checkpoint();
             let opts = app.dialogs.nest_opts;
@@ -1292,18 +1293,11 @@ fn nest_window(app: &mut App, ctx: &egui::Context) {
     app.dialogs.nest_open = open;
 }
 
-/// Look for problems that ruin plasma cuts.
 /// The job check (shared with the API and the check before saving G-code), on a fresh toolpath.
 pub fn design_check(app: &mut App) -> Vec<Finding> {
     app.refresh_toolpath();
     let tp = app.toolpath.clone().unwrap_or_default();
-    let m = app.machine();
-    let mut out = sheetforge_core::check::job_check(&app.doc, &tp, Some(&m), &app.lib.tools);
-    if !app.lib.machines.iter().any(|x| x.name == app.doc.machine) {
-        out.insert(0, Finding { level: Level::Warn, msg: format!("This job's machine \"{}\" isn't in your machine list: using \"{}\" and its post.", app.doc.machine, m.name), ids: vec![], fix: None });
-    } else if !app.lib.posts.iter().any(|p| p.name == m.post) {
-        out.insert(0, Finding { level: Level::Warn, msg: format!("The post \"{}\" for {} is missing: the first post in the list would be used.", m.post, m.name), ids: vec![], fix: None });
-    }
+    let out = sheetforge_core::check::job_check(&app.doc, &tp, &app.lib);
     app.dialogs.check_gen = app.tp_gen;
     out
 }
@@ -1486,6 +1480,7 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
     let job_name = app.doc.machine.clone();
     let job_idx = app.lib.machines.iter().position(|m| m.name == job_name);
     let n_before = app.lib.machines.len();
+    let mut use_it: Option<String> = None;
     egui::Window::new("Machines").open(&mut open).default_width(420.0).show(ctx, |ui| {
         let d = &mut app.dialogs;
         if d.machine_sel >= app.lib.machines.len() {
@@ -1647,24 +1642,16 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
             ui.label(RichText::new(note).small().color(theme::TEXT_DIM));
         });
         let name = m.name.clone();
-        let (mut use_it, mut save) = (false, false);
+        let used = app.doc.machine == name;
         ui.horizontal(|ui| {
-            use_it = ui.button("Use for this job").clicked();
-            save = ui.button("Save library").clicked();
+            use_it = ui.add_enabled(!used, egui::Button::new("Use for this job")).on_disabled_hover_text("This job is already set up for it").clicked().then_some(name);
+            ui.label(RichText::new("Changes are saved as you make them.").small().color(theme::TEXT_DIM));
         });
-        if use_it {
-            app.doc.machine = name;
-        }
-        if save {
-            d.post_msg = match app.lib.save() {
-                Ok(_) => "Saved".into(),
-                Err(e) => e,
-            };
-        }
-        if !d.post_msg.is_empty() {
-            ui.label(RichText::new(&d.post_msg).small().color(theme::TEXT_DIM));
-        }
     });
+    if let Some(name) = use_it {
+        app.checkpoint();
+        app.doc.machine = name;
+    }
     // The job's machine was renamed: keep the job on it (not silently on the first machine).
     if let Some(i) = job_idx {
         if app.lib.machines.len() == n_before {
@@ -1703,34 +1690,38 @@ fn post_window(app: &mut App, ctx: &egui::Context) {
             if ui.button("Apply").clicked() {
                 match sheetforge_core::post::Post::from_toml(&d.post_text) {
                     Ok(p) => {
-                        let path = app.lib.save_post(&p);
-                        if let Some(slot) = app.lib.posts.iter_mut().find(|x| x.name == p.name) {
-                            *slot = p;
-                        } else {
-                            app.lib.posts.push(p);
-                        }
-                        d.post_msg = match path {
-                            Ok(p) => format!("Saved to {}", p.display()),
-                            Err(e) => format!("Applied (not saved: {e})"),
+                        d.post_msg = match app.lib.save_post(&p) {
+                            Ok(()) => "Saved".into(),
+                            Err(e) => format!("Error: not saved: {e}"),
                         };
+                        d.post_sel = app.lib.posts.iter().position(|x| x.name == p.name).unwrap_or(d.post_sel);
                     }
                     Err(e) => d.post_msg = format!("Error: {e}"),
                 }
             }
-            // A saved copy of a built-in post replaces it: offer the original back.
-            let cur = app.lib.posts.get(d.post_sel).cloned();
-            if let Some(cur) = cur
-                && let Some(orig) = sheetforge_core::post::builtin_posts().into_iter().find(|b| b.name == cur.name)
-                && orig != cur
-                && ui.button("Restore built-in").on_hover_text("Put back the post that comes with SheetForge (your edited copy is removed)").clicked()
-            {
-                let fname: String = cur.name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect();
-                let _ = std::fs::remove_file(crate::app::config_dir().join("posts").join(format!("{fname}.toml")));
-                d.post_text = orig.to_toml();
-                if let Some(slot) = app.lib.posts.get_mut(d.post_sel) {
-                    *slot = orig;
+            // A saved copy of a built-in post replaces it: offer the original back. One of the
+            // user's own can be deleted.
+            let Some(cur) = app.lib.posts.get(d.post_sel).cloned() else { return };
+            let builtin = sheetforge_core::post::builtin_posts().into_iter().find(|b| b.name == cur.name);
+            let (label, tip, done) = match &builtin {
+                Some(b) if *b == cur => return,
+                Some(_) => ("Restore built-in", "Put back the post that comes with SheetForge (your edited copy is deleted)", "Built-in post restored"),
+                None => ("Delete", "Delete this post. It can't be undone.", "Post deleted"),
+            };
+            // Two clicks: the first one asks.
+            let ask = egui::Id::NULL.with("post_del_ask");
+            let asking = ui.ctx().data(|m| m.get_temp::<String>(ask)).as_ref() == Some(&cur.name);
+            if ui.button(if asking { RichText::new("Really? Click again").color(theme::WARN) } else { RichText::new(label) }).on_hover_text(tip).clicked() {
+                if asking {
+                    ui.ctx().data_mut(|m| m.remove::<String>(ask));
+                    d.post_msg = match app.lib.delete_post(&cur.name) {
+                        Ok(()) => done.into(),
+                        Err(e) => format!("Error: {e}"),
+                    };
+                    d.post_text.clear();
+                } else {
+                    ui.ctx().data_mut(|m| m.insert_temp(ask, cur.name.clone()));
                 }
-                d.post_msg = "Built-in post restored".into();
             }
         });
         ui.label(RichText::new("Templates: {x} {y} {i} {j} {F} {pierce_height} {cut_height} {pierce_delay} {plunge_rate} {safe_z} {program_speed}… · {?ihs}…{/ihs} keeps text when a flag is on · change `name` to save as a new post").small().color(theme::TEXT_DIM));
@@ -1747,17 +1738,19 @@ fn post_window(app: &mut App, ctx: &egui::Context) {
 fn tools_window(app: &mut App, ctx: &egui::Context) {
     let mut open = app.dialogs.tools_open;
     let u = app.doc.units;
-    egui::Window::new("Cut chart library").open(&mut open).default_size([640.0, 420.0]).show(ctx, |ui| {
-        ui.label(RichText::new("Starting points for the PrimeWeld CUT60 and generic 45 A cutters. Tune them on scrap, then Save library. Names like \"CUT60 · Mild steel 14 ga\" let SheetForge match the sheet you pick.").small().color(theme::TEXT_DIM));
+    egui::Window::new("Cut chart library").open(&mut open).default_pos([20.0, 160.0]).default_size([900.0, 520.0]).show(ctx, |ui| {
+        ui.label(RichText::new("Starting points for the PrimeWeld CUT60 and generic 45 A cutters. Tune them on scrap; changes are saved as you make them. The material and thickness let SheetForge pick the right entry for the sheet.").small().color(theme::TEXT_DIM));
         let mut remove = None;
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            egui::Grid::new("tools").striped(true).num_columns(8).spacing([8.0, 4.0]).show(ui, |ui| {
-                for h in ["Name", "Amps", "Kerf", "Feed", "Pierce H", "Delay", "Cut H", ""] {
+        egui::ScrollArea::both().max_height((ui.available_height() - 34.0).max(120.0)).show(ui, |ui| {
+            egui::Grid::new("tools").striped(true).num_columns(10).spacing([8.0, 4.0]).show(ui, |ui| {
+                for h in ["Name", "Material", "Thickness", "Amps", "Kerf", "Feed", "Pierce H", "Delay", "Cut H", ""] {
                     ui.label(RichText::new(h).strong());
                 }
                 ui.end_row();
                 for (i, t) in app.lib.tools.iter_mut().enumerate() {
-                    ui.add(egui::TextEdit::singleline(&mut t.name).desired_width(240.0)).on_hover_text(t.name.clone());
+                    ui.add_sized([230.0, 20.0], egui::TextEdit::singleline(&mut t.name)).on_hover_text(t.name.clone());
+                    ui.add_sized([90.0, 20.0], egui::TextEdit::singleline(&mut t.material).hint_text("any"));
+                    len_edit(ui, "", &mut t.thickness, u);
                     ui.add(egui::DragValue::new(&mut t.amps).suffix("A"));
                     len_edit(ui, "", &mut t.kerf, u);
                     crate::app::feed_edit(ui, &mut t.feed, u);
@@ -1775,14 +1768,10 @@ fn tools_window(app: &mut App, ctx: &egui::Context) {
             app.lib.tools.remove(i);
         }
         ui.horizontal(|ui| {
-            if ui.button("Save library").clicked() {
-                app.status_msg = (
-                    match app.lib.save() {
-                        Ok(_) => "Cut chart saved".into(),
-                        Err(e) => format!("⚠ Couldn't save the cut chart: {e}"),
-                    },
-                    app.time,
-                );
+            if ui.button("Add entry").on_hover_text("A copy of the last one, to change").clicked() {
+                let mut t = app.lib.tools.last().cloned().unwrap_or_default();
+                t.name = format!("{} (new)", t.name);
+                app.lib.tools.push(t);
             }
             // Two clicks: this throws away every entry you've added or tuned.
             let ask = egui::Id::NULL.with("chart_reset_ask");
@@ -1803,7 +1792,7 @@ fn tools_window(app: &mut App, ctx: &egui::Context) {
 }
 
 fn array_window(app: &mut App, ctx: &egui::Context) {
-    let main_kerf = app.main_cut_op().map(|o| o.tool.kerf).unwrap_or(1.5);
+    let main_kerf = app.doc.main_kerf();
     let mut open = app.dialogs.array_open;
     let u = app.doc.units;
     let mut apply = false;
@@ -1875,47 +1864,22 @@ fn array_window(app: &mut App, ctx: &egui::Context) {
             }
         }
     }
-    if apply && !app.sel.is_empty() {
-        let d = &app.dialogs;
-        let bb = app.doc.bbox_of(&app.sel);
-        let src = app.sel.clone();
-        let mut xfs = vec![];
-        match d.array_kind {
-            ArrayKind::Grid => {
-                for r in 0..d.array_rows {
-                    for c in 0..d.array_cols {
-                        if r == 0 && c == 0 {
-                            continue;
-                        }
-                        xfs.push(Xform::translate(v2(c as f64 * (bb.w() + d.array_dx), r as f64 * (bb.h() + d.array_dy))));
-                    }
-                }
-            }
-            ArrayKind::Circular => {
-                let n = d.array_count;
-                let full = (d.array_angle - 360.0).abs() < 1e-6;
-                let step = d.array_angle.to_radians() / if full { n as f64 } else { (n - 1).max(1) as f64 };
-                for k in 1..n {
-                    let a = step * k as f64;
-                    let xf = if d.array_rotate {
-                        Xform::about(d.array_center, Xform::rotate(a))
-                    } else {
-                        let c = bb.center();
-                        let nc = d.array_center + (c - d.array_center).rot(a);
-                        Xform::translate(nc - c)
-                    };
-                    xfs.push(xf);
-                }
-            }
+    if !apply {
+        return;
+    }
+    let made = match app.dialogs.array_kind {
+        ArrayKind::Grid => {
+            let (cols, rows, gap) = (app.dialogs.array_cols, app.dialogs.array_rows, v2(app.dialogs.array_dx, app.dialogs.array_dy));
+            app.edit(|d, ids| edit::array(d, ids, cols, rows, gap))
         }
-        app.checkpoint();
-        let mut all = src.clone();
-        for xf in xfs {
-            let ids = app.doc.duplicate(&src, V2::ZERO);
-            app.doc.transform_entities(&ids, &xf, app.fonts.as_deref());
-            all.extend(ids);
+        ArrayKind::Circular => {
+            let (n, angle, center, turn) = (app.dialogs.array_count, app.dialogs.array_angle, app.dialogs.array_center, app.dialogs.array_rotate);
+            let fonts = app.fonts.clone();
+            app.edit(|d, ids| edit::array_round(d, ids, n, angle, center, turn, fonts.as_deref()))
         }
-        app.sel = all;
+    };
+    if let Some(ids) = made {
+        app.sel.extend(ids);
     }
 }
 
@@ -1958,28 +1922,11 @@ fn bridge_window(app: &mut App, ctx: &egui::Context) {
     });
     app.dialogs.bridge_open = open;
     if go {
-        let ents: Vec<sheetforge_core::doc::Entity> = app.doc.entities.iter().filter(|e| app.sel.contains(&e.id)).cloned().collect();
-        if ents.is_empty() {
-            return;
+        let (width, vertical) = (app.dialogs.bridge_width, app.dialogs.bridge_vertical);
+        if let Some(id) = app.edit(|d, ids| edit::bridges(d, ids, width, vertical)) {
+            app.sel = vec![id];
+            app.status("Bridges added".into());
         }
-        let contours: Vec<Contour> = ents.iter().flat_map(|e| e.contours.clone()).collect();
-        if contours.is_empty() {
-            return;
-        }
-        // Are the selected shapes inside a plate (cut-outs at odd depth) or free-standing?
-        let others: Vec<&Contour> = app.doc.entities.iter().filter(|e| !app.sel.contains(&e.id)).flat_map(|e| e.contours.iter()).filter(|c| c.closed).collect();
-        let probe = contours[0].start();
-        let inside_plate = others.iter().any(|c| c.bbox().contains(probe) && c.contains(probe));
-        let out = generators::add_bridges(&contours, app.dialogs.bridge_width, app.dialogs.bridge_vertical, false);
-        let _ = inside_plate;
-        app.checkpoint();
-        let layer = ents[0].layer;
-        let group = ents[0].group;
-        app.doc.remove_entities(&app.sel.clone());
-        let id = app.doc.add_entity(layer, out, None);
-        app.doc.entity_mut(id).unwrap().group = group;
-        app.sel = vec![id];
-        app.status("Bridges added".into());
     }
 }
 
@@ -2043,7 +1990,7 @@ fn generator_window(app: &mut App, ctx: &egui::Context) {
         });
         // Live preview (rebuilt only when a value changes).
         if cache.as_ref().is_none_or(|c| c.0 != g.kind || c.1 != g.params) {
-            *cache = Some((g.kind.clone(), g.params.clone(), generators::generate(&g.kind, &g.params, V2::ZERO), generators::param_notes(&g.kind, &g.params)));
+            *cache = Some((g.kind.clone(), g.params.clone(), generators::generate(&g.kind, &g.params, V2::ZERO), generators::param_notes(&g.kind, &g.params, u)));
         }
         let Some((_, _, cs, notes)) = cache.as_ref() else { return };
         let cs = cs.clone();
@@ -2073,21 +2020,11 @@ fn generator_window(app: &mut App, ctx: &egui::Context) {
     if place {
         let g = &app.dialogs.generator;
         // Beside what's already on the sheet, never on top of it.
-        let cs0 = generators::generate(&g.kind, &g.params, V2::ZERO);
-        let bb = cs0.iter().fold(sheetforge_core::geom::BBox::EMPTY, |b, c| b.union(&c.bbox()));
-        let at = sheetforge_core::api::placement_for(&app.doc, bb.size());
-        let cs: Vec<_> = cs0.iter().map(|c| c.transformed(&Xform::translate(at - bb.min))).collect();
+        let cs = edit::placed_beside(&app.doc, generators::generate(&g.kind, &g.params, V2::ZERO));
         let name = g.kind.clone();
         app.checkpoint();
         let layer = app.active_layer();
-        let group = app.doc.add_group(&name);
-        let mut ids = vec![];
-        for c in cs {
-            let id = app.doc.add_entity(layer, vec![c], None);
-            app.doc.entity_mut(id).unwrap().group = Some(group);
-            ids.push(id);
-        }
-        app.sel = ids;
+        app.sel = edit::add_grouped(&mut app.doc, layer, &name, cs);
         app.status(format!("Placed {name}"));
     }
 }
@@ -2191,11 +2128,15 @@ fn misc_windows(app: &mut App, ctx: &egui::Context) {
     }
 
     // An opened project was set up for another machine: say so, offer to switch back.
-    if let Some(mine) = app.dialogs.machine_notice.clone() {
+    if let Some(mine) = app.dialogs.machine_notice.clone().filter(|m| *m != app.doc.machine) {
         let theirs = app.doc.machine.clone();
+        let known = app.lib.machine_of(&app.doc).is_ok();
         let mut close = false;
         egui::Window::new("Different machine").collapsible(false).resizable(false).anchor(egui::Align2::CENTER_TOP, [0.0, 120.0]).show(ctx, |ui| {
             ui.label(format!("This project is set up for \"{theirs}\"."));
+            if !known {
+                ui.label(RichText::new("That one isn't in your machine list, so no G-code can be written for it.").color(theme::WARN));
+            }
             ui.label(format!("You were using \"{mine}\". The machine decides the G-code (post), the bed size and the torch height moves."));
             ui.horizontal(|ui| {
                 if ui.button(RichText::new(format!("Use {mine}")).strong()).clicked() {

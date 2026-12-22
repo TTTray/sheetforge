@@ -250,8 +250,9 @@ fn parts_tab(app: &mut App, ui: &mut egui::Ui) {
     }
     if let Some(i) = delete {
         let name = app.lib.parts[i].name.clone();
-        let _ = sheetforge_core::library::delete_part(&crate::app::config_dir(), &name);
-        app.lib.parts.remove(i);
+        if let Err(e) = app.lib.delete_part(&name) {
+            app.error(format!("Couldn't delete {name}: {e}"));
+        }
     }
     remnants_section(app, ui);
 }
@@ -314,8 +315,10 @@ fn remnants_section(app: &mut App, ui: &mut egui::Ui) {
         app.zoom_extents();
     }
     if let Some(i) = delete {
-        app.lib.remnants.remove(i);
-        let _ = sheetforge_core::library::save_remnants(&crate::app::config_dir(), &app.lib.remnants);
+        let r = app.lib.remnants[i].clone();
+        if let Err(e) = app.lib.remove_remnant(&r) {
+            app.error(format!("Couldn't take {} off the list: {e}", r.name));
+        }
     }
 }
 
@@ -379,7 +382,7 @@ fn operations_tab(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         if ui.button("+ Cut").on_hover_text("Another cutting operation (for example different settings for one layer)").clicked() {
             app.checkpoint();
-            let mut op = app.main_cut_op().unwrap_or_default();
+            let mut op = app.doc.main_cut_op().cloned().unwrap_or_default();
             op.name = format!("Cut {}", app.doc.operations.len() + 1);
             app.doc.operations.push(op);
             app.selected_op = Some(app.doc.operations.len() - 1);
@@ -417,71 +420,6 @@ fn operations_tab(app: &mut App, ui: &mut egui::Ui) {
     ui.label(RichText::new("Operations run top to bottom. Etching goes first, so marking happens before parts fall free.").small().color(theme::TEXT_DIM));
 }
 
-/// The parts of the document the properties panel can change, captured cheaply each frame
-/// (the selection, not every shape), so big drawings don't get cloned 60× a second.
-struct PanelSnap {
-    sheet: sheetforge_core::doc::Sheet,
-    units: Units,
-    machine: String,
-    layers: Vec<sheetforge_core::doc::Layer>,
-    operations: Vec<Operation>,
-    groups: Vec<sheetforge_core::doc::Group>,
-    underlay: Option<sheetforge_core::doc::Underlay>,
-    sheet_count: usize,
-    selected: Vec<sheetforge_core::doc::Entity>,
-}
-
-impl PanelSnap {
-    fn take(app: &App) -> PanelSnap {
-        PanelSnap {
-            sheet: app.doc.sheet.clone(),
-            units: app.doc.units,
-            machine: app.doc.machine.clone(),
-            layers: app.doc.layers.clone(),
-            operations: app.doc.operations.clone(),
-            groups: app.doc.groups.clone(),
-            underlay: app.doc.underlay.clone(),
-            sheet_count: app.doc.sheet_count,
-            selected: {
-                let sel = sheetforge_core::doc::IdSet::new(&app.sel);
-                app.doc.entities.iter().filter(|e| sel.has(e.id)).cloned().collect()
-            },
-        }
-    }
-    fn changed(&self, app: &App) -> bool {
-        self.sheet != app.doc.sheet
-            || self.units != app.doc.units
-            || self.machine != app.doc.machine
-            || self.layers != app.doc.layers
-            || self.operations != app.doc.operations
-            || self.groups != app.doc.groups
-            || self.underlay != app.doc.underlay
-            || self.sheet_count != app.doc.sheet_count
-            || {
-                // Same selected shapes, unchanged: one pass with an id index, not one search each.
-                let sel = sheetforge_core::doc::IdSet::new(&app.sel);
-                let now: Vec<&sheetforge_core::doc::Entity> = app.doc.entities.iter().filter(|e| sel.has(e.id)).collect();
-                now.len() != self.selected.len() || now.iter().zip(&self.selected).any(|(a, b)| *a != b)
-            }
-    }
-    /// Rebuild the document as it was before this frame's edits.
-    fn restore_into(self, mut doc: sheetforge_core::Document) -> sheetforge_core::Document {
-        doc.sheet = self.sheet;
-        doc.units = self.units;
-        doc.machine = self.machine;
-        doc.layers = self.layers;
-        doc.operations = self.operations;
-        doc.groups = self.groups;
-        doc.underlay = self.underlay;
-        doc.sheet_count = self.sheet_count;
-        let ids: Vec<Id> = self.selected.iter().map(|e| e.id).collect();
-        // Selected entities go back to their old state (and anything the panel removed returns).
-        doc.entities.retain(|e| !ids.contains(&e.id));
-        doc.entities.extend(self.selected);
-        doc
-    }
-}
-
 pub fn right_panel(app: &mut App, ui: &mut egui::Ui) {
     egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
         if app.sketch_edit.is_some() || app.ribbon == crate::app::Ribbon::Sketch {
@@ -492,8 +430,8 @@ pub fn right_panel(app: &mut App, ui: &mut egui::Ui) {
             app.node_edit_panel(ui);
             return;
         }
-        let snap = PanelSnap::take(app);
-        let n_before = app.doc.entities.len();
+        // Cheap: shapes are shared with the copy until one of them changes.
+        let before = app.doc.clone();
         let undo_before = app.undo_serial;
         let key = if app.left_tab == LeftTab::Operations
             && let Some(i) = app.selected_op
@@ -509,10 +447,9 @@ pub fn right_panel(app: &mut App, ui: &mut egui::Ui) {
             }
             "props".to_string()
         };
-        // Buttons in the panel (delete, duplicate…) checkpoint themselves and change the count.
-        // So do group/ungroup and the like: one undo step per change, not two.
-        if app.doc.entities.len() == n_before && app.undo_serial == undo_before && snap.changed(app) {
-            let before = snap.restore_into(app.doc.clone());
+        // Buttons in the panel (delete, group…) record their own Undo step; a value typed or
+        // dragged here gets one now.
+        if app.undo_serial == undo_before && app.doc != before {
             app.checkpoint_coalesce(&key, before);
         }
     });
@@ -533,8 +470,10 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
         });
         ui.end_row();
         ui.label("Post").on_hover_text("The G-code dialect for your controller (FireControl, LinuxCNC, GRBL…). Edit in Cut (CAM) ▸ Posts.");
-        let m = app.machine();
-        ui.label(RichText::new(&m.post).color(theme::TEXT_DIM));
+        match app.lib.machine_of(&app.doc) {
+            Ok(m) => ui.label(RichText::new(&m.post).color(theme::TEXT_DIM)),
+            Err(e) => ui.label(RichText::new("machine not in your list").color(theme::WARN)).on_hover_text(e),
+        };
         ui.end_row();
         ui.label("Sheet W").on_hover_text("Width of the sheet you're cutting from. The 2×2', 4×4'… buttons below set common sizes.");
         len_edit(ui, "", &mut app.doc.sheet.w, u);
@@ -640,7 +579,6 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
         app.doc.underlay = if remove { None } else { Some(ul) };
     }
     // Weight & cost estimate.
-    let area_mm2: f64 = app.doc.entities.iter().flat_map(|e| e.contours.iter()).filter(|c| c.closed).map(|c| c.area()).sum::<f64>().abs();
     let density = match app.doc.sheet.material.as_str() {
         "Aluminum" => 2.70,
         "Brass" => 8.5,
@@ -652,7 +590,6 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
     section_label(ui, "Job summary");
     let sheet_kg = app.doc.sheet.w * app.doc.sheet.h * app.doc.sheet.thickness * 1e-3 * density / 1000.0;
     ui.label(format!("Sheet weight ≈ {:.1} lb ({:.1} kg)", sheet_kg * 2.2046, sheet_kg));
-    let _ = area_mm2;
     if let Some(tp) = &app.toolpath {
         let m = app.machine();
         let st = tp.stats(&app.doc, m.rapid, m.touch_off_time());
@@ -662,7 +599,7 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
         let sets = st.pierces as f64 / 300.0;
         ui.label(RichText::new(format!("Consumables: ≈ {:.0}% of a tip/electrode set (~300 pierces each)", sets * 100.0)).small().color(theme::TEXT_DIM));
         for w in &tp.warnings {
-            ui.label(RichText::new(format!("⚠ {w}")).color(theme::WARN).small());
+            ui.label(RichText::new(format!("⚠ {}", w.msg)).color(theme::WARN).small());
         }
         for n in &tp.notes {
             ui.label(RichText::new(format!("✓ {n}")).color(theme::ACCENT).small());
@@ -685,10 +622,10 @@ pub fn follow_sheet(app: &mut App) {
     let mut switched: Option<sheetforge_core::cam::Tool> = None;
     for i in 0..app.doc.operations.len() {
         let op = &app.doc.operations[i];
-        if op.side == sheetforge_core::cam::CutSide::OnLine || !app.lib.tools.iter().any(|t| *t == op.tool) {
+        if op.side == sheetforge_core::cam::CutSide::OnLine || !app.lib.tools.contains(&op.tool) {
             continue;
         }
-        if let Some(t) = sheetforge_core::library::tool_for_sheet(&app.lib.tools, &op.tool.name, &mat, th)
+        if let Some(t) = sheetforge_core::library::tool_for_sheet(&app.lib.tools, &op.tool, &mat, th)
             && t.name != op.tool.name
         {
             app.doc.operations[i].tool = t.clone();
@@ -833,7 +770,7 @@ fn selection_props(app: &mut App, ui: &mut egui::Ui) {
     ui.label(format!("{closed} closed, {open} open paths · {verts} vertices"));
     ui.label(format!("Cut length {} {}", u.fmt(perim), u.suffix()));
     if closed > 0 {
-        let a = sheetforge_core::geom::net_area(&outlines) / u.scale() / u.scale();
+        let a = sheetforge_core::region::net_area(&outlines) / u.scale() / u.scale();
         ui.label(format!("Net area {:.3} {}²", a, u.suffix()));
     }
     if open > 0 {
@@ -1215,11 +1152,7 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
         op.tool.name = t.name.clone();
         app.lib.tools.retain(|x| x.name != t.name);
         app.lib.tools.push(t.clone());
-        let msg = match app.lib.save() {
-            Ok(_) => format!("Saved \"{}\" to the cut chart", t.name),
-            Err(e) => format!("⚠ Couldn't save the cut chart: {e}"),
-        };
-        app.status(msg);
+        app.status(format!("\"{}\" is in your cut chart now", t.name));
         return;
     }
     ui.add_space(6.0);
@@ -1441,17 +1374,17 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
         );
         egui::Grid::new("marks").num_columns(2).spacing([10.0, 6.0]).show(ui, |ui| {
             ui.label("Torch on for").on_hover_text("How long the arc stays on. Longer = a bigger, deeper dimple; too long and it pierces through.");
-            ui.add(egui::DragValue::new(&mut op.hole.mark_delay).speed(0.01).range(0.0..=2.0).suffix(" s"))
+            ui.add(egui::DragValue::new(&mut op.mark.delay).speed(0.01).range(0.0..=2.0).suffix(" s"))
                 .on_hover_text("0.05–0.15 s dimples thin sheet; try 0.2–0.4 s on 3/16\" and up. Test on scrap.");
             ui.end_row();
             ui.label("Mark height").on_hover_text("Torch height while marking. Closer = a smaller, sharper dimple.");
             ui.horizontal(|ui| {
-                let mut own = op.hole.mark_height > 0.0;
+                let mut own = op.mark.height > 0.0;
                 if ui.checkbox(&mut own, "").on_hover_text("Off: use the cut chart's pierce height").changed() {
-                    op.hole.mark_height = if own { op.tool.cut_height.max(0.5) } else { 0.0 };
+                    op.mark.height = if own { op.tool.cut_height.max(0.5) } else { 0.0 };
                 }
                 if own {
-                    len_edit(ui, "", &mut op.hole.mark_height, u);
+                    len_edit(ui, "", &mut op.mark.height, u);
                 } else {
                     ui.label(RichText::new(format!("pierce height ({} {})", u.fmt(op.tool.pierce_height), u.suffix())).small().color(theme::TEXT_DIM));
                 }

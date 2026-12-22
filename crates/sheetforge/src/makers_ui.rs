@@ -173,7 +173,7 @@ impl App {
     fn place_made(&mut self, cs: Vec<Contour>, name: &str) -> usize {
         self.checkpoint();
         let imp = sheetforge_core::import::Imported { layers: vec![("Cut".into(), cs)], ..Default::default() };
-        let ids = sheetforge_core::api::add_imported(&mut self.doc, imp, name, true);
+        let ids = sheetforge_core::edit::add_imported(&mut self.doc, imp, name, true);
         let n = ids.len();
         self.sel = ids;
         self.zoom_extents();
@@ -502,7 +502,7 @@ impl App {
         if make && let Some(Ok(st)) = self.makers.stack_preview.clone() {
             self.checkpoint();
             let ids = self.sel.clone();
-            let out = sheetforge_core::api::place_stack(&mut self.doc, &ids, st.layers, self.makers.stack.gap);
+            let out = sheetforge_core::edit::place_stack(&mut self.doc, &ids, st.layers, self.makers.stack.gap);
             self.sel = out.concat();
             self.makers.stack_key.clear();
             self.zoom_extents();

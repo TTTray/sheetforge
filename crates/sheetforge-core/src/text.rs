@@ -78,7 +78,7 @@ impl Default for TextSpec {
 }
 
 pub struct FontLib {
-    db: fontdb::Database,
+    db: Arc<fontdb::Database>,
     families: Vec<String>,
 }
 
@@ -163,16 +163,13 @@ impl FontLib {
         let mut families: Vec<String> = db.faces().flat_map(|f| f.families.iter().map(|(n, _)| n.clone())).collect();
         families.sort();
         families.dedup();
-        FontLib { db, families }
+        FontLib { db: Arc::new(db), families }
     }
     pub fn families(&self) -> &[String] {
         &self.families
     }
-    pub fn fontdb(&self) -> &fontdb::Database {
+    pub fn fontdb(&self) -> &Arc<fontdb::Database> {
         &self.db
-    }
-    pub fn into_shared_db(self) -> Arc<fontdb::Database> {
-        Arc::new(self.db)
     }
 
     fn query(&self, spec: &TextSpec) -> Option<fontdb::ID> {

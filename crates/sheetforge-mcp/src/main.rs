@@ -6,14 +6,13 @@
 
 use base64::Engine;
 use serde_json::{Value, json};
-use sheetforge_core::api::{self, ApiCtx};
+use sheetforge_core::api;
+use sheetforge_core::control_auth::default_config_dir;
 use sheetforge_core::doc::Document;
-use sheetforge_core::library::{self, Machine};
-use sheetforge_core::post::Post;
+use sheetforge_core::library::Library;
 use sheetforge_core::text::FontLib;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;
-use std::path::PathBuf;
 use std::time::Duration;
 
 const PORT: u16 = 27879;
@@ -22,65 +21,31 @@ fn port() -> u16 {
     std::env::var("SHEETFORGE_CONTROL_PORT").ok().and_then(|p| p.parse().ok()).unwrap_or(PORT)
 }
 
-fn config_dir() -> PathBuf {
-    if let Ok(x) = std::env::var("SHEETFORGE_CONFIG") {
-        return PathBuf::from(x);
-    }
-    #[cfg(windows)]
-    if let Ok(a) = std::env::var("APPDATA") {
-        return PathBuf::from(a).join("SheetForge");
-    }
-    if let Ok(x) = std::env::var("XDG_CONFIG_HOME") {
-        return PathBuf::from(x).join("sheetforge");
-    }
-    std::env::var("HOME").map(|h| PathBuf::from(h).join(".config/sheetforge")).unwrap_or_else(|_| PathBuf::from("."))
-}
-
 struct Headless {
     doc: Document,
-    machines: Vec<Machine>,
-    posts: Vec<Post>,
-    tools: Vec<sheetforge_core::cam::Tool>,
+    lib: Library,
     fonts: Option<FontLib>,
 }
 
 impl Headless {
     fn new() -> Headless {
-        let dir = config_dir();
-        let mut posts = sheetforge_core::post::builtin_posts();
-        if let Ok(rd) = std::fs::read_dir(dir.join("posts")) {
-            for e in rd.flatten() {
-                if let Ok(s) = std::fs::read_to_string(e.path())
-                    && let Ok(p) = Post::from_toml(&s)
-                {
-                    posts.retain(|q| q.name != p.name);
-                    posts.push(p);
-                }
-            }
+        let lib = Library::load(&default_config_dir());
+        for p in &lib.problems {
+            eprintln!("sheetforge: {p}");
         }
-        let mut machines = std::fs::read_to_string(dir.join("machines.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(library::builtin_machines);
-        library::correct_machines(&mut machines);
-        let tools = std::fs::read_to_string(dir.join("tools.json")).ok().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_else(library::builtin_tools);
-        let mut doc = Document::default();
-        if let Some(m) = machines.first() {
+        let mut doc = Document { operations: vec![Default::default()], ..Default::default() };
+        if let Some(m) = lib.machines.first() {
             doc.machine = m.name.clone();
             (doc.sheet.w, doc.sheet.h) = m.start_sheet();
         }
-        doc.operations.push(Default::default());
-        Headless { doc, machines, posts, tools, fonts: None }
+        Headless { doc, lib, fonts: None }
     }
 
     fn exec(&mut self, method: &str, params: &Value) -> Result<Value, String> {
-        let has_text = self.doc.entities.iter().any(|e| matches!(e.prim, Some(sheetforge_core::doc::Prim::Text(_))));
-        let wants = matches!(method, "run_script" | "make_sign" | "make_monogram" | "text_on_path")
-            || (method == "add_shape" && params.get("type").and_then(|t| t.as_str()) == Some("text"))
-            // Moving or copying text rebuilds its letters.
-            || (has_text && matches!(method, "transform" | "nest" | "array" | "duplicate" | "open_project"));
-        if wants && self.fonts.is_none() {
+        if self.fonts.is_none() && api::needs_fonts(&self.doc, method, params) {
             self.fonts = Some(FontLib::load());
         }
-        let ctx = ApiCtx { fonts: self.fonts.as_ref(), config_dir: Some(config_dir()), machines: &self.machines, posts: &self.posts, tools: &self.tools };
-        api::execute(&mut self.doc, &ctx, method, params)
+        api::execute(&mut self.doc, &mut self.lib, self.fonts.as_ref(), method, params)
     }
 
     fn render_png(&self, width: u32) -> Result<Vec<u8>, String> {
@@ -113,7 +78,7 @@ impl Live {
         let w = TcpStream::connect_timeout(&s, Duration::from_millis(300)).ok()?;
         w.set_read_timeout(Some(Duration::from_secs(150))).ok()?;
         let r = BufReader::new(w.try_clone().ok()?);
-        let token = sheetforge_core::control_auth::read_token(&config_dir())?;
+        let token = sheetforge_core::control_auth::read_token(&default_config_dir())?;
         let mut l = Live { w, r, next: 1, token };
         // Authorise straight away: the app closes connections that stay silent, and a stale
         // token (the app restarted) shows up here rather than on the user's first real call.
@@ -175,20 +140,6 @@ struct Server {
     live: Option<Live>,
 }
 
-const APP_ONLY: &[(&str, &str)] = &[
-    ("zoom_fit", "Zoom the app's view to fit the drawing."),
-    ("select", "Select shapes in the app by id (ids: [..])."),
-    ("get_selection", "Ids the user has selected in the app — use this when they say 'this' or 'the selected'."),
-    ("undo", "Undo the last change in the app."),
-    ("redo", "Redo in the app."),
-    ("simulate", "Start the cut simulation in the app (play: bool, t: seconds)."),
-    ("show_gcode", "Post and open the G-code window in the app."),
-    ("open_file", "Open a file in the app like File ▸ Open: .sfg project, DXF/SVG import, image (opens the trace dialog), or .nc/.tap G-code (preview). path required."),
-    ("view", "Toggle app view layers: metal (finished-part preview), toolpath, rapids, order (cut numbers) — booleans."),
-    ("show_window", "Open (or close with open=false) one of the app's windows by name: script, nest, pattern, generator, machine, posts, cut_chart, kerf, array, offset, bridges, plate, corners, check, gcode, help."),
-    ("ui_input", "Drive the app's UI like a person: events [{type:'click',x,y,button?,double?}, {type:'drag',x1,y1,x2,y2}, {type:'key',key:'R',ctrl?,shift?}, {type:'text',text}, {type:'move',x,y}, {type:'scroll',x,y,dy}]. Coordinates are window points as seen in screenshot."),
-];
-
 impl Server {
     fn live(&mut self) -> Option<&mut Live> {
         // A connection to an app that has since closed is dropped (and a new one tried), so
@@ -203,18 +154,15 @@ impl Server {
     }
 
     fn tools(&self) -> Vec<Value> {
-        let mut v: Vec<Value> = api::commands().into_iter().map(|c| json!({"name": c.name, "description": c.description, "inputSchema": (c.schema)()})).collect();
-        v.push(json!({"name": "screenshot", "description": "See the design: a PNG of the live app window, or a headless render of the drawing and toolpath when the app isn't running.", "inputSchema": {"type": "object", "properties": {"width": {"type": "integer"}}}}));
-        v.push(json!({"name": "app_status", "description": "Is the SheetForge app running (live mode) or is this server headless? Also the open file and selection.", "inputSchema": {"type": "object", "properties": {}}}));
-        v.push(json!({"name": "launch_app", "description": "Start the SheetForge desktop app so the user can watch; later calls then act on the live window. Pass open=path to open a file.", "inputSchema": {"type": "object", "properties": {"open": {"type": "string"}}}}));
-        for (n, d) in APP_ONLY {
-            v.push(json!({"name": n, "description": format!("{d} (needs the app running)"), "inputSchema": {"type": "object", "properties": {"ids": {"type": "array", "items": {"type": "integer"}}, "play": {"type": "boolean"}, "t": {"type": "number"}, "events": {"type": "array", "items": {"type": "object"}}, "name": {"type": "string"}, "open": {"type": "boolean"}, "path": {"type": "string"}, "metal": {"type": "boolean"}, "toolpath": {"type": "boolean"}, "rapids": {"type": "boolean"}, "order": {"type": "boolean"}}}}));
-        }
-        v
+        let tool = |c: &api::Command, note: &str| json!({"name": c.name, "description": format!("{}{note}", c.about), "inputSchema": c.schema()});
+        api::commands().chain(api::SERVER_COMMANDS).map(|c| tool(c, "")).chain(api::APP_COMMANDS.iter().map(|c| tool(c, " (Needs the app running.)"))).collect()
     }
 
     fn call(&mut self, name: &str, args: &Value) -> Result<Vec<Value>, String> {
         let text = |v: Value| vec![json!({"type": "text", "text": serde_json::to_string_pretty(&v).unwrap_or_default()})];
+        if let Some(c) = api::SERVER_COMMANDS.iter().find(|c| c.name == name) {
+            c.check(args).map_err(|e| format!("{name}: {e}"))?;
+        }
         match name {
             "app_status" => {
                 let r = match self.live() {
@@ -263,12 +211,7 @@ impl Server {
                             }
                         }
                         // From now on the app holds the drawing; the headless copy would only go stale.
-                        let mut fresh = sheetforge_core::Document::default();
-                        fresh.units = self.headless.doc.units;
-                        fresh.machine = self.headless.doc.machine.clone();
-                        fresh.sheet = self.headless.doc.sheet.clone();
-                        fresh.operations = self.headless.doc.operations.clone();
-                        self.headless.doc = fresh;
+                        self.headless.doc = self.headless.doc.fresh();
                         return Ok(text(json!({"ok": true, "note": note})));
                     }
                 }
@@ -300,10 +243,6 @@ impl Server {
                     json!({"type": "text", "text": "Headless render: sheet (grey), shapes, cut paths (orange = outside, yellow = holes), rapids (dashed), pierces (red)."}),
                 ])
             }
-            n if APP_ONLY.iter().any(|(a, _)| *a == n) => match self.live() {
-                Some(l) => l.call(n, args).map(text),
-                None => Err("this needs the SheetForge app running — call launch_app first".into()),
-            },
             n => {
                 if let Some(l) = self.live() {
                     match l.call_raw(n, args) {

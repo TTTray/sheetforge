@@ -161,6 +161,18 @@ pub fn chain(open: Vec<Contour>, tol: f64) -> Vec<Contour> {
     out
 }
 
+/// Import a DXF or SVG by its extension. Files that don't say what units they're in are taken to
+/// be in `units`. `fonts` draws any text left in an SVG.
+pub fn import_file(path: &std::path::Path, units: crate::doc::Units, fonts: Option<&crate::text::FontLib>) -> Result<Imported, String> {
+    let opts = ImportOpts { unitless_scale: units.scale(), ..Default::default() };
+    match path.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default().as_str() {
+        "dxf" => import_dxf(path, &opts),
+        // read_file also finds files picked or dropped in the browser version.
+        "svg" => import_svg(&crate::util::read_file(path).map_err(|e| format!("Can't read {}: {e}", path.display()))?, fonts.map(|f| f.fontdb().clone()), &opts),
+        ext => Err(format!("Can't import .{ext} files: use DXF or SVG")),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // DXF
 // ---------------------------------------------------------------------------------------------

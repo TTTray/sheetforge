@@ -2,6 +2,7 @@
 //! can drive the running app. Each request: `{"id": 1, "method": "add_shape", "params": {...}}`.
 
 use crate::app::App;
+use sheetforge_core::api;
 use serde_json::{Value, json};
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpListener;
@@ -35,7 +36,7 @@ impl ControlServer {
     pub fn start(port: u16, ctx: egui::Context) -> Result<ControlServer, String> {
         let listener = TcpListener::bind(("127.0.0.1", port)).map_err(|e| format!("bind 127.0.0.1:{port}: {e}"))?;
         let token = sheetforge_core::control_auth::new_token();
-        sheetforge_core::control_auth::write_token(&crate::app::config_dir(), &token).map_err(|e| format!("can't save the control token: {e}"))?;
+        sheetforge_core::control_auth::write_token(&sheetforge_core::control_auth::default_config_dir(), &token).map_err(|e| format!("can't save the control token: {e}"))?;
         let (tx, rx) = channel::<Request>();
         let open = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         std::thread::spawn(move || {
@@ -162,6 +163,12 @@ pub fn pump(app: &mut App, ctx: &egui::Context) {
 
 fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Value, String>> {
     let p = &req.params;
+    // The app's own commands are described in the same table as the rest: hold them to it.
+    if let Some(c) = api::APP_COMMANDS.iter().find(|c| c.name == req.method)
+        && let Err(e) = c.check(p)
+    {
+        return Some(Err(format!("{}: {e}", c.name)));
+    }
     Some(match req.method.as_str() {
         "app_status" => Ok(json!({"app": "SheetForge", "version": env!("CARGO_PKG_VERSION"), "file": app.path.as_ref().map(|p| p.display().to_string()), "selection": app.sel, "tool": app.tool.label(), "dirty": app.dirty()})),
         "screenshot" => {
@@ -202,7 +209,11 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             if !std::path::Path::new(path).exists() {
                 Err(format!("no such file: {path}"))
             } else {
-                app.open_path_now(std::path::Path::new(path));
+                if p.get("ask").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    app.open_path(std::path::Path::new(path));
+                } else if !app.open_path_now(std::path::Path::new(path)) {
+                    return Some(Err(app.status_msg.0.trim_start_matches("⚠ ").to_string()));
+                }
                 Ok(json!({"ok": true, "shapes": app.doc.entities.len(), "trace_dialog": app.dialogs.trace.is_some()}))
             }
         }
@@ -235,7 +246,7 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
                         app.dialogs.check_results = crate::dialogs::design_check(app);
                     }
                     if name == "gcode" {
-                        app.dialogs.gcode_gen = 0;
+                        app.dialogs.gcode_key = None;
                         app.dialogs.gcode_external = false;
                     }
                     Ok(json!({"ok": true}))
@@ -398,10 +409,8 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             if let Some(sp) = p.get("speed").and_then(|v| v.as_f64()) {
                 app.twin.speed = sp.clamp(0.1, 1000.0);
             }
-            if let Some(b) = p.get("play").and_then(|v| v.as_bool()) {
-                if b != app.twin.playing {
-                    app.twin_toggle_play();
-                }
+            if p.get("play").and_then(|v| v.as_bool()).is_some_and(|b| b != app.twin.playing) {
+                app.twin_toggle_play();
             }
             Ok(json!({"t": app.twin.t, "playing": app.twin.playing}))
         }
@@ -444,18 +453,23 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             use sheetforge_core::library::{FrameStyle, TorchHolder, TorchModel};
             let name = app.doc.machine.clone();
             let Some(m) = app.lib.machines.iter_mut().find(|m| m.name == name) else { return Some(Err("no current machine".into())) };
-            let pick = |key: &str, opts: Vec<(String, String)>| -> Option<usize> {
-                let want = p.get(key)?.as_str()?.to_lowercase();
-                opts.iter().position(|(a, b)| a.to_lowercase().contains(&want) || b.to_lowercase().contains(&want))
+            // By part of its name; a name that fits nothing is said, not skipped.
+            fn pick<T: Copy + std::fmt::Debug>(p: &Value, key: &str, all: &[T], label: fn(&T) -> &'static str) -> Result<Option<T>, String> {
+                let Some(want) = p.get(key).and_then(|v| v.as_str()).map(str::to_lowercase) else { return Ok(None) };
+                match all.iter().find(|x| format!("{x:?}").to_lowercase().contains(&want) || label(x).to_lowercase().contains(&want)) {
+                    Some(x) => Ok(Some(*x)),
+                    None => Err(format!("{key} must be one of {}", all.iter().map(label).collect::<Vec<_>>().join(", "))),
+                }
+            }
+            let picks = pick(p, "frame", &FrameStyle::ALL, |x| x.label()).and_then(|f| Ok((f, pick(p, "holder", &TorchHolder::ALL, |x| x.label())?, pick(p, "torch", &TorchModel::ALL, |x| x.label())?)));
+            let (frame, holder, torch) = match picks {
+                Ok(x) => x,
+                Err(e) => return Some(Err(e)),
             };
-            if let Some(i) = pick("frame", FrameStyle::ALL.iter().map(|f| (format!("{f:?}"), f.label().to_string())).collect()) {
-                m.twin.frame = FrameStyle::ALL[i];
-            }
-            if let Some(i) = pick("holder", TorchHolder::ALL.iter().map(|f| (format!("{f:?}"), f.label().to_string())).collect()) {
-                m.twin.holder = TorchHolder::ALL[i];
-            }
-            if let Some(i) = pick("torch", TorchModel::ALL.iter().map(|f| (format!("{f:?}"), f.label().to_string())).collect()) {
-                m.twin.set_torch(TorchModel::ALL[i]);
+            m.twin.frame = frame.unwrap_or(m.twin.frame);
+            m.twin.holder = holder.unwrap_or(m.twin.holder);
+            if let Some(t) = torch {
+                m.twin.set_torch(t);
             }
             let t = &mut m.twin;
             for (key, on) in [("detailed", &mut t.detailed), ("cable_tube", &mut t.cable_tube), ("laptop_stand", &mut t.laptop_stand), ("touchscreen", &mut t.touchscreen), ("torch_guard", &mut t.torch_guard)] {
@@ -488,7 +502,9 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             Ok(json!({"ok": true}))
         }
         "select" => {
-            app.sel = p.get("ids").and_then(|v| v.as_array()).map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_default();
+            let v = &p["ids"];
+            app.sel = v.as_array().map(|a| a.iter().filter_map(|x| x.as_u64()).collect()).unwrap_or_else(|| v.as_u64().into_iter().collect());
+            app.sel.retain(|id| app.doc.entity(*id).is_some());
             Ok(json!({"selected": app.sel.len()}))
         }
         "get_selection" => Ok(json!({"ids": app.sel})),
@@ -508,57 +524,35 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
             app.sim.playing = p.get("play").and_then(|v| v.as_bool()).unwrap_or(true);
             Ok(json!({"total_seconds": app.sim_plan.as_ref().map(|s| s.total)}))
         }
-        "show_gcode" => match app.post_gcode() {
-            Ok(g) => {
-                app.dialogs.gcode_text = g;
-                app.dialogs.gcode_open = true;
-                app.dialogs.gcode_external = false;
-                Ok(json!({"ok": true}))
-            }
-            Err(e) => Err(e),
-        },
+        "show_gcode" => app.show_gcode().map(|_| json!({"ok": true})),
         method => {
-            // Text, signs, monograms, text on a curve, and moving existing text all need the fonts:
-            // wait for the background loader if it hasn't finished (instant once it has).
-            app.ensure_fonts();
-            let before = app.doc.clone();
+            let Some(c) = api::find(method) else { return Some(Err(format!("unknown command '{method}'"))) };
+            if api::needs_fonts(&app.doc, method, p) {
+                app.ensure_fonts();
+            }
+            // On a copy (cheap: shapes are shared until they change), so a command that fails
+            // can't leave anything behind.
+            let mut d = app.doc.clone();
             let fonts = app.fonts.clone();
-            if matches!(method, "new_document" | "open_project") {
+            let r = api::execute(&mut d, &mut app.lib, fonts.as_deref(), method, p);
+            let Ok(v) = &r else { return Some(r) };
+            if c.effect == api::Effect::Replaces {
                 // A whole new document: it gets its own file name (or none), so the user's
                 // Ctrl+S can't write it over the file that was open, and Undo brings both back.
-                let mut d = app.doc.clone();
-                let api = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), config_dir: Some(crate::app::config_dir()), machines: &app.lib.machines, posts: &app.lib.posts, tools: &app.lib.tools };
-                let r = sheetforge_core::api::execute(&mut d, &api, method, p);
-                if r.is_ok() {
-                    let path = if method == "open_project" { p.get("path").and_then(|v| v.as_str()).map(std::path::PathBuf::from) } else { None };
-                    let saved = path.is_some() || method == "new_document";
-                    app.replace_doc(d, path, saved);
-                    app.zoom_extents();
-                    app.status(format!("MCP: {method}"));
-                }
-                return Some(r);
-            }
-            let api = sheetforge_core::api::ApiCtx { fonts: fonts.as_deref(), config_dir: Some(crate::app::config_dir()), machines: &app.lib.machines, posts: &app.lib.posts, tools: &app.lib.tools };
-            let r = sheetforge_core::api::execute(&mut app.doc, &api, method, p);
-            if matches!(method, "leftover" | "use_remnant") {
-                // The library file changed under us.
-                app.lib.remnants = sheetforge_core::library::load_remnants(&crate::app::config_dir());
-            }
-            if matches!(method, "save_part") {
-                app.lib.parts = sheetforge_core::library::load_parts(&crate::app::config_dir());
-            }
-            if app.doc != before {
+                let path = p.get("path").and_then(|v| v.as_str()).map(std::path::PathBuf::from);
+                let saved = path.is_some() || d.entities.is_empty();
+                app.replace_doc(d, path, saved);
+                app.zoom_extents();
+                app.status(format!("MCP: {method}"));
+            } else if d != app.doc {
+                let before = std::mem::replace(&mut app.doc, d);
                 app.push_undo(before);
                 if matches!(method, "import_file" | "trace_image" | "generate_part" | "nest") {
                     app.zoom_extents();
                 }
-                if let Ok(v) = &r
-                    && let Some(ids) = v.get("ids").and_then(|x| x.as_array())
-                {
+                if let Some(ids) = v.get("ids").and_then(|x| x.as_array()) {
                     app.sel = ids.iter().filter_map(|x| x.as_u64()).collect();
-                } else if let Ok(v) = &r
-                    && let Some(id) = v.get("id").and_then(|x| x.as_u64())
-                {
+                } else if let Some(id) = v.get("id").and_then(|x| x.as_u64()) {
                     app.sel = vec![id];
                 }
                 app.sel.retain(|id| app.doc.entity(*id).is_some());
