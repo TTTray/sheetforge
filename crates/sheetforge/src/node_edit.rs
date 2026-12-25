@@ -5,6 +5,7 @@
 use crate::sketch_tools::count;
 use crate::app::{App, len_edit};
 use crate::canvas::{SnapKind, Tool};
+use crate::node_torchmate::{NODE_BLUE, NODE_RED, node_mark};
 use crate::theme;
 use egui::{Color32, Pos2, Rect, RichText, Shape, Stroke, vec2};
 use sheetforge_core::doc::Prim;
@@ -12,8 +13,6 @@ use sheetforge_core::geom::{BBox, Seg, V2, v2};
 use sheetforge_core::nodes::{self, Problem, ProblemKind, ProblemLimits};
 use sheetforge_core::{Contour, Id};
 use std::collections::BTreeMap;
-
-const PINK: Color32 = Color32::from_rgb(236, 112, 190);
 
 /// A node, or the segment that starts at it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -76,6 +75,14 @@ pub enum NodeOp {
     Chamfer,
     SelectPath,
     SelectAll,
+    /// One side straight, the other leaving it smoothly.
+    Tangent,
+    /// The path (and its cut) starts here.
+    Start,
+    /// The path runs the other way.
+    Reverse,
+    /// All of the path's nodes on one circle.
+    Circle,
 }
 
 impl NodeOp {
@@ -100,6 +107,10 @@ impl NodeOp {
             "chamfer" => Chamfer,
             "select_path" => SelectPath,
             "select_all" => SelectAll,
+            "tangent" => Tangent,
+            "start" => Start,
+            "reverse" => Reverse,
+            "circle" => Circle,
             _ => return None,
         })
     }
@@ -187,7 +198,8 @@ impl App {
 
     /// Is the bend handle of this segment worth showing (long enough on screen)?
     fn bend_shown(&self, s: &Seg) -> bool {
-        s.length() * self.view.scale > 34.0
+        // (With a mouse the line itself bends when it's dragged.)
+        self.ix.touch && s.length() * self.view.scale > 34.0
     }
 
     pub fn node_hit_at(&self, screen: Pos2) -> Option<Hit> {
@@ -267,21 +279,30 @@ impl App {
                 self.nodes.sel = vec![r];
             }
         }
+        if self.node_wheel(ui, pointer) {
+            return;
+        }
         resp.context_menu(|ui| self.node_menu(ui));
+        if matches!(self.nodes.drag, Some(Drag::Bend(_))) {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
+        } else if matches!(self.nodes.hover, Some(Hit::Seg(_) | Hit::Bend(_))) && self.nodes.drag.is_none() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
 
         if resp.drag_started_by(egui::PointerButton::Primary)
             && !self.ix.touch_pan
             && let Some(origin) = ui.input(|i| i.pointer.press_origin())
         {
             match self.node_hit_at(origin) {
-                Some(Hit::Bend(r)) if !add => {
+                // Pulling a line bends it (Shift moves it).
+                Some(Hit::Bend(r) | Hit::Seg(r)) if !add => {
                     self.nodes.sel = vec![r];
                     if !self.blocked_by_sketch() {
                         self.checkpoint();
                         self.nodes.drag = Some(Drag::Bend(r));
                     }
                 }
-                Some(Hit::Node(r) | Hit::Seg(r) | Hit::Bend(r)) if !add || self.nodes.sel.contains(&r) => {
+                Some(Hit::Node(r) | Hit::Seg(r) | Hit::Bend(r)) if !add || r.seg || self.nodes.sel.contains(&r) => {
                     if !self.nodes.sel.contains(&r) {
                         self.nodes.sel = vec![r];
                     }
@@ -681,6 +702,54 @@ impl App {
                 });
                 if n > 0 { "Corner done".into() } else { "That only works on a corner between two straight lines, and the size has to fit".into() }
             }
+            NodeOp::Tangent => {
+                let n = self.rework(|c, nodes, segs| {
+                    let mut c = c.clone();
+                    c.tangent_nodes(&with_ends(&c, nodes, segs));
+                    Some(vec![c])
+                });
+                if n > 0 { "Tangent: straight on one side, smooth on the other".into() } else { "That node has a line on one side only".into() }
+            }
+            NodeOp::Circle => {
+                let n = self.rework(|c, _, _| {
+                    let mut c = c.clone();
+                    c.circle_nodes();
+                    Some(vec![c])
+                });
+                if n > 0 { "Made a circle".into() } else { "Only a closed path can be made into a circle".into() }
+            }
+            NodeOp::Reverse => {
+                self.rework(|c, _, _| Some(vec![c.reversed()]));
+                self.nodes.sel.clear();
+                "The path runs the other way".into()
+            }
+            NodeOp::Start => {
+                let Some(r) = self.nodes.sel.iter().find(|r| !r.seg).copied() else {
+                    self.status("Pick the node to start from".into());
+                    return;
+                };
+                self.nodes.sel = vec![r];
+                let p = self.path_of(r).map_or(V2::ZERO, |c| c.verts[r.i].p);
+                self.rework(|c, _, _| {
+                    let mut c = c.clone();
+                    if c.closed {
+                        c.verts.rotate_left(r.i);
+                    } else if r.i + 1 == c.verts.len() {
+                        c.reverse();
+                    }
+                    Some(vec![c])
+                });
+                // The cut starts there too.
+                if let Some(e) = self.doc.entity_mut(r.ent) {
+                    let c = e.contours[r.c].clone();
+                    e.start_hints.retain(|h| c.distance(*h) > 0.5);
+                    if c.verts[0].p.near(p, 1e-9) {
+                        e.start_hints.push(p);
+                    }
+                }
+                self.nodes.sel = vec![NRef { i: 0, ..r }];
+                if self.node_pos(self.nodes.sel[0]).is_some_and(|q| q.near(p, 1e-9)) { "The path, and its cut, start at this node".into() } else { "An open path starts at one of its ends".into() }
+            }
             NodeOp::JoinMeet | NodeOp::JoinLine => self.join_picked(op == NodeOp::JoinLine),
             NodeOp::SelectAll | NodeOp::SelectPath => String::new(),
         };
@@ -719,7 +788,7 @@ impl App {
                 Some(b) => (a, b),
                 None => return "There's no other open end to join to".into(),
             },
-            [] => return "Pick the open ends to join (shown with an orange ring)".into(),
+            [] => return "Pick the un-joined ends to join (Break makes some)".into(),
             _ => return "Pick just two open ends".into(),
         };
         let before = self.doc.clone();
@@ -868,7 +937,7 @@ impl App {
         } else if let (Some(a), true) = (c.prev_index(r.i), c.verts.len() > 2) {
             let (t0, t1) = (c.seg(a).tangent(1.0), c.seg(r.i).tangent(0.0));
             let turn = t0.cross(t1).atan2(t0.dot(t1)).to_degrees().abs();
-            if turn < 0.5 { "Smooth node".into() } else { format!("Corner {:.0}°", 180.0 - turn) }
+            if turn < 0.5 { match c.node_kind(r.i) { sheetforge_core::nodes::NodeKind::Rounded => "Rounded node".into(), sheetforge_core::nodes::NodeKind::Tangent => "Tangent node".into(), _ => "Node".into() } } else { format!("Sharp node, {:.0}°", 180.0 - turn) }
         } else {
             "Node".into()
         };
@@ -960,6 +1029,9 @@ impl App {
         let v = &self.view;
         let vis = v.visible().expand(12.0 / v.scale);
         let picked: std::collections::HashSet<NRef> = self.nodes.sel.iter().copied().collect();
+        let white = self.white_page();
+        // (Pure blue can't be seen on the dark page.)
+        let (blue, red) = if white { (NODE_BLUE, NODE_RED) } else { (Color32::from_rgb(96, 150, 255), Color32::from_rgb(255, 80, 70)) };
         let line_of = |s: &Seg| -> Vec<Pos2> {
             let mut pts = vec![v.w2s(s.start())];
             let mut tmp = vec![];
@@ -985,11 +1057,11 @@ impl App {
                     let r = NRef { ent: *id, c: ci, i, seg: true };
                     let (s, on, h) = (c.seg(i), picked.contains(&r), hov == Some(r));
                     if on || h {
-                        shapes.push(Shape::line(line_of(&s), Stroke::new(if on { 3.5 } else { 2.5 }, if on { PINK } else { theme::HOVER })));
+                        shapes.push(Shape::line(line_of(&s), Stroke::new(if on { 2.6 } else { 2.0 }, if on { red } else { blue })));
                     }
                     if self.bend_shown(&s) && vis.contains(s.at(0.5)) {
                         let m = v.w2s(s.at(0.5));
-                        shapes.push(Shape::circle_filled(m, if h { 4.5 } else { 3.0 }, if on { PINK } else { theme::PANEL_HI }));
+                        shapes.push(Shape::circle_filled(m, if h { 4.5 } else { 3.0 }, if on { red } else { theme::PANEL_HI }));
                         shapes.push(Shape::circle_stroke(m, if h { 4.5 } else { 3.0 }, Stroke::new(1.0, theme::TEXT_DIM)));
                     }
                 }
@@ -1002,16 +1074,17 @@ impl App {
                     let q = v.w2s(vt.p);
                     if small && !on && !h {
                         if px > 2.0 {
-                            shapes.push(Shape::circle_filled(q, 1.6, theme::ACCENT));
+                            shapes.push(Shape::circle_filled(q, 1.6, blue));
                         }
                     } else {
-                        let rect = Rect::from_center_size(q, vec2(1.0, 1.0) * if h { 10.0 } else { 8.0 });
-                        shapes.push(Shape::rect_filled(rect, 1.0, if on { PINK } else { theme::PANEL }));
-                        shapes.push(Shape::rect_stroke(rect, 1.0, Stroke::new(if h { 2.0 } else { 1.3 }, if on { Color32::WHITE } else { theme::ACCENT }), egui::StrokeKind::Middle));
+                        shapes.extend(node_mark(c.node_kind(i), q, if h { 6.5 } else { 4.8 }, if on { red } else { blue }));
                     }
                     if c.is_end(i) {
-                        shapes.push(Shape::circle_stroke(q, 8.0, Stroke::new(1.6, theme::ORANGE)));
+                        shapes.push(Shape::circle_stroke(q, 8.0, Stroke::new(1.2, theme::ORANGE)));
                     }
+                }
+                if !small || c.seg_count() < 40 {
+                    shapes.extend(self.start_arrow(c));
                 }
             }
         }
@@ -1037,8 +1110,8 @@ impl App {
         p.extend(shapes);
         if let (Some(a), Some(b)) = (self.nodes.box_from, self.ix.last_pointer) {
             let r = Rect::from_two_pos(a, b);
-            p.rect_filled(r, 0.0, PINK.gamma_multiply(0.08));
-            p.rect_stroke(r, 0.0, Stroke::new(1.0, PINK), egui::StrokeKind::Middle);
+            p.rect_filled(r, 0.0, blue.gamma_multiply(0.08));
+            p.rect_stroke(r, 0.0, Stroke::new(1.0, blue), egui::StrokeKind::Middle);
         }
         // What's under the pointer.
         if let (Some(r), Some(q), false) = (hov, self.ix.last_pointer, self.nodes.dragging()) {
@@ -1067,7 +1140,7 @@ impl App {
         crate::theme::section_label(ui, "Nodes");
         if self.sel.is_empty() {
             ui.label(
-                RichText::new(self.say("Click a shape and its nodes appear, or drag a box round part of the drawing.\n\n• Right-click a node or a piece of line for everything you can do to it\n• Drag a square to move a node, a round handle to bend a line into an arc\n• Double-click a line to add a node, Del takes one out\n• Shift adds to what's picked\n• Drop an open end on another open end to join them"))
+                RichText::new(self.say("Click a shape and its nodes appear, or drag a box round part of the drawing.\n\n• + is a sharp node, ▲ tangent, ● rounded; red ones are picked\n• Hold the right button on a node for the eight tools\n• Right-click a node or a piece of line for everything you can do to it\n• Drag a node to move it; drag a line to bend it into an arc\n• Double-click a line to add a node, Del takes one out\n• Shift adds to what's picked\n• Drop an open end on another open end to join them"))
                     .color(theme::TEXT_DIM),
             );
         } else {

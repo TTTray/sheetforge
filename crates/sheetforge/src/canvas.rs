@@ -64,6 +64,52 @@ pub enum RectBy {
     Centre,
     /// One side's two ends, then how deep: at any angle.
     Side,
+    /// The middle of one side, then a corner across from it.
+    EdgeCentre,
+    /// Two corners, with round ones.
+    Rounded,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LineBy {
+    #[default]
+    Two,
+    /// Its middle, then an end.
+    Mid,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SlotBy {
+    #[default]
+    Centres,
+    /// The two far ends.
+    Overall,
+    /// The middle, then one end's centre.
+    Centre,
+    /// Along an arc: start, end, and a point it passes through.
+    Arc3,
+    /// Along an arc round a centre.
+    ArcCentre,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PolyBy {
+    /// Corners on a circle.
+    #[default]
+    Inside,
+    /// Sides touching a circle.
+    Outside,
+    /// One side's two ends.
+    Edge,
+}
+
+/// Long construction lines.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum XBy {
+    #[default]
+    Two,
+    Level,
+    Plumb,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -72,6 +118,9 @@ pub enum CircleBy {
     Centre,
     TwoPoints,
     ThreePoints,
+    /// Touching picked lines or circles (in a sketch).
+    Tan2,
+    Tan3,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -102,12 +151,16 @@ pub enum Tool {
     Points,
     Trim,
     Spline,
+    /// A point by itself (in a sketch).
+    Point,
+    /// A long construction line (in a sketch).
+    XLine,
 }
 
 impl Tool {
     /// Tools that put geometry into a sketch.
     pub fn sketches(self) -> bool {
-        matches!(self, Tool::Line | Tool::Polyline | Tool::Rect | Tool::Circle | Tool::Arc | Tool::Slot | Tool::Polygon | Tool::Ellipse | Tool::Star | Tool::Spline)
+        matches!(self, Tool::Line | Tool::Polyline | Tool::Rect | Tool::Circle | Tool::Arc | Tool::Slot | Tool::Polygon | Tool::Ellipse | Tool::Star | Tool::Spline | Tool::Point | Tool::XLine)
     }
     pub fn label(self) -> &'static str {
         match self {
@@ -128,6 +181,8 @@ impl Tool {
             Tool::Points => "Nodes",
             Tool::Trim => "Trim",
             Tool::Spline => "Spline",
+            Tool::Point => "Point",
+            Tool::XLine => "Construction Line",
         }
     }
     pub fn hint(self) -> &'static str {
@@ -148,6 +203,8 @@ impl Tool {
             Tool::StartPoint => "Click on a shape's edge to start (pierce) its cut there · right-click a shape to clear",
             Tool::Points => "Click a shape to see its nodes · drag to move · round handles bend · right-click for more",
             Tool::Trim => "Click the piece of a line/arc to remove — it's cut back to where other shapes cross it",
+            Tool::Point => "Click to place a point",
+            Tool::XLine => "Click where it goes",
             Tool::Spline => "Click points for the curve to run through · click the first point to close · Enter / double-click / right-click to finish",
         }
     }
@@ -188,6 +245,10 @@ pub struct Interaction {
     pub inline_focus: usize,
     /// Typed values of the shape just placed, turned into dimensions when it goes into a sketch.
     pub pending_dims: Option<(Tool, [Option<f64>; 2])>,
+    /// The same sizes as formulas, where they were typed as one.
+    pub pending_exprs: Vec<Option<String>>,
+    /// The middle point a line or rectangle was drawn from.
+    pub pending_middle: Option<V2>,
     /// The last two end/mid/centre points the cursor snapped to: alignment guides come from them.
     pub align_refs: Vec<V2>,
     /// Line chain in a sketch: the last curve placed, and whether the next piece is a tangent arc.
@@ -214,6 +275,19 @@ pub struct Interaction {
     pub touch_box: bool,
     /// Last place the pointer or finger was seen over the canvas.
     pub last_pointer: Option<Pos2>,
+}
+
+/// A slot along an arc, `w` wide.
+fn arc_slot(c: V2, r: f64, start: f64, sweep: f64, w: f64) -> Option<Contour> {
+    let (big, small) = (r + w / 2.0, r - w / 2.0);
+    if small <= 1e-3 || sweep.abs() < 1e-3 || sweep.abs() > 2.0 * PI - 1e-3 {
+        return None;
+    }
+    let (start, sweep) = if sweep < 0.0 { (start + sweep, -sweep) } else { (start, sweep) };
+    let at = |a: f64, r: f64| c + V2::from_angle(a) * r;
+    let (b, half) = ((sweep / 4.0).tan(), 1.0);
+    let v = |p: V2, b: f64| sheetforge_core::geom::Vertex { p, b };
+    Some(Contour::new(vec![v(at(start, big), b), v(at(start + sweep, big), half), v(at(start + sweep, small), -b), v(at(start, small), half)], true))
 }
 
 /// An arc leaving `a` along direction `t` and ending at `b` (None if `b` is straight ahead).
@@ -409,7 +483,7 @@ fn touch_words(tip: &str) -> String {
     t
 }
 
-fn nice_step(min_world: f64) -> f64 {
+pub fn nice_step(min_world: f64) -> f64 {
     let p = 10f64.powf(min_world.log10().floor());
     for m in [1.0, 2.0, 5.0, 10.0] {
         if p * m >= min_world {
@@ -435,7 +509,7 @@ impl App {
             }
         }
         let view = self.view;
-        painter.rect_filled(rect, 0.0, theme::CANVAS);
+        painter.rect_filled(rect, 0.0, if self.white_page() { Color32::WHITE } else { theme::CANVAS });
         self.draw_grid(&painter);
         self.draw_sheet(&painter);
         self.draw_underlay(ui, &painter);
@@ -443,7 +517,8 @@ impl App {
         // ---------------------------------------------------------------- input
         // A lifted finger leaves no hover position in the very frame its tap lands: use where it
         // last was, so taps (select, place a point) still know where they happened.
-        let hover = ui.input(|i| i.pointer.hover_pos());
+        // (Not where a card or window lies over the drawing.)
+        let hover = ui.input(|i| i.pointer.hover_pos()).filter(|p| resp.is_pointer_button_down_on() || ui.ctx().layer_id_at(*p).is_none_or(|l| l == ui.layer_id()));
         let lifted = resp.clicked() || resp.secondary_clicked() || resp.drag_stopped();
         // (On a slow device a whole tap can land in one frame, so the tap itself says where it was.)
         let pointer = hover.or(if lifted { resp.interact_pointer_pos().or(self.ix.last_pointer) } else { None });
@@ -512,7 +587,7 @@ impl App {
         let panning = gesture
             || (self.ix.touch_pan && resp.dragged())
             || resp.dragged_by(egui::PointerButton::Middle)
-            || resp.dragged_by(egui::PointerButton::Secondary)
+            || (resp.dragged_by(egui::PointerButton::Secondary) && self.tm.wheel.is_none())
             || (self.tool == Tool::Pan && resp.dragged_by(egui::PointerButton::Primary))
             || (ui.input(|i| i.key_down(egui::Key::Space)) && resp.dragged_by(egui::PointerButton::Primary));
         if panning && !gesture {
@@ -522,7 +597,8 @@ impl App {
         let view = self.view;
 
         // Snapping for drawing tools.
-        let drawing = !matches!(self.tool, Tool::Select | Tool::Pan) && (!self.node_mode() || self.nodes.dragging());
+        let picking = self.sketch_edit.is_some() && matches!(self.tool, Tool::Trim);
+        let drawing = !picking && !matches!(self.tool, Tool::Select | Tool::Pan) && (!self.node_mode() || self.nodes.dragging());
         let sketch_drag = matches!(self.node.drag, Some(crate::sketch_ui::NodeRef::Pt(_)));
         self.ix.snap = None;
         if let Some(p) = pointer.filter(|_| hovering && !panning)
@@ -611,6 +687,10 @@ impl App {
         }
         if self.node_mode() {
             self.draw_node_edit(&painter);
+            if self.tm.white {
+                self.draw_rulers(&painter);
+            }
+            self.draw_wheel(&painter, pointer);
         }
         if self.sketch_edit.is_some() {
             if self.node.drag.is_none() {
@@ -644,7 +724,7 @@ impl App {
         }
         if let Some((kind_pos, kind)) = self.ix.snap {
             let s = view.w2s(kind_pos);
-            let st = Stroke::new(1.5, theme::WARN);
+            let st = Stroke::new(1.5, if self.sketch_edit.is_some() { theme::SK_INK } else { theme::WARN });
             match kind {
                 SnapKind::End => {
                     painter.rect_stroke(Rect::from_center_size(s, vec2(10.0, 10.0)), 0.0, st, egui::StrokeKind::Middle);
@@ -683,15 +763,20 @@ impl App {
             && let Some(_p) = pointer
         {
             let s = view.w2s(snapped);
-            let st = Stroke::new(1.0, theme::TEXT_DIM.gamma_multiply(0.6));
-            painter.line_segment([pos2(rect.left(), s.y), pos2(rect.right(), s.y)], st);
-            painter.line_segment([pos2(s.x, rect.top()), pos2(s.x, rect.bottom())], st);
+            if self.sketch_edit.is_some() {
+                painter.circle_stroke(s, 6.0, Stroke::new(1.5, theme::SK_INK));
+            } else {
+                let st = Stroke::new(1.0, theme::TEXT_DIM.gamma_multiply(0.6));
+                painter.line_segment([pos2(rect.left(), s.y), pos2(rect.right(), s.y)], st);
+                painter.line_segment([pos2(s.x, rect.top()), pos2(s.x, rect.bottom())], st);
+            }
+            let at = snapped - self.sketch_zero();
             let u = self.doc.units;
             let left = s.x + 130.0 > rect.right();
             painter.text(
                 s + vec2(if left { -12.0 } else { 12.0 }, 12.0),
                 if left { egui::Align2::RIGHT_TOP } else { egui::Align2::LEFT_TOP },
-                format!("{}, {}", u.fmt(snapped.x), u.fmt(snapped.y)),
+                format!("{} {}, {} {}", u.fmt(at.x), u.suffix(), u.fmt(at.y), u.suffix()),
                 egui::FontId::monospace(11.0),
                 theme::TEXT_DIM,
             );
@@ -699,11 +784,12 @@ impl App {
         // Hint line, where the strip above doesn't say it.
         if !self.hint_in_strip {
         painter.text(
-            rect.left_top() + vec2(10.0, 8.0),
+            // (Clear of the rulers on the white page.)
+            rect.left_top() + if self.white_page() { vec2(26.0, 24.0) } else { vec2(10.0, 8.0) },
             egui::Align2::LEFT_TOP,
             self.tool_hint(),
             egui::FontId::proportional(11.5),
-            theme::TEXT_DIM,
+            if self.white_page() { Color32::from_gray(90) } else { theme::TEXT_DIM },
         );
         }
         if self.sim.playing {
@@ -820,25 +906,33 @@ impl App {
         let minor = nice_step(14.0 / v.scale / units) * units;
         let major = minor * if (minor / units).log10().fract().abs() < 1e-6 || (minor / units * 10.0).round() == 10.0 { 10.0 } else { 5.0 };
         let vis = v.visible();
+        let zero = self.sketch_zero();
+        if self.sketch_edit.is_some() && !self.sk.grid {
+            return;
+        }
         let draw = |step: f64, col: Color32| {
             if step * v.scale < 6.0 {
                 return;
             }
-            let x0 = (vis.min.x / step).floor() as i64;
-            let x1 = (vis.max.x / step).ceil() as i64;
+            let x0 = ((vis.min.x - zero.x) / step).floor() as i64;
+            let x1 = ((vis.max.x - zero.x) / step).ceil() as i64;
             for i in x0..=x1 {
-                let x = v.w2s(v2(i as f64 * step, 0.0)).x;
+                let x = v.w2s(v2(zero.x + i as f64 * step, 0.0)).x;
                 p.line_segment([pos2(x, v.rect.top()), pos2(x, v.rect.bottom())], Stroke::new(1.0, col));
             }
-            let y0 = (vis.min.y / step).floor() as i64;
-            let y1 = (vis.max.y / step).ceil() as i64;
+            let y0 = ((vis.min.y - zero.y) / step).floor() as i64;
+            let y1 = ((vis.max.y - zero.y) / step).ceil() as i64;
             for i in y0..=y1 {
-                let y = v.w2s(v2(0.0, i as f64 * step)).y;
+                let y = v.w2s(v2(0.0, zero.y + i as f64 * step)).y;
                 p.line_segment([pos2(v.rect.left(), y), pos2(v.rect.right(), y)], Stroke::new(1.0, col));
             }
         };
-        draw(minor, theme::GRID_MINOR);
-        draw(major, theme::GRID_MAJOR);
+        let white = self.white_page();
+        draw(minor, if white { Color32::from_gray(228) } else { theme::GRID_MINOR });
+        draw(major, if white { Color32::from_gray(198) } else { theme::GRID_MAJOR });
+        if self.sketch_edit.is_some() {
+            return;
+        }
         // Axes.
         let o = v.w2s(V2::ZERO);
         p.line_segment([o, o + vec2(40.0, 0.0)], Stroke::new(2.0, theme::ERR));
@@ -880,6 +974,22 @@ impl App {
     fn draw_sheet(&self, p: &egui::Painter) {
         let v = &self.view;
         let m = self.machine();
+        if self.white_page() {
+            for k in 0..self.doc.sheet_count.max(1) {
+                let o = self.doc.sheet_origin(k);
+                p.rect_stroke(Rect::from_two_pos(v.w2s(o), v.w2s(o + v2(self.doc.sheet.w, self.doc.sheet.h))), 0.0, Stroke::new(1.6, Color32::from_gray(40)), egui::StrokeKind::Middle);
+            }
+            return;
+        }
+        if self.sketch_edit.is_some() {
+            // Sketching: a clear page, with just the sheet's edge to keep to.
+            let u = self.doc.units;
+            let r = Rect::from_two_pos(v.w2s(V2::ZERO), v.w2s(v2(self.doc.sheet.w, self.doc.sheet.h)));
+            let pts = [r.left_top(), r.right_top(), r.right_bottom(), r.left_bottom(), r.left_top()];
+            p.add(Shape::dashed_line(&pts, Stroke::new(1.0, theme::SHEET_EDGE.gamma_multiply(0.55)), 6.0, 5.0));
+            p.text(r.left_bottom() + vec2(2.0, 4.0), egui::Align2::LEFT_TOP, format!("Sheet {} × {} {}", crate::sketch_tools::trim_zeros(&u.fmt(self.doc.sheet.w)), crate::sketch_tools::trim_zeros(&u.fmt(self.doc.sheet.h)), u.suffix()), egui::FontId::proportional(11.0), theme::TEXT_DIM.gamma_multiply(0.8));
+            return;
+        }
         let bed = Rect::from_two_pos(v.w2s(V2::ZERO), v.w2s(v2(m.bed_w, m.bed_h)));
         let pts = [bed.left_top(), bed.right_top(), bed.right_bottom(), bed.left_bottom(), bed.left_top()];
         p.add(Shape::dashed_line(&pts, Stroke::new(1.0, theme::BLUE.gamma_multiply(0.6)), 8.0, 6.0));
@@ -975,6 +1085,10 @@ impl App {
             if !layer.visible {
                 continue;
             }
+            // The open sketch draws itself; the rest steps back.
+            if self.sketch_edit == Some(e.id) {
+                continue;
+            }
             let selected = sel.has(e.id);
             let bb = e.bbox();
             let xf = if selected { moving } else { None };
@@ -988,8 +1102,11 @@ impl App {
                 if pts.len() < 2 {
                     continue;
                 }
-                let col = if self.sketch_edit == Some(e.id) {
-                    Color32::from_rgb(160, 210, 255)
+                let col = if self.white_page() {
+                    // Black lines; a layer's own colour only where it isn't cut.
+                    if hovered && !selected { Color32::from_rgb(0, 110, 200) } else { Color32::BLACK }
+                } else if self.sketch_edit.is_some() {
+                    base.gamma_multiply(if hovered && self.node.mode == Some(crate::sketch_ui::SkMode::Project) { 1.0 } else { 0.4 })
                 } else if selected {
                     theme::SELECT
                 } else if hovered {
@@ -999,13 +1116,13 @@ impl App {
                 } else {
                     base
                 };
-                let w = if selected || hovered { 2.0 } else { 1.3 };
+                let w = if self.white_page() { if hovered && !selected { 1.8 } else { 1.0 } } else if selected || hovered { 2.0 } else { 1.3 };
                 if !layer.cut && !selected {
                     // Reference layer: dashed, never cut.
                     p_dashed(&mut shapes, &pts, Stroke::new(1.0, col.gamma_multiply(0.7)));
                     continue;
                 }
-                if selected {
+                if selected && !self.white_page() {
                     sel_shapes.push(Shape::line(pts.clone(), Stroke::new(5.0, theme::SELECT.gamma_multiply(0.18))));
                 }
                 if !c.closed && problems {
@@ -1222,7 +1339,7 @@ impl App {
                 p.add(Shape::line(pts, Stroke::new(4.0, Color32::from_rgb(236, 112, 190))));
             }
         }
-        let st = Stroke::new(1.5, theme::ACCENT);
+        let st = if self.sketch_edit.is_some() { Stroke::new(1.8, if self.node.line_type > 0 { theme::SK_CONSTRUCTION } else { theme::SK_FREE }) } else { Stroke::new(1.5, theme::ACCENT) };
         if let Some((a, b)) = self.ix.measure {
             let (sa, sb) = (v.w2s(a), v.w2s(b));
             p.line_segment([sa, sb], Stroke::new(1.5, theme::WARN));
@@ -1283,6 +1400,8 @@ impl App {
         let o = &self.tool_opts;
         match self.tool {
             Tool::Rect if o.rect_by == RectBy::Side => 2,
+            Tool::Ellipse if self.sketch_edit.is_some() => 2,
+            Tool::Slot if matches!(o.slot_by, SlotBy::Arc3 | SlotBy::ArcCentre) => 2,
             Tool::Circle if o.circle_by == CircleBy::ThreePoints => 2,
             Tool::Arc if o.arc_by != ArcBy::Tangent => 2,
             _ => 1,
@@ -1321,6 +1440,49 @@ impl App {
                 };
                 sheetforge_core::sketch_ops::rect_from_side(a, b, m)
             }
+            Tool::Ellipse if self.sketch_edit.is_some() && !pts.is_empty() => {
+                let mut s = sheetforge_core::sketch::Sketch::default();
+                let c = s.add_point(pts[0]);
+                let end = *pts.get(1).unwrap_or(&self.typed_end(pts[0], cur));
+                if end.near(pts[0], 1e-6) {
+                    return None;
+                }
+                let m = s.add_point(end);
+                if pts.len() < 2 {
+                    return Some(Contour::line(pts[0], end));
+                }
+                let r = self.inline_values()[0].unwrap_or((end - pts[0]).norm().cross(cur - pts[0]).abs()).max(0.01);
+                s.curves.push(Curve::Ellipse { c, m, r });
+                Some(s.free_path(0))
+            }
+            Tool::XLine if self.tool_opts.x_by == XBy::Two && pts.len() == 1 && !pts[0].near(cur, 1e-6) => {
+                let d = (cur - pts[0]).norm() * ((self.doc.sheet.w + self.doc.sheet.h) * 1.5);
+                Some(Contour::line(pts[0] - d, pts[0] + d))
+            }
+            Tool::Slot if matches!(self.tool_opts.slot_by, SlotBy::Arc3 | SlotBy::ArcCentre) && pts.len() == 2 => {
+                let (c, r, start, sweep) = if self.tool_opts.slot_by == SlotBy::Arc3 {
+                    sheetforge_core::sketch_ops::arc_through(pts[0], pts[1], cur).filter(|x| x.1 < 1e6)?
+                } else {
+                    let (c, a) = (pts[0], pts[1]);
+                    let start = (a - c).angle();
+                    (c, a.dist(c), start, ((cur - c).angle() - start).rem_euclid(2.0 * PI))
+                };
+                arc_slot(c, r, start, sweep, self.tool_opts.slot_width)
+            }
+            Tool::Spline if !pts.is_empty() && self.sketch_edit.is_some() => {
+                let mut p = pts.clone();
+                let closing = p.len() >= 3 && p[0].dist(cur) * self.view.scale < 8.0;
+                if !closing && p.last().is_some_and(|l| l.dist(cur) > 1e-6) {
+                    p.push(cur);
+                }
+                if p.len() < 2 {
+                    return None;
+                }
+                let mut s = sheetforge_core::sketch::Sketch::default();
+                let ids = p.iter().map(|q| s.add_point(*q)).collect();
+                s.curves.push(Curve::Spline { pts: ids, closed: closing });
+                Some(s.free_path(0))
+            }
             Tool::Spline if !pts.is_empty() => {
                 let mut p = pts.clone();
                 let closing = p.len() >= 3 && p[0].dist(cur) * self.view.scale < 8.0;
@@ -1340,10 +1502,18 @@ impl App {
         let a = *pts.first()?;
         let o = &self.tool_opts;
         let cur = self.constrain(a, cur);
+        let clicks_two = self.clicks_first() == 2;
         Some(match self.tool {
+            Tool::Ellipse if clicks_two => return None,
             Tool::Line if self.ix.tangent_arc => {
                 let t = self.chain_dir()?;
                 tangent_arc(a, t, cur).unwrap_or(Prim::Line { a, b: cur })
+            }
+            Tool::Line if o.line_by == LineBy::Mid => {
+                // From the middle: half the typed length each way.
+                let b = self.typed_end(a, cur);
+                let b = if self.inline_values()[0].is_some() { a.lerp(b, 0.5) } else { b };
+                Prim::Line { a: a * 2.0 - b, b }
             }
             Tool::Line => Prim::Line { a, b: self.typed_end(a, cur) },
             Tool::Rect if o.rect_by == RectBy::Side => {
@@ -1354,20 +1524,23 @@ impl App {
             }
             Tool::Rect => {
                 let iv = self.inline_values();
-                let half = if o.rect_by == RectBy::Centre { 0.5 } else { 1.0 };
+                let half = if o.rect_by == RectBy::Centre { v2(0.5, 0.5) } else if o.rect_by == RectBy::EdgeCentre { v2(0.5, 1.0) } else { v2(1.0, 1.0) };
                 let mut b = cur;
                 let (w, h) = (iv[0].unwrap_or(o.exact_a), iv[1].unwrap_or(o.exact_b));
                 if w > 0.0 {
-                    b.x = a.x + w * half * if cur.x < a.x { -1.0 } else { 1.0 };
+                    b.x = a.x + w * half.x * if cur.x < a.x { -1.0 } else { 1.0 };
                 }
                 if h > 0.0 {
-                    b.y = a.y + h * half * if cur.y < a.y { -1.0 } else { 1.0 };
+                    b.y = a.y + h * half.y * if cur.y < a.y { -1.0 } else { 1.0 };
                 }
                 // Corner rounding is a Draw setting; in a sketch it's the Fillet tool's job.
-                let radius = if self.sketch_edit.is_some() { 0.0 } else { o.corner_radius };
+                let radius = if o.rect_by == RectBy::Rounded { o.round_r } else if self.sketch_edit.is_some() { 0.0 } else { o.corner_radius };
                 if o.rect_by == RectBy::Centre {
                     let d = v2((b.x - a.x).abs(), (b.y - a.y).abs());
                     Prim::Rect { a: a - d, b: a + d, radius }
+                } else if o.rect_by == RectBy::EdgeCentre {
+                    let w = (b.x - a.x).abs();
+                    Prim::Rect { a: v2(a.x - w, a.y.min(b.y)), b: v2(a.x + w, a.y.max(b.y)), radius }
                 } else {
                     Prim::Rect { a: a.min(b), b: a.max(b), radius }
                 }
@@ -1375,7 +1548,7 @@ impl App {
             Tool::Circle => {
                 let dia = self.inline_values()[0].or((o.exact_a > 0.0).then_some(o.exact_a));
                 let (c, r) = match o.circle_by {
-                    CircleBy::Centre => (a, dia.map_or(a.dist(cur), |d| d / 2.0)),
+                    CircleBy::Centre | CircleBy::Tan2 | CircleBy::Tan3 => (a, dia.map_or(a.dist(cur), |d| d / 2.0)),
                     CircleBy::TwoPoints => {
                         let d = cur - a;
                         let d = if d.len() > 1e-9 { d.norm() * dia.unwrap_or(d.len()) } else { d };
@@ -1396,7 +1569,20 @@ impl App {
                 if r < 1e-6 {
                     return None;
                 }
-                Prim::Polygon { c: a, r, sides: o.sides, rot: (cur - a).angle() }
+                let step = PI / o.sides as f64;
+                match o.poly_by {
+                    PolyBy::Inside => Prim::Polygon { c: a, r, sides: o.sides, rot: (cur - a).angle() },
+                    PolyBy::Outside => Prim::Polygon { c: a, r: r / step.cos(), sides: o.sides, rot: (cur - a).angle() + step },
+                    PolyBy::Edge => {
+                        let b = self.typed_end(a, cur);
+                        let d = b - a;
+                        if d.len() < 1e-6 {
+                            return None;
+                        }
+                        let c = (a + b) * 0.5 + d.norm().perp() * (d.len() / 2.0 / step.tan());
+                        Prim::Polygon { c, r: d.len() / 2.0 / step.sin(), sides: o.sides, rot: (a - c).angle() }
+                    }
+                }
             }
             Tool::Star => {
                 let r = if o.exact_a > 0.0 { o.exact_a } else { a.dist(cur) };
@@ -1404,10 +1590,21 @@ impl App {
             }
             Tool::Slot => {
                 let b = self.typed_end(a, cur);
-                if a.dist(b) < 1e-6 {
+                if a.dist(b) < 1e-6 || clicks_two {
                     return None;
                 }
-                Prim::Slot { a, b, r: o.slot_width / 2.0 }
+                let r = o.slot_width / 2.0;
+                match o.slot_by {
+                    SlotBy::Overall => {
+                        let d = (b - a).norm() * r;
+                        if a.dist(b) <= r * 2.0 + 1e-6 {
+                            return None;
+                        }
+                        Prim::Slot { a: a + d, b: b - d, r }
+                    }
+                    SlotBy::Centre => Prim::Slot { a: a * 2.0 - b, b, r },
+                    _ => Prim::Slot { a, b, r },
+                }
             }
             Tool::Ellipse => {
                 let d = cur - a;
@@ -1472,6 +1669,13 @@ impl App {
         let n = self.ix.pts.len();
         let pick = |steps: [&str; 3]| steps[n.min(2)].to_string();
         match self.tool {
+            Tool::Line if self.sketch_edit.is_some() && o.line_by == LineBy::Mid => pick(["Click the middle of the line", "Click one end, or type the length", ""]),
+            Tool::Ellipse if self.sketch_edit.is_some() => pick(["Click the centre", "Click the end of the long axis", "Click how wide it is the other way"]),
+            Tool::XLine => match o.x_by {
+                XBy::Two => pick(["Click a point it goes through", "Click a second point", ""]),
+                XBy::Level => "Click where the level line goes".into(),
+                XBy::Plumb => "Click where the upright line goes".into(),
+            },
             Tool::Line if self.sketch_edit.is_some() => match n {
                 0 => "Click where the line starts".into(),
                 _ if self.ix.tangent_arc => "Tangent arc: click where it ends · A for a straight line".into(),
@@ -1486,14 +1690,26 @@ impl App {
                 CircleBy::Centre => pick(["Click the centre", "Click for the size, or type the diameter and press Enter", ""]),
                 CircleBy::TwoPoints => pick(["Click one side of the circle", "Click straight across, or type the diameter", ""]),
                 CircleBy::ThreePoints => pick(["Click a first point on the circle", "Click a second point", "Click a third point"]),
+                CircleBy::Tan2 | CircleBy::Tan3 => "Click the lines it touches".into(),
             },
             Tool::Rect => match o.rect_by {
-                RectBy::Corners => pick(["Click a corner", "Click the opposite corner, or type width, Tab, height, Enter", ""]),
+                RectBy::EdgeCentre => pick(["Click the middle of one side", "Click a corner across from it, or type width, Tab, height, Enter", ""]),
+                RectBy::Corners | RectBy::Rounded => pick(["Click a corner", "Click the opposite corner, or type width, Tab, height, Enter", ""]),
                 RectBy::Centre => pick(["Click the middle", "Click a corner, or type width, Tab, height, Enter", ""]),
                 RectBy::Side => pick(["Click one end of a side", "Click its other end, or type the length", "Click how deep it goes, or type it"]),
             },
-            Tool::Slot => pick(["Click the centre of one end", "Click the centre of the other end, or type the length", ""]),
-            Tool::Polygon => pick(["Click the middle", "Click a corner, or type the radius", ""]),
+            Tool::Slot => match o.slot_by {
+                SlotBy::Centres => pick(["Click the centre of one end", "Click the centre of the other end, or type the length", ""]),
+                SlotBy::Overall => pick(["Click one far end", "Click the other far end, or type the whole length", ""]),
+                SlotBy::Centre => pick(["Click the middle of the slot", "Click the centre of one end", ""]),
+                SlotBy::Arc3 => pick(["Click where the slot starts", "Click where it ends", "Click a point it passes through"]),
+                SlotBy::ArcCentre => pick(["Click the arc's centre", "Click where the slot starts", "Click where it ends (counter-clockwise)"]),
+            },
+            Tool::Polygon => match o.poly_by {
+                PolyBy::Inside => pick(["Click the middle", "Click a corner, or type the radius", ""]),
+                PolyBy::Outside => pick(["Click the middle", "Click the middle of a side, or type the distance", ""]),
+                PolyBy::Edge => pick(["Click one end of a side", "Click its other end, or type the length", ""]),
+            },
             t => t.hint().into(),
         }
     }
@@ -1600,6 +1816,17 @@ impl App {
             for p in &self.ix.pts {
                 consider(*p, SnapKind::End, &mut best);
             }
+            if self.node_mode() {
+                for g in &self.tm.guides {
+                    consider(*g, SnapKind::End, &mut best);
+                    // On one of its two lines.
+                    for (on, off) in [(v2(g.x, w.y), (g.x - w.x).abs()), (v2(w.x, g.y), (g.y - w.y).abs())] {
+                        if off <= tol * 0.6 {
+                            consider(on, SnapKind::On, &mut best);
+                        }
+                    }
+                }
+            }
             // The open sketch: its points, middles, and anywhere along its lines.
             let mut along: Option<(V2, f64)> = None;
             if let Some(s) = self.open_sketch() {
@@ -1662,7 +1889,8 @@ impl App {
         if self.snap_grid {
             let g = self.grid_size;
             if g > 0.0 {
-                return Some((v2((w.x / g).round() * g, (w.y / g).round() * g), SnapKind::Grid));
+                let o = self.sketch_zero();
+                return Some((o + v2(((w.x - o.x) / g).round() * g, ((w.y - o.y) / g).round() * g), SnapKind::Grid));
             }
         }
         None
@@ -2063,7 +2291,11 @@ impl App {
                 if clicked {
                     if self.ix.pts.len() >= 3 && self.ix.pts[0].dist(cur) * self.view.scale < 8.0 {
                         let pts = std::mem::take(&mut self.ix.pts);
-                        self.add_shape(vec![shape(&pts, true, tool)], None);
+                        if tool == Tool::Spline && self.sketch_edit.is_some() {
+                            self.put_spline(&pts, true);
+                        } else {
+                            self.add_shape(vec![shape(&pts, true, tool)], None);
+                        }
                     } else if !dbl {
                         let p = if let Some(last) = self.ix.pts.last() { self.constrain_from(*last, cur) } else { cur };
                         if self.ix.pts.last().is_none_or(|l| !l.near(p, 1e-9)) {
@@ -2073,11 +2305,18 @@ impl App {
                 }
                 if (dbl || right || finish_keys) && self.ix.pts.len() >= 2 {
                     let pts = std::mem::take(&mut self.ix.pts);
-                    self.add_shape(vec![shape(&pts, false, tool)], None);
+                    if tool == Tool::Spline && self.sketch_edit.is_some() {
+                        self.put_spline(&pts, false);
+                    } else {
+                        self.add_shape(vec![shape(&pts, false, tool)], None);
+                    }
                 }
             }
             Tool::Text => {
-                if clicked {
+                if clicked && self.sketch_edit.is_some() {
+                    self.ensure_fonts();
+                    self.put_text(cur);
+                } else if clicked {
                     self.ensure_fonts();
                     let mut spec = self.tool_opts.text.clone();
                     spec.pos = cur;
@@ -2092,7 +2331,9 @@ impl App {
             }
             _ => {
                 if clicked {
-                    if self.ix.pts.is_empty() {
+                    if self.ix.pts.is_empty() && (self.tool == Tool::Point || self.tool == Tool::XLine && self.tool_opts.x_by != XBy::Two) {
+                        self.commit_free(cur);
+                    } else if self.ix.pts.is_empty() {
                         if self.tool == Tool::Arc && self.tool_opts.arc_by == ArcBy::Tangent && !self.start_tangent(cur) {
                             self.status("Tangent arc: start on the end of a line or arc".into());
                             return;
@@ -2206,7 +2447,7 @@ impl App {
         if n < need {
             let a = self.ix.pts[0];
             let cur = self.constrain(a, cur);
-            let q = if self.tool == Tool::Rect { self.typed_end(a, cur) } else { cur };
+            let q = if matches!(self.tool, Tool::Rect | Tool::Ellipse) { self.typed_end(a, cur) } else { cur };
             if q.near(a, 1e-6) {
                 return;
             }
@@ -2217,6 +2458,7 @@ impl App {
             self.ix.pts.push(q);
             self.ix.inline = Default::default();
             self.ix.inline_focus = 0;
+        } else if self.sketch_edit.is_some() && self.commit_free(cur) {
         } else if let Some(c) = self.preview_raw(cur) {
             let depth = self.inline_values()[0];
             self.ix.pending_dims = Some((self.tool, [self.ix.typed.first().copied().flatten(), depth]));
@@ -2235,7 +2477,7 @@ impl App {
         if let Some(s) = self.open_sketch() {
             let hit = (0..s.curves.len()).rev().find(|&c| match s.curves[c] {
                 Curve::Line { a, b } | Curve::Arc { a, b, .. } => s.points[a].p.near(at, 1e-6) || s.points[b].p.near(at, 1e-6),
-                Curve::Circle { .. } => false,
+                _ => false,
             });
             self.ix.chain_last = hit;
             return hit.is_some();
@@ -2259,11 +2501,16 @@ impl App {
         let o = &self.tool_opts;
         match (self.tool, self.ix.pts.len()) {
             (Tool::Line, 1) if self.ix.tangent_arc => &[],
+            (Tool::Slot, 1) if matches!(o.slot_by, SlotBy::Arc3 | SlotBy::ArcCentre) => &[],
             (Tool::Line | Tool::Slot, 1) => &["Length", "Angle °"],
             (Tool::Rect, 1) if o.rect_by == RectBy::Side => &["Length", "Angle °"],
             (Tool::Rect, 1) => &["Width", "Height"],
             (Tool::Rect, 2) => &["Depth"],
-            (Tool::Circle, 1) if o.circle_by != CircleBy::ThreePoints => &["Ø"],
+            (Tool::Ellipse, 1) if self.sketch_edit.is_some() => &["Major radius", "Angle °"],
+            (Tool::Ellipse, 2) => &["Minor radius"],
+            (Tool::Slot, 2) => &[],
+            (Tool::Polygon, 1) if o.poly_by == PolyBy::Edge => &["Length", "Angle °"],
+            (Tool::Circle, 1) if o.circle_by != CircleBy::ThreePoints => &["Diameter"],
             (Tool::Polygon, 1) => &["Radius"],
             (Tool::Arc, 1) if o.arc_by == ArcBy::Centre => &["Radius"],
             (Tool::Arc, 2) if o.arc_by == ArcBy::ThreePoints => &["Radius"],
@@ -2282,9 +2529,11 @@ impl App {
                 continue;
             }
             *slot = if fields[i].starts_with("Angle") {
-                t.trim_end_matches('°').trim().parse::<f64>().ok()
+                let t = t.trim_end_matches('°').trim();
+                t.parse::<f64>().ok().or_else(|| self.doc.work_out(t, true).ok())
             } else {
-                sheetforge_core::sketch::parse_length(t, u.scale()).filter(|v| *v > 1e-9)
+                // A number, or a formula with the drawing's named sizes in it.
+                sheetforge_core::sketch::parse_length(t, u.scale()).or_else(|| self.doc.work_out(t, false).ok()).filter(|v| *v > 1e-9)
             };
         }
         out
@@ -2295,6 +2544,13 @@ impl App {
         let tool = self.tool;
         let vals = self.inline_values();
         self.ix.pending_dims = Some((tool, vals));
+        let plain = |t: &str| t.trim().is_empty() || sheetforge_core::sketch::parse_length(t, 1.0).is_some();
+        self.ix.pending_exprs = self.ix.inline.iter().map(|t| (!plain(t)).then(|| t.trim().trim_start_matches('#').to_string())).collect();
+        self.ix.pending_middle = match tool {
+            Tool::Line if self.tool_opts.line_by == LineBy::Mid => self.ix.pts.first().copied(),
+            Tool::Rect if self.tool_opts.rect_by == RectBy::EdgeCentre => self.ix.pts.first().copied(),
+            _ => None,
+        };
         let end = match prim {
             Prim::Line { b, .. } => Some(b),
             Prim::Arc { c, r, start, sweep } if tool == Tool::Line => Some(c + V2::from_angle(start + sweep) * r),
@@ -2311,6 +2567,7 @@ impl App {
         self.ix.pending_dims = None;
         // In a sketch, Line keeps going from where the last one ended (right-click or Esc ends).
         if tool == Tool::Line
+            && self.tool_opts.line_by == LineBy::Two
             && self.sketch_edit.is_some()
             && let Some(b) = end
         {
@@ -2369,7 +2626,7 @@ impl App {
                 // Counter-clockwise arc: leaving b goes CCW; leaving a means it was drawn the other way.
                 Some(if pb.dist(end) <= pa.dist(end) { (pb - pc).norm().perp() } else { -(pa - pc).norm().perp() })
             }
-            Curve::Circle { .. } => None,
+            _ => None,
         }
     }
 
@@ -2397,7 +2654,7 @@ impl App {
             match ev {
                 Event::Text(t) => {
                     // A value starts with a digit, '.' or '-'; after that anything goes (1-1/2, 25mm).
-                    let starts = t.chars().next().is_some_and(|c| c.is_ascii_digit() || c == '.' || c == '-');
+                    let starts = t.chars().next().is_some_and(|c| c.is_ascii_digit() || matches!(c, '.' | '-' | '(' | '#'));
                     if !self.ix.inline[f].is_empty() || starts {
                         self.ix.inline[f].push_str(&t);
                         used = true;

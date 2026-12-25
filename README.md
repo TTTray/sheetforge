@@ -12,7 +12,7 @@
 <p align="center">
   <img alt="Rust" src="https://img.shields.io/badge/Rust-2024-b7410e?logo=rust">
   <img alt="Platforms" src="https://img.shields.io/badge/platform-Linux%20%7C%20Windows-4c566a">
-  <img alt="Posts" src="https://img.shields.io/badge/posts-FireControl%20%7C%20LinuxCNC%20%7C%20GRBL-d08770">
+  <img alt="Posts" src="https://img.shields.io/badge/posts-FireControl%20%7C%20Torchmate%20%7C%20LinuxCNC%20%7C%20GRBL-d08770">
   <img alt="MCP" src="https://img.shields.io/badge/AI-MCP%20server-88c0d0">
   <img alt="License" src="https://img.shields.io/badge/license-MIT%20%2F%20Apache--2.0-a3be8c">
 </p>
@@ -26,7 +26,7 @@
 - **One small native app.** No cloud, no account, no subscription. It opens in about a second and runs fine on an old shop PC.
 - **Made for plasma.** Kerf compensation, lead-ins that stay in the scrap, inside-first cut order, small-hole handling and THC control are automatic, not afterthoughts.
 - **From any picture.** Turn a photo or drawing into clean cut paths, then fix it with real CAD tools.
-- **Not locked to one table.** Ships with a Langmuir FireControl post that follows Langmuir's guide, and editable templates for LinuxCNC, GRBL or a home-built table.
+- **Not locked to one table.** Ships with a Langmuir FireControl post that follows Langmuir's guide, a Lincoln Torchmate post written from Lincoln's manual (not tried on a machine yet), and editable templates for LinuxCNC, GRBL or a home-built table.
 
 ## Light on resources
 
@@ -63,6 +63,8 @@ Made to run on the old PC next to the table.
 
 ![A CrossFire XR cutting a 4 × 8 sheet](docs/images/digital-twin-xr.png)
 
+![A Lincoln Torchmate 4800 cutting a 4 × 8 sheet](docs/images/digital-twin-torchmate.png)
+
 | **Sign maker** | **Monogram maker** |
 |---|---|
 | ![Sign maker: two lines of text cut out of a plate with a double border](docs/images/sign-maker.png) | ![Monogram maker: an initial in a ring with a name banner](docs/images/monogram-maker.png) |
@@ -84,8 +86,8 @@ Made to run on the old PC next to the table.
 
 ### Draw and edit
 - Line, polyline, rectangle, circle, arc, polygon, star, slot, ellipse, and **text in any system font**, including text bent around an arc.
-- **Sketch tab** (like Fusion 360 or SolidCraft, in 2D): draw roughly, then pin it down. Lines with tangent arcs, three kinds of arc, circles, rectangles, slots, polygons and splines; dimensions you click, place and type (`1-1/2`, `25mm`); horizontal, vertical, parallel, perpendicular, tangent, equal, coincident, concentric, midpoint, symmetric, in-line and fix constraints; **fillet, trim, extend, break, offset and mirror** with previews; a live count of what's left to pin down, and lines that turn white once they are.
-- **Node editing on any shape** (Torchmate-style, Modify tab): drag, add, delete, merge, join and bend nodes, with a right-click menu on every node and line. **Find problems** rings little loops, specks, spikes, doubled nodes and gaps in imported art, and fixes the safe ones in one go.
+- **Sketch tab** that looks and works like SolidCraft's, in 2D: the same toolbar groups, browser and sketch card. Lines, rectangles, circles, arcs, slots and polygons in every usual way, plus ellipses, splines, text and construction lines; sizes typed as you draw (`1-1/2`, `25mm`); thirteen constraints; fillet, chamfer, trim, extend, break, offset, move, scale and mirror; **circular and rectangular patterns** that follow the original; **named sizes and formulas** (`width/2 + 1/8`); reference sizes in brackets. Blue lines can still move, white ones are pinned.
+- **Node editing on any shape** (Modify tab), like Lincoln's Torchmate CAD: white page and rulers, sharp, tangent and rounded nodes, eight tools round a node while you hold the right button, absolute, relative or polar positions, and the same keys. **Find problems** rings little loops, specks, spikes, doubled nodes and gaps in imported art, and fixes the safe ones in one go.
 - Trim, join, booleans, offset, weld, arrays, **pattern fill** (grilles), **bridges**, **backing plates** and simplify.
 - **Makers**: a **sign maker** (cut-out or connected letters, plain/rounded/double borders, mounting holes), a **monogram maker** (initial in a ring with a name banner), **stacked layers** (2–3 layers with lined-up spacer holes for a 3D piece) and **text on a curve** (around circles, along arcs and any outline). Each one previews the finished metal and always comes out as one piece.
 - **Ready-made parts**: flanges, gussets, brackets, involute gears, sprockets, mandalas, bolt circles and kerf test coupons.
@@ -99,7 +101,8 @@ Made to run on the old PC next to the table.
 - **Per-shape lead-ins** and start points, and micro-joints only on parts small enough to tip.
 - **Narrow gaps** (mouth narrower than the kerf) are cut as pockets instead of gouging the part.
 - **Micro-joint tabs**, **common-line cutting** (shared edges cut once), start-point picking, and etch/mark operations.
-- A design check, a kerf calibration wizard, and a printable job sheet.
+- A design check and a printable job sheet.
+- **Tuning**: small test cuts that find your real speed, cut height, pierce delay and kerf, saved as your own cut chart entry.
 
 ### Nesting and sheets
 - True-shape nesting with rotations, parts inside the holes of other parts, and nesting around parts already placed.
@@ -110,12 +113,13 @@ Made to run on the old PC next to the table.
 ### Simulate: a digital twin of your table
 - A **Simulate** tab like Fusion's or SolidCraft's: a 3D model of your table runs the **actual G-code**, line by line. IHS probing, pierce and cut heights, retracts, torch and THC on/off, arc and sparks, the kerf burning in.
 - Readouts for X, Y, real torch height, feed and state, the program with the running line highlighted (click to jump), a timeline with every firing, and next/previous cut.
-- **A detailed CrossFire PRO, PRO MAX and XR**, modelled in SolidCraft down to the bolts: pick a Duramax machine torch, a hand torch or your own, choose the extras (cable tube, laptop stand, torch guard, touchscreen), and watch the gantry, Z axis, screws and cable chains move. The models take 634 KB together, so they run in the browser and on phones too.
+- **A detailed CrossFire PRO, PRO MAX and XR, and Lincoln Torchmate 4400 and 4800**, modelled in SolidCraft down to the bolts: pick the table's own machine torch, a hand torch or your own, choose the extras (cable tube, laptop stand, torch guard, touchscreen, plasma cutter), and watch the gantry, Z axis, screws, bellows and cable chains move. The models take 1.1 MB together, so they run in the browser and on phones too.
 - **Other tables** (CrossFire, production-style, home-built) are drawn from simple shapes sized by the machine profile, with your colours, slats, water tray and **torch holder** (floating head, rigid clamp, breakaway).
 - `twin_check` for agents: dry-run the program and get run time, firings, the pierce/cut heights seen and any problems.
 
 ### Machines and posts
 - **Langmuir FireControl** (CrossFire, PRO, XR): IHS probing, `H0`/`H1` THC control, `(PS…)` program speed, split circles and 4-decimal output, per Langmuir's post guide.
+- **Lincoln Electric Torchmate 4400 / 4800** (Accumove controller, VMD software): `.gm` programs with `M64`/`M65` torch control, for a controller that does its own touch-off, heights and arc voltage. Written from Lincoln's VMD manual; **not tried on a real machine yet**, so dry-run it first.
 - LinuxCNC QtPlasmaC, GRBL, and a generic Z + `G31` template. Every post is an editable TOML template.
 - Machine profiles (bed size, probing, rapids) and cut charts, including PrimeWeld CUT60 starter values.
 

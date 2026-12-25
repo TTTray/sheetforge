@@ -9,6 +9,7 @@ use crate::job::{self, Setup};
 use crate::library::{self, Remnant};
 use crate::nest::{self, Gravity, NestOpts};
 use crate::sim::StepKind;
+use crate::tune::{How, Test, Tuning};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -17,6 +18,7 @@ const SIDES: &[&str] = &["auto", "outside", "inside", "online|on_line|on"];
 const LEADS: &[&str] = &["none", "line", "arc"];
 const ORDERS: &[&str] = &["optimized|optimised", "nearest", "left_to_right|lefttoright", "bottom_to_top|bottomtotop"];
 const SIZE_UNITS: &[&str] = &["Length", "Kerf", "Thickness"];
+const TESTS: &[&str] = &["speed", "cut_height", "pierce_delay", "kerf"];
 const ACTIONS: &[&str] = &["Normal", "Undersize", "BestEffort", "OnLine", "Mark", "Skip"];
 
 const HOLE_RULE: &[Param] = &[
@@ -129,6 +131,21 @@ pub static COMMANDS: &[Command] = &[
         post_gcode,
     ),
     cmd("twin_check", Reads, "Run the posted program in the machine simulation: real torch height through touch-off, pierce and cut, torch and height control on and off. Returns run time, firings, the heights seen and any problems.", &[], twin_check),
+    cmd(
+        "test_cuts",
+        Reads,
+        "Write a small test-cut program that tunes the cut chart for the user's own cutter: a row of lines on a coupon, each with a slightly different speed, cut height or pierce delay, or a square and hole to measure for the kerf. Starts from the main operation's cut chart; the drawing isn't changed. Do them in that order. The user looks at the coupon and says which line is best; set that with set_operation. It has to be cut on scrap.",
+        &[
+            choice("test", TESTS, "").required(),
+            num("from", "First line's value: speed or height in the drawing's units, delay in seconds. Left out = spread round the cut chart's value.").at_least(0.0),
+            num("to", "Last line's value.").at_least(0.0),
+            int("lines", "").at_least(2.0).at_most(15.0),
+            flag("cut_free", "Cut the coupon out to turn it over (default true)."),
+            text("path", "Where to write the program; left out = only describe the test."),
+            flag("dry_run", "Torch off, to watch the motion."),
+        ],
+        test_cuts,
+    ),
 ];
 
 fn summary(c: &mut Call) -> Result<Value, String> {
@@ -465,6 +482,40 @@ fn toolpath(c: &mut Call) -> Result<Value, String> {
         "adjusted": tp.adjusted.iter().map(|a| json!({"id": a.entity, "what": a.kind.describe(), "size": c.out(a.size), "group": a.group})).collect::<Vec<_>>(),
         "small_holes": tp.holes.iter().map(|h| json!({"id": h.entity, "size": c.out(h.size), "round": h.round, "group": h.group, "action": h.action.label(), "cut_d": h.cut_d.map(|d| c.out(d))})).collect::<Vec<_>>(),
         "hole_groups": tp.groups.iter().map(|g| json!({"group": g.0, "action": g.1.label(), "feed_pct": g.2, "holes": g.3})).collect::<Vec<_>>(),
+    }))
+}
+
+/// A test-cut program for tuning a cutter: its own small job, not part of the drawing.
+fn test_cuts(c: &mut Call) -> Result<Value, String> {
+    let u = c.doc.units;
+    let m = c.lib.machine_of(c.doc)?;
+    let t = match c.a.choice("test", TESTS) {
+        Some("cut_height") => Test::Height,
+        Some("pierce_delay") => Test::Delay,
+        Some("kerf") => Test::Kerf,
+        _ => Test::Speed,
+    };
+    let tool = c.doc.main_cut_op().map(|o| o.tool.clone()).unwrap_or_default();
+    let mut tu = Tuning::new(tool, m, u);
+    tu.cut_free = c.a.flag("cut_free").unwrap_or(true);
+    if let Some(l) = tu.ladder_mut(t) {
+        let v = |k: &str| if t == Test::Delay { c.a.num(k) } else { c.a.len(k) };
+        l.first = v("from").unwrap_or(l.first);
+        l.last = v("to").unwrap_or(l.last);
+        l.count = c.a.int("lines").unwrap_or(l.count);
+    }
+    let job = tu.job(t, c.lib, &c.doc.machine, u)?;
+    let path = c.a.text("path").map(Path::new);
+    let g = job.program(c.lib, path.and_then(|p| p.file_stem()).and_then(|s| s.to_str()).unwrap_or(t.slug()), c.a.on("dry_run"))?;
+    if let Some(p) = path {
+        write_out(p, &gcode_exts(&c.lib.post_of(m)?.extension), &g)?;
+    }
+    let scrap = tu.scrap(t, u);
+    Ok(json!({
+        "test": t.label(), "cut_chart": tu.tool.name, "lines": job.values.iter().map(|v| t.show(*v, u)).collect::<Vec<_>>(),
+        "scrap": [c.out(scrap.x), c.out(scrap.y)], "stops_before_each_line": job.how == How::Stops, "written": path,
+        "at_the_table": tu.steps(t, c.lib, &c.doc.machine, u),
+        "look_for": t.signs().map(|(what, looks)| format!("{what}: {looks}")), "then": t.choose(),
     }))
 }
 

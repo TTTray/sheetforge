@@ -612,7 +612,8 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
     }
     ui.add_space(8.0);
     section_label(ui, "Getting started");
-    ui.label(RichText::new("1. Import a DXF/SVG/image, draw, or Make a part\n2. Pick the material and thickness above (it picks the cut chart)\n3. Cut (CAM) ▸ Nest, Check, Preview cut\n4. Save .nc and load it in FireControl\n5. Set the amps it says on your cutter; test on scrap").color(theme::TEXT_DIM));
+    let load = if app.post().is_some_and(|p| p.name.contains("FireControl")) { "in FireControl" } else { "at your table" };
+    ui.label(RichText::new(format!("1. Import a DXF/SVG/image, draw, or Make a part\n2. Pick the material and thickness above (it picks the cut chart)\n3. Cut (CAM) ▸ Nest, Check, Preview cut\n4. {} and load it {load}\n5. Set the amps it says on your cutter; test on scrap", app.save_label())).color(theme::TEXT_DIM));
 }
 
 /// Switch every cutting operation still on a stock cut-chart entry to the entry for the
@@ -1113,7 +1114,7 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
         ui.label("Amps").on_hover_text("Cutter amperage from the cut chart. A note for you and the G-code; set the real amps on the plasma cutter.");
         ui.add(egui::DragValue::new(&mut t.amps).range(0.0..=400.0).suffix(" A"));
         ui.end_row();
-        ui.label("Kerf width").on_hover_text("Width of the slot the arc cuts. The torch runs half a kerf off the line so parts come out true size. Measure it with Cut (CAM) ▸ Kerf wizard.");
+        ui.label("Kerf width").on_hover_text("Width of the slot the arc cuts. The torch runs half a kerf off the line so parts come out true size. Measure it with Cut (CAM) ▸ Tuning.");
         len_edit(ui, "", &mut t.kerf, u);
         ui.end_row();
         ui.label("Feed rate").on_hover_text("Cutting speed. Too fast: bevel and dross on the bottom that's hard to chip; too slow: wide kerf and slag balls.");
@@ -1143,6 +1144,9 @@ fn operation_editor(app: &mut App, ui: &mut egui::Ui, i: usize) {
     });
     if !op.tool.notes.is_empty() {
         ui.label(RichText::new(&op.tool.notes).small().color(theme::TEXT_DIM));
+    }
+    if ui.small_button("Tune on scrap…").on_hover_text("Test cuts that find your real speed, cut height, pierce delay and kerf").clicked() {
+        app.dialogs.tune.open = true;
     }
     if ui.small_button("Save as new cut chart entry").on_hover_text("Keep these settings in your cut chart library, to pick again for other jobs").clicked() {
         let mut t = op.tool.clone();

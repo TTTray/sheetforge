@@ -176,6 +176,72 @@ pub fn fit_arcs(input: &[V2], closed: bool, tol: f64) -> Contour {
     c
 }
 
+/// A smooth curve, given as closely spaced points on it, as arcs that flow into each other
+/// (pairs of arcs sharing a direction where they meet). It passes exactly through `through`, and
+/// stays within `tol` of the rest. `closed`: the last point runs on to the first. `ends`: the
+/// directions of an open curve's two ends, where they're known.
+pub fn smooth_arcs(pts: &[V2], closed: bool, through: &[V2], ends: [Option<V2>; 2], tol: f64) -> Contour {
+    use crate::nodes::{biarc_joint, circle_tangent, half_tan};
+    let mut p = pts.to_vec();
+    p.dedup_by(|a, b| a.near(*b, 1e-9));
+    if closed && p.len() > 2 && p[0].near(p[p.len() - 1], 1e-9) {
+        p.pop();
+    }
+    let n = p.len();
+    if n < 3 {
+        return Contour::polyline(&p, false);
+    }
+    let mid = |i: usize| circle_tangent(p[(i + n - 1) % n], p[i], p[(i + 1) % n]).unwrap_or_else(|| (p[(i + 1) % n] - p[(i + n - 1) % n]).norm());
+    // At an open end the direction mirrors the next one over the first step.
+    let end = |i: usize, j: usize| {
+        let (u, t) = ((p[j] - p[i]).norm(), mid(j));
+        u * (2.0 * t.dot(u)) - t
+    };
+    let tan: Vec<V2> = (0..n).map(|i| if !closed && i == 0 { ends[0].map_or_else(|| end(0, 1), |t| t.norm()) } else if !closed && i == n - 1 { ends[1].map_or_else(|| -end(n - 1, n - 2), |t| t.norm()) } else { mid(i) }).collect();
+    let stop: Vec<bool> = p.iter().map(|q| through.iter().any(|t| t.near(*q, 1e-7))).collect();
+    let last = if closed { n } else { n - 1 };
+    // One pair of arcs from sample i to sample j, if everything between stays close.
+    let pair = |i: usize, j: usize| -> Option<[Vertex; 2]> {
+        let (a, b, ta, tb) = (p[i], p[j % n], tan[i], tan[j % n]);
+        let m = biarc_joint(a, ta, b, tb)?;
+        let out = [Vertex { p: a, b: half_tan(ta, m - a) }, Vertex { p: m, b: half_tan(b - m, tb) }];
+        if out.iter().any(|v| !v.b.is_finite() || v.b.abs() > 1.0) {
+            return None;
+        }
+        let run = Contour::new(vec![out[0], out[1], Vertex { p: b, b: 0.0 }], false);
+        (i + 1..j).all(|k| run.distance(p[k]) <= tol).then_some(out)
+    };
+    let mut verts: Vec<Vertex> = vec![];
+    let mut i = 0;
+    while i < last {
+        let far = (i + 1..=last).find(|&j| j == last || stop[j % n]).unwrap_or(last);
+        // The longest run that fits, by halves.
+        let (mut j, mut best) = (i + 1, pair(i, i + 1));
+        let (mut lo, mut hi) = (i + 1, far);
+        while lo < hi {
+            let m = (lo + hi).div_ceil(2);
+            match pair(i, m) {
+                Some(b) => {
+                    (j, best) = (m, Some(b));
+                    lo = m;
+                }
+                None => hi = m - 1,
+            }
+        }
+        match best {
+            Some(b) => verts.extend(b),
+            None => verts.push(Vertex { p: p[i], b: 0.0 }),
+        }
+        i = j;
+    }
+    if !closed {
+        verts.push(Vertex { p: p[n - 1], b: 0.0 });
+    }
+    let mut c = Contour::new(verts, closed);
+    c.cleanup(1e-9);
+    c
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -3,8 +3,8 @@
 use super::args::{Kind, choice, ids, int, len, num, param, size};
 use super::{Call, Command, Effect::*, cmd, round};
 use crate::doc::{Entity, Id, Prim};
-use crate::geom::Contour;
-use crate::sketch::{Constraint as K, Curve, Sketch};
+use crate::geom::{BBox, Contour, V2, Xform};
+use crate::sketch::{Constraint as K, Curve, Pattern, Sketch};
 use serde_json::{Value, json};
 
 const ID: super::Param = param("id", Kind::Id, "The sketch.").required();
@@ -24,16 +24,22 @@ pub static COMMANDS: &[Command] = &[
         &[ID, choice("kind", KINDS, "").required(), int("a", "First point or curve."), int("b", "Second point or curve."), int("point", ""), int("curve", ""), num("value", "For dimensions: a length in drawing units, or degrees for angle.")],
         constrain,
     ),
-    cmd("sketch_edit", Edits, "Fillet, mirror or offset curves in a sketch. Returns the new curves' numbers.", &[ID, choice("op", &["fillet", "mirror", "offset"], "").required()], sketch_edit).by_choice(
+    cmd("sketch_edit", Edits, "Fillet, chamfer, mirror, offset, pattern, move or copy curves in a sketch. Copies in a mirror or pattern follow the original. Returns the curves' numbers.", &[ID, choice("op", EDITS, "").required()], sketch_edit).by_choice(
         "op",
         &[
             ("fillet", &[int("point", "The corner where two lines meet.").required(), size("radius", "").required()]),
             ("mirror", &[param("curves", Kind::Ints, "").required(), int("axis", "The line to mirror about.").required()]),
             ("offset", &[param("curves", Kind::Ints, "").required(), len("distance", "Positive = outward or left.").required()]),
+            ("chamfer", &[int("point", "The corner where two lines meet.").required(), size("size", "How far back along the first line.").required(), size("size2", "Along the second line (default: the same).")]),
+            ("pattern_circular", &[param("curves", Kind::Ints, "").required(), int("center", "The point to go round.").required(), int("count", "How many, the original included.").required(), num("angle", "Degrees to spread them over (default 360: evenly all round).")]),
+            ("pattern_rectangular", &[param("curves", Kind::Ints, "").required(), int("columns", "").required(), len("dx", "From one column to the next.").required(), int("rows", ""), len("dy", "From one row to the next.")]),
+            ("move", &[param("curves", Kind::Ints, "").required(), len("dx", ""), len("dy", ""), num("angle", "Degrees, about the curves' middle."), num("scale", "About the curves' middle."), param("copy", Kind::Bool, "Leave the original where it is.")]),
         ],
     ),
     cmd("sketch_set_dimension", Edits, "Change a dimension and solve again.", &[ID, int("index", "Which constraint, as numbered by sketch_info.").required(), num("value", "Drawing units, or degrees.").required()], set_dimension),
 ];
+
+const EDITS: &[&str] = &["fillet", "mirror", "offset", "chamfer", "pattern_circular", "pattern_rectangular", "move"];
 
 const CONFLICT: &str = "that conflicts with the other constraints, so it wasn't applied";
 
@@ -67,6 +73,8 @@ fn info(c: &Call, id: Id) -> Result<Value, String> {
             Curve::Line { a, b } => json!({"i": i, "type": "line", "a": a, "b": b, "length": apart(a, b)}),
             Curve::Arc { c, a, b } => json!({"i": i, "type": "arc", "center": c, "a": a, "b": b, "radius": apart(a, c)}),
             Curve::Circle { c, r: rad } => json!({"i": i, "type": "circle", "center": c, "radius": r(rad)}),
+            Curve::Ellipse { c, m, r: rad } => json!({"i": i, "type": "ellipse", "center": c, "major_end": m, "major_radius": apart(c, m), "minor_radius": r(rad)}),
+            Curve::Spline { ref pts, closed } => json!({"i": i, "type": "spline", "points": pts, "closed": closed}),
         }).collect::<Vec<_>>(),
         "construction": sk.construction,
         "constraints": sk.constraints.iter().enumerate().map(|(i, k)| json!({"index": i, "kind": k.label(), "value": k.value().map(|v| if k.is_angle() { round(v) } else { r(v) })})).collect::<Vec<_>>(),
@@ -180,7 +188,31 @@ fn sketch_edit(c: &mut Call) -> Result<Value, String> {
     c.shape(id)?;
     let (sk, contours) = sketch_of(c.doc.entity_mut(id).unwrap())?;
     let curves = c.a.ints("curves");
-    let new = match c.a.choice("op", &["fillet", "mirror", "offset"]) {
+    let known = |i: usize| if i < sk.points.len() { Ok(i) } else { Err("there's no such point (see sketch_info)".to_string()) };
+    let many = |n: &str| c.a.int(n).unwrap_or(1).max(1);
+    let shift = V2 { x: c.a.len("dx").unwrap_or(0.0), y: c.a.len("dy").unwrap_or(0.0) };
+    let new = match c.a.choice("op", EDITS) {
+        Some("chamfer") => {
+            let d = c.a.len("size").unwrap_or_default();
+            vec![sk.chamfer_point(known(c.a.int("point").unwrap_or_default())?, d, c.a.len("size2").unwrap_or(d))?]
+        }
+        Some("pattern_circular") => {
+            let o = known(c.a.int("center").unwrap_or_default())?;
+            sk.add_pattern(&curves, Some(o), Pattern { id: 0, turn: true, n: [many("count"), 1], step: [V2::ZERO; 2], total: c.a.num("angle").unwrap_or(360.0) })?
+        }
+        Some("pattern_rectangular") => {
+            let step = [V2 { x: shift.x, y: 0.0 }, V2 { x: 0.0, y: shift.y }];
+            sk.add_pattern(&curves, None, Pattern { id: 0, turn: false, n: [many("columns"), many("rows")], step, total: 0.0 })?
+        }
+        Some("move") => {
+            let bb = sk.contours_of(&curves).iter().fold(BBox::EMPTY, |b, c| b.union(&c.bbox()));
+            let s = c.a.num("scale").unwrap_or(1.0);
+            if bb.is_empty() || s <= 0.0 {
+                return Err("pick curves that are there, and a scale above 0".into());
+            }
+            let xf = Xform::about(bb.center(), Xform::scale(s, s).then(&Xform::rotate(c.a.num("angle").unwrap_or(0.0).to_radians()))).then(&Xform::translate(shift));
+            sk.move_picked(&curves, &[], &xf, c.a.flag("copy").unwrap_or(false))?
+        }
         Some("fillet") => vec![sk.fillet_point(c.a.int("point").unwrap_or_default(), c.a.len("radius").unwrap_or_default())?],
         Some("mirror") => sk.mirror(&curves, c.a.int("axis").unwrap_or_default())?,
         _ => sk.offset_curves(&curves, c.a.len("distance").unwrap_or_default())?,

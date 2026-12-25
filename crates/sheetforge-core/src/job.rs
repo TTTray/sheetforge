@@ -48,7 +48,7 @@ pub fn programs(doc: &Document, tp: &Toolpath, lib: &Library, name: &str, dry: b
         let filename = if many { format!("{name}-sheet{}", sheet + 1) } else { name.to_string() };
         let mut gcode = post.run(&PostInput { doc, toolpath: &toolpath, machine, filename: &filename })?;
         if dry {
-            gcode = post::dry_run(&gcode);
+            gcode = post::dry_run(&gcode, &post.comment);
         }
         out.push(Program { sheet, gcode, toolpath });
     }

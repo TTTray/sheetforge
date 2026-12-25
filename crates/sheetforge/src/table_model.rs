@@ -1,5 +1,5 @@
-//! The detailed CrossFire models (PRO and PRO MAX in one, XR in another): loading them, choosing
-//! their parts and lining them up with the job. Made from the SolidCraft designs by the
+//! The detailed table models (CrossFire PRO and PRO MAX in one, XR, and the two Torchmates):
+//! loading them, choosing their parts and lining them up with the job. Made from the SolidCraft designs by the
 //! `machine-model` crate.
 
 use crate::gl3d::{M4, Table};
@@ -8,11 +8,16 @@ use sheetforge_core::library::{Machine, TableModel, TorchModel};
 use sheetforge_core::sim::{V3, v3};
 use std::sync::OnceLock;
 
-const FILES: [&[u8]; 2] = [include_bytes!("../assets/crossfire-pro.bin"), include_bytes!("../assets/crossfire-xr.bin")];
+const FILES: [&[u8]; 4] = [
+    include_bytes!("../assets/crossfire-pro.bin"),
+    include_bytes!("../assets/crossfire-xr.bin"),
+    include_bytes!("../assets/torchmate-4400.bin"),
+    include_bytes!("../assets/torchmate-4800.bin"),
+];
 
 /// A model by its number ([`Table::model`]), unpacked the first time it is needed.
 pub fn model(k: usize) -> &'static Model {
-    static M: [OnceLock<Model>; 2] = [const { OnceLock::new() }; 2];
+    static M: [OnceLock<Model>; FILES.len()] = [const { OnceLock::new() }; FILES.len()];
     M[k].get_or_init(|| Model::from_bytes(FILES[k]).unwrap_or_default())
 }
 
@@ -22,6 +27,8 @@ fn find(t: TableModel) -> (usize, usize) {
         TableModel::CrossFirePro => (0, 0),
         TableModel::CrossFireProMax => (0, 1),
         TableModel::CrossFireXr => (1, 0),
+        TableModel::Torchmate4400 => (2, 0),
+        TableModel::Torchmate4800 => (3, 0),
     }
 }
 
@@ -47,19 +54,19 @@ pub fn place(m: &Machine, tip: V3, moving: bool) -> Option<Placed> {
     let md = model(n);
     let s = md.sizes.get(k)?;
     let f = |v: [f32; 3]| v.map(f64::from);
-    let (pose, travel, duramax) = (f(md.pose), f(s.travel), f(s.tip[0]));
+    let (pose, travel, own) = (f(md.pose), f(s.travel), f(s.tip[0]));
     // The bed is centred in the travel the model has.
     let spare = [(travel[0] - m.bed_w) * 0.5, (travel[1] - m.bed_h) * 0.5];
-    let off = [pose[0] - duramax[0] - spare[0], pose[1] - duramax[1] - spare[1], -s.slat_top as f64];
-    let xr = which == TableModel::CrossFireXr;
+    let off = [pose[0] - own[0] - spare[0], pose[1] - own[1] - spare[1], -s.slat_top as f64];
+    // (Only the PRO's design has a hand torch: elsewhere that is a plain shape in the clamps too.)
+    let pro = n == 0;
     let torch = match m.twin.torch {
-        TorchModel::HyperthermMachine => DURAMAX,
-        TorchModel::HandTorch if !xr => HAND,
         TorchModel::NoTorch => NO_TORCH,
-        // The XR's design has no hand torch, so there it is a plain shape in the clamps too.
-        TorchModel::HandTorch | TorchModel::HyperthermLock | TorchModel::PrimeWeldMachine | TorchModel::Custom => OTHER_TORCH,
+        TorchModel::HandTorch if pro => HAND,
+        t if t == which.torch() => DURAMAX,
+        _ => OTHER_TORCH,
     };
-    let here = if torch == HAND { f(s.tip[1]) } else { duramax };
+    let here = if torch == HAND { f(s.tip[1]) } else { own };
     // How far each axis is from where the model was taken.
     let d = [tip.x - off[0] - here[0], tip.y - off[1] - here[1], tip.z - off[2] - here[2]];
     let groups = md
@@ -82,7 +89,11 @@ pub fn place(m: &Machine, tip: V3, moving: bool) -> Option<Placed> {
             Some(o)
         })
         .collect();
-    let opts = if xr { [m.twin.touchscreen, m.twin.torch_guard] } else { [m.twin.laptop_stand && k == 0, m.twin.cable_tube] };
+    let opts = if pro {
+        [m.twin.laptop_stand && k == 0, m.twin.cable_tube]
+    } else {
+        [m.twin.touchscreen, if which.is_torchmate() { m.twin.plasma_cutter } else { m.twin.torch_guard }]
+    };
     let pan = s.pan.map(f);
     let water = |c: usize, e: f64| v3(pan[c][0] + off[0] + e, pan[c][1] + off[1] + e, -20.0);
     Some(Placed {
@@ -97,20 +108,23 @@ fn shown(t: &Table) -> impl Iterator<Item = &'static machine_model::Instance> {
     model(t.model).parts.iter().filter(|i| i.sizes & t.size != 0 && i.torch & t.torch != 0 && i.opts[0] & t.opts[0] != 0 && i.opts[1] & t.opts[1] != 0 && t.groups[i.group as usize].is_some())
 }
 
-/// Points around the whole machine, to frame it (without the cable tube, which reaches far up).
+/// Points around the whole machine with the torch at either end of its travel, to frame it
+/// (without the cable tube, which reaches far up).
 pub fn outline(m: &Machine) -> Vec<V3> {
     let mut m = m.clone();
     m.twin.cable_tube = false;
-    let Some(p) = place(&m, v3(m.bed_w * 0.5, m.bed_h * 0.5, 20.0), true) else { return vec![] };
     let mut out = vec![];
-    for i in shown(&p.table) {
-        let (Some(g), q) = (p.table.groups[i.group as usize], &model(p.table.model).meshes[i.mesh as usize]) else { continue };
-        let hi = [0, 1, 2].map(|a| q.lo[a] + q.step * q.pos.iter().map(|c| c[a]).max().unwrap_or(0) as f32);
-        for k in 0..8 {
-            let l = [0, 1, 2].map(|a| if k >> a & 1 == 0 { q.lo[a] } else { hi[a] });
-            let w = i.xf.map(|r| r[0] * l[0] + r[1] * l[1] + r[2] * l[2] + r[3]);
-            let [x, y, z] = [0, 1, 2].map(|a| (g[a] * w[0] + g[4 + a] * w[1] + g[8 + a] * w[2] + g[12 + a]) as f64);
-            out.push(v3(x, y, z));
+    for tip in [v3(0.0, 0.0, 20.0), v3(m.bed_w, m.bed_h, 20.0)] {
+        let Some(p) = place(&m, tip, true) else { return vec![] };
+        for i in shown(&p.table) {
+            let (Some(g), q) = (p.table.groups[i.group as usize], &model(p.table.model).meshes[i.mesh as usize]) else { continue };
+            let hi = [0, 1, 2].map(|a| q.lo[a] + q.step * q.pos.iter().map(|c| c[a]).max().unwrap_or(0) as f32);
+            for k in 0..8 {
+                let l = [0, 1, 2].map(|a| if k >> a & 1 == 0 { q.lo[a] } else { hi[a] });
+                let w = i.xf.map(|r| r[0] * l[0] + r[1] * l[1] + r[2] * l[2] + r[3]);
+                let [x, y, z] = [0, 1, 2].map(|a| (g[a] * w[0] + g[4 + a] * w[1] + g[8 + a] * w[2] + g[12 + a]) as f64);
+                out.push(v3(x, y, z));
+            }
         }
     }
     out
@@ -148,12 +162,12 @@ mod tests {
 
     #[test]
     fn the_torch_tip_is_where_the_program_says() {
-        for (name, torches) in [("PRO 4x3", 2), ("PRO MAX 4x4", 2), ("XR", 1)] {
+        for (name, torches) in [("PRO 4x3", 2), ("PRO MAX 4x4", 2), ("XR", 1), ("Torchmate 4400", 1), ("Torchmate 4800", 1)] {
             let mut m = machine(name);
             assert!(fits(&m).is_some(), "{name} has a detailed model");
             // (The XR's guard comes down next to the tip.)
             m.twin.torch_guard = false;
-            for torch in [TorchModel::HyperthermMachine, TorchModel::HandTorch].into_iter().take(torches) {
+            for torch in [fits(&m).unwrap().torch(), TorchModel::HandTorch].into_iter().take(torches) {
                 m.twin.torch = torch;
                 for tip in [v3(0.0, 0.0, 4.5), v3(m.bed_w, m.bed_h, 30.0), v3(333.0, 222.0, 6.0)] {
                     // The lowest point of everything that rides on the Z axis is the tip.
@@ -202,12 +216,28 @@ mod tests {
         // There is no hand torch in the XR's model: a plain one goes in its clamps.
         m.twin.torch = TorchModel::HandTorch;
         assert_eq!(place(&m, v3(0.0, 0.0, 5.0), true).unwrap().table.torch, OTHER_TORCH);
+
+        for name in ["Torchmate 4400", "Torchmate 4800"] {
+            let mut m = machine(name);
+            let full = count(&m);
+            m.twin.plasma_cutter = false;
+            let table = count(&m);
+            m.twin.touchscreen = false;
+            let plain = count(&m);
+            m.twin.torch = TorchModel::NoTorch;
+            let bare = count(&m);
+            assert!(table < full && plain < table && bare < plain, "{name}: {full} {table} {plain} {bare}");
+            // Its own torch is Lincoln's: a Duramax goes in its clamps as a plain shape.
+            m.twin.torch = TorchModel::HyperthermMachine;
+            assert_eq!(place(&m, v3(0.0, 0.0, 5.0), true).unwrap().table.torch, OTHER_TORCH);
+            assert_eq!(count(&m), bare);
+        }
     }
 
     #[test]
     fn other_tables_keep_the_simple_shapes() {
         for m in builtin_machines() {
-            let has = m.name.contains("CrossFire PRO") || m.name.contains("XR");
+            let has = ["CrossFire PRO", "XR", "Torchmate"].iter().any(|n| m.name.contains(n));
             assert_eq!(fits(&m).is_some(), has, "{}", m.name);
         }
         // An XR under another name is still one; another make of the same size is not.
@@ -216,11 +246,17 @@ mod tests {
         assert_eq!(fits(&m), Some(TableModel::CrossFireXr));
         m.post = "LinuxCNC QtPlasmaC".into();
         assert_eq!(fits(&m), None);
+        // The same for the Torchmates.
+        for (name, model) in [("Torchmate 4400", TableModel::Torchmate4400), ("Torchmate 4800", TableModel::Torchmate4800)] {
+            let mut m = machine(name);
+            m.name = "Shop table".into();
+            assert_eq!(fits(&m), Some(model));
+        }
     }
 
     #[test]
     fn turning_parts_stay_on_their_line() {
-        for (name, want) in [("PRO 4x3", 5), ("XR", 7)] {
+        for (name, want) in [("PRO 4x3", 5), ("XR", 7), ("Torchmate 4400", 6), ("Torchmate 4800", 6)] {
             let m = machine(name);
             let a = place(&m, v3(100.0, 100.0, 5.0), true).unwrap();
             let b = place(&m, v3(103.0, 105.0, 6.0), true).unwrap();
@@ -243,40 +279,66 @@ mod tests {
         }
     }
 
-    /// The XR's cable chains stay in one piece, end to end, wherever the torch is.
+    /// The cable chains stay in one piece, end to end, wherever the torch is.
     #[test]
     fn cable_chains_stay_together() {
-        let m = machine("XR");
-        for tip in [v3(0.0, 0.0, 5.0), v3(m.bed_w, 0.0, 5.0), v3(610.0, 1300.0, 5.0), v3(0.0, m.bed_h, 5.0), v3(m.bed_w, m.bed_h, 5.0)] {
-            let p = place(&m, tip, true).unwrap();
-            let md = model(p.table.model);
-            // The middle of every link, by which axis its chain follows.
-            for driver in [0u8, 1] {
-                let mut links: Vec<(f32, [f64; 3])> = vec![];
-                for (k, g) in md.groups.iter().enumerate() {
-                    let Some(r) = g.roll.filter(|r| r.driver == driver) else { continue };
-                    let i = md.parts.iter().find(|i| i.group as usize == k).unwrap();
-                    let (q, t) = (&md.meshes[i.mesh as usize], p.table.groups[k].unwrap());
-                    let mid = [0, 1, 2].map(|a| q.lo[a] + q.step * 0.5 * q.pos.iter().map(|c| c[a]).max().unwrap() as f32);
-                    let w = i.xf.map(|r| r[0] * mid[0] + r[1] * mid[1] + r[2] * mid[2] + r[3]);
-                    links.push((r.lands, [0, 1, 2].map(|a| (t[a] * w[0] + t[4 + a] * w[1] + t[8 + a] * w[2] + t[12 + a]) as f64)));
-                }
-                links.sort_by(|a, b| a.0.total_cmp(&b.0));
-                assert!(links.len() > 15, "{} links on axis {driver}", links.len());
-                for w in links.windows(2) {
-                    let d = (0..3).map(|a| (w[0].1[a] - w[1].1[a]).powi(2)).sum::<f64>().sqrt();
-                    assert!((40.0..52.0).contains(&d), "torch at {tip:?}, axis {driver}: links {d:.1} mm apart");
+        for (name, pitch) in [("XR", 40.0..52.0), ("Torchmate 4400", 28.0..30.5), ("Torchmate 4800", 28.0..30.5)] {
+            let m = machine(name);
+            for tip in [v3(0.0, 0.0, 5.0), v3(m.bed_w, 0.0, 5.0), v3(610.0, 1300.0, 5.0), v3(0.0, m.bed_h, 5.0), v3(m.bed_w, m.bed_h, 5.0)] {
+                let p = place(&m, tip, true).unwrap();
+                let md = model(p.table.model);
+                // The middle of every link, by which axis its chain follows.
+                for driver in [0u8, 1] {
+                    let mut links: Vec<(f32, [f64; 3])> = vec![];
+                    for (k, g) in md.groups.iter().enumerate() {
+                        let Some(r) = g.roll.filter(|r| r.driver == driver) else { continue };
+                        let i = md.parts.iter().find(|i| i.group as usize == k).unwrap();
+                        let (q, t) = (&md.meshes[i.mesh as usize], p.table.groups[k].unwrap());
+                        let mid = [0, 1, 2].map(|a| q.lo[a] + q.step * 0.5 * q.pos.iter().map(|c| c[a]).max().unwrap() as f32);
+                        let w = i.xf.map(|r| r[0] * mid[0] + r[1] * mid[1] + r[2] * mid[2] + r[3]);
+                        links.push((r.lands, [0, 1, 2].map(|a| (t[a] * w[0] + t[4 + a] * w[1] + t[8 + a] * w[2] + t[12 + a]) as f64)));
+                    }
+                    links.sort_by(|a, b| a.0.total_cmp(&b.0));
+                    assert!(links.len() > 15, "{} links on axis {driver}", links.len());
+                    for w in links.windows(2) {
+                        let d = (0..3).map(|a| (w[0].1[a] - w[1].1[a]).powi(2)).sum::<f64>().sqrt();
+                        assert!(pitch.contains(&d), "{name}, torch at {tip:?}, axis {driver}: links {d:.1} mm apart");
+                    }
                 }
             }
         }
     }
 
-    /// Both models against the sizes Langmuir gives, inches.
+    /// The Torchmate's bellows reach from the gantry's ends to the carriage, wherever it is.
+    #[test]
+    fn bellows_follow_the_carriage() {
+        for name in ["Torchmate 4400", "Torchmate 4800"] {
+            let m = machine(name);
+            let mut ends = vec![];
+            for x in [0.0, 400.0, m.bed_w] {
+                let tip = v3(x, 500.0, 5.0);
+                let folds = corners(&m, tip, |g| g.stretch.is_some());
+                let carriage = corners(&m, tip, |g| g.moves == [true, true, false] && g.spin.is_none());
+                let (lo, hi) = span(&carriage, 0);
+                let left = span(&folds.iter().filter(|p| p[0] < (lo + hi) / 2.0).copied().collect::<Vec<_>>(), 0);
+                let right = span(&folds.iter().filter(|p| p[0] > (lo + hi) / 2.0).copied().collect::<Vec<_>>(), 0);
+                // They end just behind the edges of the carriage, and never shrink to nothing.
+                assert!(left.1 > lo - 2.0 && right.0 < hi + 2.0 && right.0 - left.1 > 60.0, "{name} at {x}: {left:?} {lo}..{hi} {right:?}");
+                assert!(left.1 - left.0 > 40.0 && right.1 - right.0 > 40.0, "{name} at {x}: {left:?} {right:?}");
+                ends.push((left.0, right.1));
+            }
+            assert!(ends.iter().all(|e| (e.0 - ends[0].0).abs() < 0.1 && (e.1 - ends[0].1).abs() < 0.1), "{name}: {ends:?}");
+        }
+    }
+
+    /// The models against the sizes Langmuir and Lincoln give, inches.
     #[test]
     fn models_have_the_published_sizes() {
         const IN: f64 = 25.4;
-        for (name, table_top) in [("PRO 4x3", 30.75), ("XR", 36.0)] {
-            let m = machine(name);
+        for (name, table_top, size) in [("PRO 4x3", 30.75, None), ("XR", 36.0, None), ("Torchmate 4400", 36.6, Some([74.0, 67.0])), ("Torchmate 4800", 36.6, Some([74.0, 114.0]))] {
+            let mut m = machine(name);
+            // (Lincoln measures without the screen on its arm.)
+            m.twin.touchscreen = size.is_none();
             let p = place(&m, v3(100.0, 100.0, 5.0), true).unwrap();
             assert!((-p.floor / IN - table_top).abs() < 0.3, "{name}: slats {:.2} in off the floor", -p.floor / IN);
             // The torch reaches every corner of the cutting area with the slats under it.
@@ -284,6 +346,9 @@ mod tests {
             for (a, bed) in [m.bed_w, m.bed_h].into_iter().enumerate() {
                 let (lo, hi) = span(&still, a);
                 assert!(lo < 0.0 && hi > bed, "{name}: {lo:.0} to {hi:.0} around {bed:.0}");
+                if let Some(s) = size {
+                    assert!(((hi - lo) / IN - s[a]).abs() < 0.3, "{name}: {:.2} in, published {}", (hi - lo) / IN, s[a]);
+                }
             }
         }
     }

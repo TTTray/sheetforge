@@ -307,6 +307,10 @@ pub struct Operation {
     /// Arcs tighter than this radius are locked as a whole (mm).
     #[serde(default = "default_lock_radius")]
     pub corner_lock_radius: f64,
+    /// Pause the program before this operation for the operator to do this (a tuning test on a
+    /// table whose controller keeps the pierce delay and heights). Empty = carry straight on.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub stop_first: String,
 }
 
 fn default_lock_angle() -> f64 {
@@ -357,6 +361,7 @@ impl Default for Operation {
             corner_lock_angle: default_lock_angle(),
             corner_lock_dist: default_lock_dist(),
             corner_lock_radius: default_lock_radius(),
+            stop_first: String::new(),
         }
     }
 }
@@ -981,7 +986,8 @@ fn self_crosses(poly: &[V2]) -> bool {
 
 fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, tp: &mut Toolpath) {
     let mut items: Vec<Item> = vec![];
-    let mut opens: Vec<(Id, Contour)> = vec![];
+    // Open paths, and whether the user chose which end each starts from.
+    let mut opens: Vec<(Id, Contour, bool)> = vec![];
     for e in &doc.entities {
         // All-layers operations skip reference layers (bend lines, notes…); naming a layer
         // explicitly cuts it anyway.
@@ -999,10 +1005,16 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
                 c.verts.pop();
                 c.closed = true;
             }
+            let hint = e.start_hints.iter().map(|h| (*h, c.distance(*h))).filter(|(_, d)| *d < 6.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0);
             // Closed shapes cut on the line still go through the inside/outside tree, so holes
             // are cut before the part around them falls free; only the kerf offset is zero.
             if !c.closed {
-                opens.push((e.id, c));
+                if let Some(h) = hint
+                    && c.end().dist(h) < c.start().dist(h)
+                {
+                    c.reverse();
+                }
+                opens.push((e.id, c, hint.is_some()));
                 continue;
             }
             let poly = c.flatten(0.05);
@@ -1018,7 +1030,6 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
             if self_crosses(&poly) {
                 tp.warn(format!("A shape near {} crosses itself: only part of it may be cut correctly. Redraw it or use Modify ▸ Combine ▸ Weld overlaps to clean it up", at_text(doc.units, bbox.center())), vec![e.id]);
             }
-            let hint = e.start_hints.iter().map(|h| (*h, c.distance(*h))).filter(|(_, d)| *d < 6.0).min_by(|a, b| a.1.total_cmp(&b.1)).map(|x| x.0);
             items.push(Item { at: 0, entity: e.id, contour: c, poly, bbox, area, parent: None, depth: 0, children: vec![], hint, lead: e.lead_in });
         }
     }
@@ -1133,16 +1144,17 @@ fn generate_op_cuts(doc: &Document, oi: usize, op: &Operation, cursor: &mut V2, 
             .iter()
             .enumerate()
             .map(|(k, &i)| {
-                let c = &opens[i].1;
-                let d = if c.closed { c.distance(*cursor) } else { c.start().dist(*cursor).min(c.end().dist(*cursor)) };
+                let (_, c, fixed) = &opens[i];
+                let to_start = c.start().dist(*cursor);
+                let d = if *fixed { to_start } else { to_start.min(c.end().dist(*cursor)) };
                 (k, d)
             })
             .min_by(|a, b| a.1.total_cmp(&b.1))
             .unwrap();
         let i = open_left.swap_remove(k);
-        let (id, c) = &opens[i];
+        let (id, c, fixed) = &opens[i];
         let mut c = c.clone();
-        if !c.closed && c.end().dist(*cursor) < c.start().dist(*cursor) {
+        if !fixed && c.end().dist(*cursor) < c.start().dist(*cursor) {
             c.reverse();
         }
         if let Some(cut) = ctx.open_cut(*id, c, cursor) {
@@ -2040,6 +2052,25 @@ mod tests {
         assert!((bb.w() - (100.0 + k)).abs() < 1e-6);
         // Pierce is outside the part.
         assert!(!Contour::rect(v2(0.0, 0.0), v2(100.0, 100.0)).contains(outer.pierce));
+    }
+
+    #[test]
+    fn open_lines_start_at_the_end_you_pick() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        for x in [20.0, 40.0, 60.0] {
+            d.add_entity(l, vec![Contour::polyline(&[v2(x, 10.0), v2(x, 90.0)], false)], None);
+        }
+        d.operations.push(Operation { side: CutSide::OnLine, ..Default::default() });
+        // Left alone, every other line runs back down: the shortest way.
+        let ends = |d: &Document| generate(d).cuts.iter().map(|c| (c.pierce.y, c.end().y)).collect::<Vec<_>>();
+        assert_eq!(ends(&d), [(10.0, 90.0), (90.0, 10.0), (10.0, 90.0)]);
+        // A start point holds, whichever way the line was drawn.
+        for e in &mut d.entities {
+            let x = e.bbox().min.x;
+            e.start_hints.push(v2(x, 88.0));
+        }
+        assert_eq!(ends(&d), [(90.0, 10.0); 3]);
     }
 
     #[test]

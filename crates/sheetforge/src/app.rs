@@ -27,6 +27,12 @@ pub struct ToolOpts {
     pub rect_by: RectBy,
     pub circle_by: CircleBy,
     pub arc_by: ArcBy,
+    pub line_by: crate::canvas::LineBy,
+    pub slot_by: crate::canvas::SlotBy,
+    pub poly_by: crate::canvas::PolyBy,
+    pub x_by: crate::canvas::XBy,
+    /// Corners of a rounded rectangle (mm).
+    pub round_r: f64,
     /// Exact size overrides (mm). 0 = follow the cursor.
     pub exact_a: f64,
     pub exact_b: f64,
@@ -44,6 +50,11 @@ impl Default for ToolOpts {
             rect_by: Default::default(),
             circle_by: Default::default(),
             arc_by: Default::default(),
+            line_by: Default::default(),
+            slot_by: Default::default(),
+            poly_by: Default::default(),
+            x_by: Default::default(),
+            round_r: 0.25 * 25.4,
             exact_a: 0.0,
             exact_b: 0.0,
             text: TextSpec::default(),
@@ -165,6 +176,8 @@ pub struct App {
     pub input_waiter: Option<(std::sync::mpsc::Sender<Result<serde_json::Value, String>>, u32)>,
     pub recent: Vec<String>,
     pub node: crate::sketch_ui::NodeState,
+    pub sk: crate::sketch_screen::SkView,
+    pub tm: crate::node_torchmate::TmView,
     /// Node editing of plain shapes (Modify tab).
     pub nodes: crate::node_edit::NodeEdit,
     /// The tab to go back to when the open sketch is finished.
@@ -222,6 +235,9 @@ struct Settings {
     inbox: Option<String>,
     #[serde(default)]
     inbox_off: bool,
+    /// Test cuts in progress: they're read long after they're set up.
+    #[serde(default)]
+    tuning: Option<sheetforge_core::tune::Tuning>,
 }
 
 /// Files dropped here (by the SolidCraft plugin, the Fusion add-in, a script or a shared folder)
@@ -247,7 +263,10 @@ impl App {
         });
         let lib = if crate::files::WEB {
             // No files in a browser: the library lives in its storage.
-            cc.storage.and_then(|s| eframe::get_value::<Library>(s, "library")).filter(|l| !l.machines.is_empty()).unwrap_or_else(Library::builtin)
+            cc.storage.and_then(|s| eframe::get_value::<Library>(s, "library")).filter(|l| !l.machines.is_empty()).map_or_else(Library::builtin, |mut l| {
+                l.catch_up();
+                l
+            })
         } else {
             Library::load(&config_dir())
         };
@@ -316,6 +335,8 @@ impl App {
             input_queue: Default::default(),
             input_waiter: None,
             recent: vec![],
+            sk: Default::default(),
+            tm: Default::default(),
             node: Default::default(),
             nodes: Default::default(),
             sketch_from: Ribbon::Draw,
@@ -376,6 +397,7 @@ impl App {
             if let Some(t) = st.sheet_thickness.filter(|t| t.is_finite() && *t > 0.0 && *t < 500.0) {
                 app.doc.sheet.thickness = t;
             }
+            app.dialogs.tune.now = st.tuning;
             app.inbox = if st.inbox_off { None } else { Some(st.inbox.map(PathBuf::from).unwrap_or_else(default_inbox)) };
             app.saved_doc = app.doc.clone();
         }
@@ -437,6 +459,16 @@ impl App {
     /// another one, so it's only for looking: programs are written with `Setup::of`, which won't.
     pub fn machine(&self) -> Machine {
         self.lib.machine_of(&self.doc).ok().or(self.lib.machines.first()).cloned().unwrap_or_else(|| library::builtin_machines().remove(0))
+    }
+
+    /// The post-processor of the job's machine.
+    pub fn post(&self) -> Option<&sheetforge_core::post::Post> {
+        self.lib.machine_of(&self.doc).and_then(|m| self.lib.post_of(m)).ok()
+    }
+
+    /// "Save .nc", with the ending this table's programs have.
+    pub fn save_label(&self) -> String {
+        format!("Save .{}", self.post().map_or("nc", |p| &p.extension))
     }
 
     pub fn status(&mut self, s: String) {
@@ -752,11 +784,11 @@ impl App {
 
     pub fn open_dialog(&mut self) {
         let filters: crate::files::Filters = &[
-            ("All supported", &["sfg", "dxf", "svg", "png", "jpg", "jpeg", "bmp", "webp", "gif", "nc", "tap", "gcode", "ngc"]),
+            ("All supported", &["sfg", "dxf", "svg", "png", "jpg", "jpeg", "bmp", "webp", "gif", "nc", "tap", "gcode", "ngc", "gm"]),
             ("SheetForge project", &["sfg"]),
             ("Drawings", &["dxf", "svg"]),
             ("Images (trace)", crate::files::IMAGES),
-            ("G-code (preview)", &["nc", "tap", "gcode", "ngc"]),
+            ("G-code (preview)", &["nc", "tap", "gcode", "ngc", "gm"]),
         ];
         self.pick_file(crate::files::Pick::Open, filters);
     }
@@ -797,7 +829,7 @@ impl App {
                 self.dialogs.open_trace(p);
                 return self.dialogs.trace.is_some();
             }
-            "nc" | "tap" | "gcode" | "ngc" | "txt" => match sheetforge_core::util::read_text(p) {
+            "nc" | "tap" | "gcode" | "ngc" | "gm" | "txt" => match sheetforge_core::util::read_text(p) {
                 Ok(s) => {
                     let g = import::parse_gcode(&s);
                     self.status(format!("G-code preview: {} moves, {} pierces from {}", g.paths.len(), g.pierces.len(), p.display()));
@@ -1047,11 +1079,12 @@ impl App {
     }
 
     fn save_dry_run_now(&mut self) {
-        match self.programs(true) {
-            Ok(progs) => {
+        let ext = Setup::of(&self.doc, &self.lib).map(|s| s.post.extension.clone());
+        match ext.and_then(|e| Ok((e, self.programs(true)?))) {
+            Ok((ext, progs)) => {
                 let stem = self.gcode_stem();
-                if let Some(path) = crate::files::save_path(None, &[("G-code", &["nc", "tap"])], &format!("{stem}-DRYRUN.nc")) {
-                    self.write_programs(&path, &progs, "nc");
+                if let Some(path) = crate::files::save_path(None, &[("G-code", &[ext.as_str(), "nc", "tap"])], &format!("{stem}-DRYRUN.{ext}")) {
+                    self.write_programs(&path, &progs, &ext);
                 }
             }
             Err(e) => self.error(e),
@@ -1086,22 +1119,12 @@ impl App {
             Ok(((post_name, ext), progs)) => {
                 let stem = self.gcode_stem();
                 let title = if progs.len() > 1 { format!("Save G-code for {post_name} ({} sheets, one file each)", progs.len()) } else { format!("Save G-code for {post_name}") };
-                if let Some(path) = crate::files::save_path(Some(&title), &[("G-code", &[ext.as_str(), "nc", "tap", "ngc", "gcode"])], &format!("{stem}.{ext}")) {
-                    // Never write G-code over a project or drawing: keep a G-code extension.
-                    let ok = path.extension().map(|e| e.to_string_lossy().to_lowercase()).is_some_and(|e| ["nc", "tap", "ngc", "gcode", "cnc", "txt", ext.to_lowercase().as_str()].contains(&e.as_str()));
-                    let path = if ok {
-                        path
-                    } else {
-                        let mut s = path.into_os_string();
-                        s.push(format!(".{ext}"));
-                        PathBuf::from(s)
-                    };
-                    if self.write_programs(&path, &progs, &ext)
-                        && let Some(op) = self.doc.main_cut_op()
-                    {
-                        let msg = format!("{} · set the cutter to {:.0} A and test on scrap first", self.status_msg.0, op.tool.amps);
-                        self.status(msg);
-                    }
+                if let Some(path) = gcode_path(&title, &stem, &ext)
+                    && self.write_programs(&path, &progs, &ext)
+                    && let Some(op) = self.doc.main_cut_op()
+                {
+                    let msg = format!("{} · set the cutter to {:.0} A and test on scrap first", self.status_msg.0, op.tool.amps);
+                    self.status(msg);
                 }
             }
             Err(e) => self.error(e),
@@ -1319,7 +1342,7 @@ impl App {
                 continue;
             }
             let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
-            if !matches!(ext.as_str(), "dxf" | "svg" | "sfg" | "nc" | "tap" | "png" | "jpg" | "jpeg") {
+            if !matches!(ext.as_str(), "dxf" | "svg" | "sfg" | "nc" | "tap" | "gm" | "png" | "jpg" | "jpeg") {
                 continue;
             }
             let size = e.metadata().map(|m| m.len()).unwrap_or(0);
@@ -1533,6 +1556,27 @@ impl App {
                 self.set_tool(Tool::Trim);
                 return;
             }
+            for (k, f) in [(Key::M, crate::sketch_screen::FormKind::Move), (Key::G, crate::sketch_screen::FormKind::Move)] {
+                if pressed(k) {
+                    self.open_form(f);
+                    return;
+                }
+            }
+            if pressed(Key::P) {
+                self.set_mode(crate::sketch_ui::SkMode::Project);
+                return;
+            }
+            if pressed(Key::I) {
+                self.set_tool(Tool::Measure);
+                return;
+            }
+            // Shapes start the way they were last drawn.
+            for (k, t) in [(Key::L, Tool::Line), (Key::R, Tool::Rect), (Key::C, Tool::Circle)] {
+                if pressed(k) {
+                    self.start_draw(t);
+                    return;
+                }
+            }
             if !self.node.sel.is_empty() {
                 for (k, what) in [(Key::H, "horizontal"), (Key::V, "vertical"), (Key::E, "equal"), (Key::T, "tangent")] {
                     if pressed(k) {
@@ -1541,6 +1585,9 @@ impl App {
                     }
                 }
             }
+        }
+        if self.node_mode() && self.node_keys(ctx) {
+            return;
         }
         let tools = [
             (Key::V, Tool::Select),
@@ -1606,7 +1653,7 @@ impl App {
         } else if self.ribbon == Ribbon::Modify && !matches!(t, Tool::Select | Tool::Pan | Tool::Points | Tool::Trim | Tool::Measure | Tool::StartPoint) {
             // Drawing something new: the Draw tab has those tools.
             self.ribbon = Ribbon::Draw;
-        } else if self.ribbon == Ribbon::Sketch && self.sketch_edit.is_none() && t.sketches() {
+        } else if self.ribbon == Ribbon::Sketch && self.sketch_edit.is_none() && (t.sketches() || t == Tool::Text) {
             self.start_sketch();
         }
         if self.sketch_edit.is_none() || t != Tool::Select {
@@ -1614,6 +1661,9 @@ impl App {
         }
         self.node.mode = None;
         self.node.mirror = None;
+        self.node.form = None;
+        self.node.new_dim = None;
+        self.node.clicks.clear();
         self.node.box_from = None;
         if t != Tool::Points {
             self.nodes.sel.clear();
@@ -1699,16 +1749,18 @@ impl App {
             (Ribbon::Cam, "Cut (CAM)", "4", "How it gets cut: toolpath and metal preview, hole preview, start points, nesting, the design check, machine, posts, cut chart and kerf wizard. Then Save .nc for the table."),
             (Ribbon::Simulate, "Simulate", "5", "Watch a 3D model of your table run the real G-code: probing, pierces, cut heights, THC, with a timeline and run time."),
         ];
-        let w = if self.narrow(ui.ctx()) { 76.0 } else { 96.0 };
         for (r, name, key, tip) in tabs {
             let sel = self.ribbon == r;
-            let txt = RichText::new(name).size(13.0).strong().color(if sel { egui::Color32::WHITE } else { theme::TEXT });
-            let btn = egui::Button::new(txt)
-                .min_size(egui::vec2(w, 26.0))
-                .corner_radius(5.0)
-                .fill(if sel { theme::ACCENT_DIM } else { theme::PANEL_HI })
-                .stroke(egui::Stroke::new(1.0, if sel { theme::ACCENT } else { theme::BORDER }));
-            if ui.add(btn).on_hover_text(format!("{tip}\n\nShortcut: Alt+{key}")).clicked() {
+            let g = ui.painter().layout_no_wrap(name.to_string(), egui::FontId::proportional(13.0), theme::TEXT);
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(g.size().x + 24.0, 25.0), egui::Sense::click());
+            if sel {
+                ui.painter().rect_filled(rect.shrink2(egui::vec2(1.0, 1.0)), 4.0, tab_color(r));
+            } else if resp.hovered() {
+                ui.painter().rect_filled(rect.shrink2(egui::vec2(1.0, 1.0)), 4.0, theme::HOVER_BG);
+            }
+            ui.painter().galley(rect.center() - g.size() / 2.0, g, theme::TEXT);
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, name));
+            if resp.on_hover_text(format!("{tip}\n\nShortcut: Alt+{key}")).clicked() {
                 self.set_ribbon(r);
             }
         }
@@ -1717,10 +1769,10 @@ impl App {
     fn panel_toggles(&mut self, ui: &mut egui::Ui, left: bool) {
         if left {
             if self.ribbon != Ribbon::Simulate {
-                ui.toggle_value(&mut self.show_left, RichText::new("◀ Objects").small()).on_hover_text("Show or hide the left panel: layers, shapes, operations and parts");
+                ui.toggle_value(&mut self.show_left, RichText::new(if self.ribbon == Ribbon::Sketch { "◀ Browser" } else { "◀ Objects" }).small()).on_hover_text("Show or hide the left panel: layers, shapes, operations and parts");
             }
         } else {
-            ui.toggle_value(&mut self.show_right, RichText::new("Properties ▶").small())
+            ui.toggle_value(&mut self.show_right, RichText::new(if self.ribbon == Ribbon::Sketch { "Sketch card ▶" } else { "Properties ▶" }).small())
                 .on_hover_text("Show or hide the right panel: sheet & machine, the selection's size and settings, the operation editor");
         }
     }
@@ -1748,52 +1800,41 @@ impl App {
                         self.panel_toggles(ui, false);
                         self.panel_toggles(ui, true);
                     }
-                    ui.add(egui::Label::new(RichText::new(self.title()).color(theme::TEXT_DIM).small()).truncate());
                 });
             });
         }
-        ui.add_space(2.0);
+        let y = ui.cursor().top() + 1.0;
+        ui.painter().hline(ui.max_rect().x_range(), y, egui::Stroke::new(1.5, tab_color(self.ribbon)));
+        ui.add_space(4.0);
         // The tool row swipes sideways when it doesn't fit (phones, small windows).
         egui::ScrollArea::horizontal().id_salt("ribbon_tools").show(ui, |ui| {
-        ui.horizontal(|ui| {
+        ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
-            let group_sep = |ui: &mut egui::Ui| {
-                ui.add_space(4.0);
+            use crate::sc_ui::group;
+            if self.narrow(ui.ctx()) {
+                // (On a wide window they're in the bar at the top.)
+                if icons::big_button(ui, Icon::Open, "Open", false, "Open project or file (Ctrl+O)").clicked() {
+                    self.open_dialog();
+                }
+                if icons::big_button(ui, Icon::Import, "Import", false, "Import DXF / SVG / image (Ctrl+I) — or drag files onto the window").clicked() {
+                    self.import_dialog();
+                }
+                if icons::big_button(ui, Icon::Save, "Save", false, "Save project (Ctrl+S)").clicked() {
+                    self.save(false);
+                }
                 ui.separator();
-                ui.add_space(4.0);
-            };
-            if icons::big_button(ui, Icon::Open, "Open", false, "Open project or file (Ctrl+O)").clicked() {
-                self.open_dialog();
             }
-            if icons::big_button(ui, Icon::Import, "Import", false, "Import DXF / SVG / image (Ctrl+I) — or drag files onto the window").clicked() {
-                self.import_dialog();
-            }
-            if icons::big_button(ui, Icon::Save, "Save", false, "Save project (Ctrl+S)").clicked() {
-                self.save(false);
-            }
-            if !self.narrow(ui.ctx()) && !self.touch_bar_shown(ui.ctx()) {
-                // The touch bar along the bottom has these.
-                let (nu, nr) = (self.undo.len(), self.redo.len());
-                if ui.add_enabled_ui(nu > 0, |ui| icons::big_button(ui, Icon::Undo, "Undo", false, &format!("Undo (Ctrl+Z) · {nu} step(s) back"))).inner.clicked() {
-                    self.do_undo();
-                }
-                if ui.add_enabled_ui(nr > 0, |ui| icons::big_button(ui, Icon::Redo, "Redo", false, "Redo (Ctrl+Y)")).inner.clicked() {
-                    self.do_redo();
-                }
-            }
-            group_sep(ui);
             if self.ribbon == Ribbon::Simulate {
                 self.twin_ribbon(ui);
                 return;
             }
             match self.ribbon {
                 Ribbon::Draw => {
-                    let tools = [
-                        (Tool::Select, Icon::Select, "Select", "Select & move (V)"),
-                        (Tool::Pan, Icon::Pan, "Pan", "Pan view (H, or middle/right drag)"),
+                    let select: &[(Tool, Icon, &str, &str)] = &[(Tool::Select, Icon::Select, "Select", "Select & move (V)"), (Tool::Pan, Icon::Pan, "Pan", "Pan view (H, or middle/right drag)")];
+                    let draw: &[(Tool, Icon, &str, &str)] = &[
                         (Tool::Line, Icon::Line, "Line", "Line (L)"),
                         (Tool::Polyline, Icon::Polyline, "Polyline", "Polyline (P)"),
-                        (Tool::Rect, Icon::Rect, "Rect", "Rectangle (R)"),
+                        (Tool::Rect, Icon::Rect, "Rectangle", "Rectangle (R)"),
                         (Tool::Circle, Icon::Circle, "Circle", "Circle (C)"),
                         (Tool::Arc, Icon::Arc, "Arc", "Arc through 3 points, round a centre, or tangent to a line's end (A)"),
                         (Tool::Spline, Icon::Spline, "Spline", "A smooth curve through the points you click"),
@@ -1802,26 +1843,31 @@ impl App {
                         (Tool::Slot, Icon::Slot, "Slot", "Slot (K)"),
                         (Tool::Ellipse, Icon::Ellipse, "Ellipse", "Ellipse (E)"),
                         (Tool::Text, Icon::Text, "Text", "Text from any system font (T)"),
-                        (Tool::Trim, Icon::Scissors, "Trim", "Trim lines/arcs back to where they cross (X)"),
-                        (Tool::Measure, Icon::Measure, "Measure", "Measure distance (M)"),
                     ];
-                    for (t, i, l, tip) in tools {
-                        if icons::big_button(ui, i, l, self.tool == t, tip).clicked() {
-                            self.set_tool(t);
-                        }
-                        if t == Tool::Pan || t == Tool::Ellipse {
-                            group_sep(ui);
-                        }
+                    let edit: &[(Tool, Icon, &str, &str)] = &[(Tool::Trim, Icon::Scissors, "Trim", "Trim lines/arcs back to where they cross (X)"), (Tool::Measure, Icon::Measure, "Measure", "Measure distance (M)")];
+                    for (name, tools) in [("Select", select), ("Draw", draw), ("Edit", edit)] {
+                        group(ui, name, false, |ui| {
+                            for &(t, i, l, tip) in tools {
+                                if icons::big_button(ui, i, l, self.tool == t, tip).clicked() {
+                                    self.set_tool(t);
+                                }
+                            }
+                        });
                     }
-                    group_sep(ui);
-                    if icons::big_button(ui, Icon::Image, "Trace", false, "Trace an image into cut paths").clicked() {
-                        self.pick_file(crate::files::Pick::Trace, &[("Images", crate::files::IMAGES)]);
-                    }
-                    self.make_menu(ui);
+                    group(ui, "Make", false, |ui| {
+                        if icons::big_button(ui, Icon::Import, "Import", false, "Import DXF / SVG / image (Ctrl+I) — or drag files onto the window").clicked() {
+                            self.import_dialog();
+                        }
+                        if icons::big_button(ui, Icon::Image, "Trace", false, "Trace an image into cut paths").clicked() {
+                            self.pick_file(crate::files::Pick::Trace, &[("Images", crate::files::IMAGES)]);
+                        }
+                        self.make_menu(ui);
+                    });
                 }
                 Ribbon::Sketch => self.sketch_ribbon(ui),
                 Ribbon::Modify => self.modify_ribbon(ui),
                 Ribbon::Cam => {
+                    group(ui, "Job", false, |ui| {
                     // In the order a job goes: settings, nest, check, watch it, save the file.
                     if icons::big_button(ui, Icon::Sliders, "Cut settings", self.left_tab == LeftTab::Operations && self.show_left, "This job's cut settings: cut chart (amps, speed, kerf), leads, hole sizes").clicked() {
                         self.left_tab = LeftTab::Operations;
@@ -1850,10 +1896,11 @@ impl App {
                         }
                     }
                     // The one that makes the file: stands out.
-                    if icons::primary_button(ui, Icon::Save, "Save .nc", "Check the job and write the G-code file for your table").clicked() {
+                    if icons::primary_button(ui, Icon::Save, &self.save_label(), "Check the job and write the G-code file for your table").clicked() {
                         self.save_gcode_dialog();
                     }
-                    group_sep(ui);
+                    });
+                    group(ui, "Show", false, |ui| {
                     if icons::big_button(ui, Icon::Toolpath, "Show path", self.show_toolpath, "Show the cut paths, leads and pierces").clicked() {
                         self.show_toolpath = !self.show_toolpath;
                     }
@@ -1877,7 +1924,8 @@ impl App {
                     {
                         self.error(e);
                     }
-                    group_sep(ui);
+                    });
+                    group(ui, "Setup", false, |ui| {
                     if icons::big_button(ui, Icon::Machine, "Machine", self.dialogs.machine_open, "Your table: size, Z/THC, post, probing").clicked() {
                         self.dialogs.machine_open = true;
                     }
@@ -1887,9 +1935,10 @@ impl App {
                     if icons::big_button(ui, Icon::Gear, "Cut charts", self.dialogs.tools_open, "Your library of cut chart entries (amps, speed, kerf per material and thickness)").clicked() {
                         self.dialogs.tools_open = true;
                     }
-                    if icons::big_button(ui, Icon::Measure, "Kerf wizard", self.dialogs.kerf_open, "Measure a test cut and dial in your real kerf").clicked() {
-                        self.dialogs.kerf_open = true;
+                    if icons::big_button(ui, Icon::Measure, "Tuning", self.dialogs.tune.open, "Test cuts on scrap that find your real speed, cut height, pierce delay and kerf").clicked() {
+                        self.dialogs.tune.open = true;
                     }
+                    });
                 }
                 Ribbon::Simulate => {}
             }
@@ -1958,11 +2007,8 @@ impl App {
 
     /// Modify: nodes and repairs first, then moving, combining and the plasma extras.
     fn modify_ribbon(&mut self, ui: &mut egui::Ui) {
-        let sep = |ui: &mut egui::Ui| {
-            ui.add_space(4.0);
-            ui.separator();
-            ui.add_space(4.0);
-        };
+        use crate::sc_ui::group;
+        group(ui, "Nodes", false, |ui| {
         if icons::big_button(ui, Icon::Nodes, "Edit nodes", self.tool == Tool::Points, "Click a shape to see its nodes, then drag, delete, join or bend them. Right-click for more (N)").clicked() {
             self.set_tool(Tool::Points);
         }
@@ -1979,8 +2025,9 @@ impl App {
         if icons::big_button(ui, Icon::Scissors, "Trim", self.tool == Tool::Trim, "Trim lines/arcs back to where they cross (X)").clicked() {
             self.set_tool(Tool::Trim);
         }
-        sep(ui);
+        });
         let has = !self.sel.is_empty();
+        group(ui, "Change shapes", false, |ui| {
         ui.add_enabled_ui(has, |ui| {
             if icons::big_button(ui, Icon::Rotate, "Rotate 90", false, "Rotate selection 90° CCW (Ctrl+R)").clicked() {
                 self.rotate_selection(90.0);
@@ -2001,7 +2048,8 @@ impl App {
                 self.dialogs.corner_open = true;
             }
         });
-        sep(ui);
+        });
+        group(ui, "Combine", false, |ui| {
         let b = icons::big_button(ui, Icon::Union, "Combine ▾", false, "Union, subtract, intersect, weld, join, explode, remove duplicates");
         egui::Popup::menu(&b).show(|ui| {
             use sheetforge_core::geom::BoolOp;
@@ -2048,9 +2096,14 @@ impl App {
                 self.align_selection("center");
             }
         });
+        });
     }
 
     fn tool_options_ui(&mut self, ui: &mut egui::Ui) {
+        if self.node_mode() && !self.narrow(ui.ctx()) {
+            self.node_bar(ui);
+            return;
+        }
         let u = self.doc.units;
         ui.horizontal(|ui| {
             ui.label(RichText::new(self.tool.label()).strong().color(theme::ACCENT));
@@ -2121,7 +2174,10 @@ impl App {
     fn status_row(&mut self, ui: &mut egui::Ui) {
         let u = self.doc.units;
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("X {:>9}  Y {:>9} {}", u.fmt(self.ix.cursor.x), u.fmt(self.ix.cursor.y), u.suffix())).monospace().color(theme::TEXT_DIM));
+            ui.label(RichText::new({
+                let at = self.ix.cursor - self.sketch_zero();
+                format!("X {:>9}  Y {:>9} {}", u.fmt(at.x), u.fmt(at.y), u.suffix())
+            }).monospace().color(theme::TEXT_DIM));
             ui.separator();
             ui.toggle_value(&mut self.snap_points, "Snap");
             ui.toggle_value(&mut self.snap_grid, "Grid");
@@ -2311,7 +2367,7 @@ impl App {
             s.spacing.icon_width = 18.0;
             s.spacing.icon_width_inner = 10.0;
             s.spacing.scroll.bar_width = 12.0;
-            s.spacing.combo_height = 320.0;
+            s.spacing.combo_height = 440.0;
         });
     }
 
@@ -2478,8 +2534,43 @@ impl App {
                     self.dialogs.about_open = true;
                 }
             });
+            if self.narrow(ui.ctx()) {
+                return;
+            }
+            ui.add_space(8.0);
+            ui.spacing_mut().item_spacing.x = 3.0;
+            if icons::small_button(ui, Icon::Open, false, "Open project or file (Ctrl+O)").clicked() {
+                self.open_dialog();
+            }
+            if icons::small_button(ui, Icon::Save, false, "Save project (Ctrl+S)").clicked() {
+                self.save(false);
+            }
+            let (nu, nr) = (self.undo.len(), self.redo.len());
+            ui.add_enabled_ui(nu > 0, |ui| {
+                if icons::small_button(ui, Icon::Undo, false, &format!("Undo (Ctrl+Z) · {nu} step(s) back")).clicked() {
+                    self.do_undo();
+                }
+            });
+            ui.add_enabled_ui(nr > 0, |ui| {
+                if icons::small_button(ui, Icon::Redo, false, "Redo (Ctrl+Y)").clicked() {
+                    self.do_redo();
+                }
+            });
+            ui.add_space(10.0);
+            // The open drawing, like a tab.
+            let name = self.title();
+            let name = name.split(" — ").next().unwrap_or("Untitled").to_string();
+            let g = ui.painter().layout_no_wrap(name, egui::FontId::proportional(13.0), theme::TEXT);
+            let (r, _) = ui.allocate_exact_size(egui::vec2(g.size().x + 24.0, 24.0), egui::Sense::hover());
+            ui.painter().rect_filled(r, 4.0, theme::HOVER_BG);
+            ui.painter().galley(r.center() - g.size() / 2.0, g, theme::TEXT);
         });
     }
+}
+
+/// The colour of a tab when it's open: green for Sketch, blue for the rest.
+fn tab_color(r: Ribbon) -> egui::Color32 {
+    if r == Ribbon::Sketch { theme::SK_FILL } else { theme::PRIMARY }
 }
 
 pub fn len_edit(ui: &mut egui::Ui, label: &str, mm: &mut f64, u: Units) -> egui::Response {
@@ -2504,6 +2595,19 @@ pub fn len_edit(ui: &mut egui::Ui, label: &str, mm: &mut f64, u: Units) -> egui:
         *mm = u.to_mm(v);
     }
     r
+}
+
+/// Ask where to save a program. (Never over a project or drawing: it keeps a G-code extension.)
+pub fn gcode_path(title: &str, stem: &str, ext: &str) -> Option<PathBuf> {
+    let path = crate::files::save_path(Some(title), &[("G-code", &[ext, "nc", "tap", "ngc", "gcode"])], &format!("{stem}.{ext}"))?;
+    let own = ext.to_lowercase();
+    let ok = path.extension().map(|e| e.to_string_lossy().to_lowercase()).is_some_and(|e| ["nc", "tap", "ngc", "gcode", "cnc", "txt", own.as_str()].contains(&e.as_str()));
+    if ok {
+        return Some(path);
+    }
+    let mut s = path.into_os_string();
+    s.push(format!(".{ext}"));
+    Some(PathBuf::from(s))
 }
 
 pub fn feed_edit(ui: &mut egui::Ui, mm_min: &mut f64, u: Units) -> egui::Response {
@@ -2552,6 +2656,7 @@ impl App {
             twin: Some(self.machine().twin),
             inbox: self.inbox.as_ref().map(|p| p.display().to_string()),
             inbox_off: self.inbox.is_none(),
+            tuning: self.dialogs.tune.now.clone(),
         }
     }
 }
@@ -2802,7 +2907,7 @@ impl eframe::App for App {
         if self.sketch_edit.is_some() {
             if self.sketch_edit.and_then(|id| self.doc.entity(id)).is_none() {
                 self.sketch_edit = None;
-            } else {
+            } else if narrow {
                 // Always there while a sketch is open, so the drawing doesn't jump as tools change.
                 egui::Panel::top("sketchstrip").exact_size(32.0).frame(egui::Frame::new().fill(theme::PANEL_HI).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
                     self.sketch_strip(ui);
@@ -2811,7 +2916,9 @@ impl eframe::App for App {
         }
         // On a wide window it's always there, so the drawing stays put when tools change.
         self.hint_in_strip = self.sketch_edit.is_some() || !narrow;
-        if self.sketch_edit.is_none() && (!narrow || !matches!(self.tool, Tool::Select | Tool::Pan | Tool::Points)) {
+        // On the Sketch tab the browser and the sketch card float over the drawing instead.
+        let floating = self.ribbon == Ribbon::Sketch && !narrow;
+        if self.sketch_edit.is_none() && !floating && (!narrow || !matches!(self.tool, Tool::Select | Tool::Pan | Tool::Points)) {
             egui::Panel::top("toolopts").exact_size(32.0).frame(egui::Frame::new().fill(theme::PANEL_HI).inner_margin(egui::Margin::symmetric(10, 4))).show(ui, |ui| {
                 self.tool_options_ui(ui);
             });
@@ -2829,19 +2936,26 @@ impl eframe::App for App {
                 self.sim_bar(ui);
             });
         }
-        if self.show_left && !narrow {
+        if self.ribbon == Ribbon::Modify && !narrow {
+            egui::Panel::left("toolstrip").exact_size(44.0).resizable(false).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(egui::Margin::symmetric(4, 6))).show(ui, |ui| self.tool_strip(ui));
+        }
+        if self.show_left && !narrow && !floating {
             egui::Panel::left("left").resizable(true).default_size(250.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
                 crate::panels::left_panel(self, ui);
             });
         }
-        if self.show_right && !narrow {
+        if self.show_right && !narrow && !floating {
             egui::Panel::right("right").resizable(true).default_size(290.0).frame(egui::Frame::new().fill(theme::PANEL).inner_margin(8)).show(ui, |ui| {
                 crate::panels::right_panel(self, ui);
             });
         }
         egui::CentralPanel::no_frame().show(ui, |ui| {
+            let room = ui.max_rect();
             self.canvas_ui(ui);
-            if self.doc.entities.is_empty() && self.tool == Tool::Select && self.gcode_preview.is_none() {
+            if floating {
+                self.sketch_cards(&ctx, room);
+            }
+            if self.doc.entities.is_empty() && !floating && self.tool == Tool::Select && self.gcode_preview.is_none() {
                 self.welcome_card(ui);
             }
             if let Some(g) = &self.gcode_preview {
@@ -2865,6 +2979,8 @@ impl eframe::App for App {
             }
         });
         crate::dialogs::show(self, &ctx);
+        self.params_window(&ctx);
+        self.report_window(&ctx);
         self.recover_window(&ctx);
     }
 }

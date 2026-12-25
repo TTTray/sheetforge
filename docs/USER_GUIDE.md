@@ -9,9 +9,9 @@ The buttons across the top pick a set of tools (hover over any of them for a rem
 | Tab | What it's for |
 |---|---|
 | **Draw** | Bring art in and draw it: open, import, save, lines, shapes, splines, text, and **Trace** (pictures to cut paths). **Make a part ▾** holds the ready-made things: signs, monograms, stacked layers, text on a curve, flanges, gussets, brackets, gears, sprockets, mandalas, bolt circles, pattern fill and scripts. |
-| **Sketch** | Draw it roughly, then pin it down with typed sizes and constraints, the way you would in Fusion 360 or SolidCraft, but flat. |
+| **Sketch** | Draw it roughly, then pin it down with typed sizes, constraints, patterns and formulas. It looks and works like SolidCraft's sketch, but flat. |
 | **Modify** | Fix and change shapes you already have, node by node: move, delete, join and bend nodes, and **Find problems** (little loops, specks, spikes, gaps). Also rotate, mirror, array, offset, corners, **Combine ▾** (union, subtract, weld, join, remove duplicates), **bridges**, a backing **plate**, and centre on the sheet. |
-| **Cut (CAM)** | How it gets cut: the toolpath and solid-metal preview, the hole preview, start points, **nesting**, the design **check**, your machine, posts, cut chart and kerf wizard, then **Save .nc** for the table. |
+| **Cut (CAM)** | How it gets cut: the toolpath and solid-metal preview, the hole preview, start points, **nesting**, the design **check**, your machine, posts, cut charts and **tuning**, then **Save .nc** for the table. |
 | **Simulate** | A 3D model of your table running the real G-code. |
 
 On the left, **Objects** lists layers and shapes, **Operations** holds the cut settings (click an operation to edit it on the right), and **Parts** is your saved parts library. Most settings explain themselves when you hover over their name.
@@ -61,45 +61,78 @@ Use **Ungroup** only when you want the pieces apart for good.
 
 ## Editing nodes (Modify tab)
 
-On the **Modify** tab, **Edit nodes** (N) works on *any* shape, including imported DXFs and traced art:
+**Edit nodes** (N) works on *any* shape, including imported DXFs and traced art, and it looks and works like node editing in Lincoln's Torchmate CAD: a white page with rulers, black lines, blue nodes that turn red when picked. (Untick **White page** for the dark one.)
 
-- Click a shape to see its nodes. Drag a node to move it, or type an exact X/Y in the side panel.
-- Drag the round handle in the middle of a piece to bend it into an arc.
-- Double-click a line to add a node there. **Del** removes the picked nodes or pieces.
-- Drag a box round several nodes to pick them, then delete them, line them up, merge them into one, or replace them with one straight line, one arc or a flowing curve.
-- **Right-click** a node or a piece of line for everything you can do with it: delete, break the path there, make it straight or an arc, round or cut the corner, join an open end to the nearest one.
+![Node editing, with the tools round a node](images/node-editing.png)
+
+- Click a shape to see its nodes: **+** is a sharp node, **▲** a tangent one (straight on one side, smooth on the other), **●** a rounded one. The dotted arrow leaves the start point the way the path runs.
+- **Drag a node** to move it. **Drag a line** to bend it into an arc (Shift moves it instead). **Double-click** a line to add a node there.
+- **Hold the right mouse button on a node** and eight tools appear round it: sharp, join, rounded, make it the start point, tangent, break, delete, and change the path's direction. Move to one and let go. A plain right-click opens the full list instead.
+- The bar above the drawing has the picked node's position: **Abs** from the rulers' zero or **Rel** from the node before, as **X Y** or **Polar** (distance and angle). **Arc Bulge** or **Arc Radius** sets how the line after the node bends.
+- Drag a box round several nodes to pick them, or Shift+click. Shift+right-click a node puts guide lines through it.
+- **To bridge two shapes**: **B** breaks a node on each, move the ends to face each other, pick two and press **J** to join them with a line.
 - **Find problems** looks for little loops, specks, spikes, doubled nodes and small gaps, rings them on the drawing and lists them. Click one to zoom to it, fix it, or press **Fix all** for the ones that are safe to fix without looking. One Ctrl+Z puts it all back.
 
-**Trim (X)**: click the piece of a line or arc you want gone. It's cut back to where other shapes cross it, with a pink preview of what will be removed. Then **Modify ▸ Combine ▸ Join open paths** closes the result into a cuttable outline.
+| Key | With nodes showing |
+|---|---|
+| A | New node at the pointer (carries on from a picked open end) |
+| C | Change the node: sharp, tangent, rounded |
+| R or Del | Remove the picked nodes |
+| J / B | Join two ends with a line / break the path at the node |
+| T | Start the path (and its cut) here |
+| K / Tab / D | Pick the nearest node / the next one / none |
+| Ctrl+A or F3, Alt+F3, U | Pick all, the others, every other one |
+| S / H / V | Move to the nearest grid crossing / level line / upright line |
+| L / G | Rulers count from this node / grid as big as the distance to it |
+| O | Put all the path's nodes on a circle |
 
 ## Sketching (Sketch tab)
 
-Press **New sketch**, draw the shape roughly, then pin it down. **From shapes** turns the selected shapes into a sketch instead (up to 400 points; anything bigger is better edited on the Modify tab). To open a sketch again, double-click it. **Finish sketch** closes it.
+The Sketch tab looks and works like SolidCraft's sketch, flat: the same toolbar groups, menus and keys, the browser on the left and the sketch card on the right. (SheetForge uses SolidCraft's constraint solver, and has its own icons.)
 
-**Blue lines can still move, white ones are pinned.** The strip above the drawing counts what is *left to pin down* and says *Fully defined* when nothing is loose. You can finish and cut a sketch either way.
+Press **New Sketch**, or just pick a drawing tool. **From Shapes** turns the selected shapes into a sketch instead (up to 400 points; anything bigger is better edited on the Modify tab). To open a sketch again, double-click it, or click it in the browser. **Finish Sketch** (or Esc twice, quickly) closes it. **Cancel** leaves without keeping what changed since you opened it; Undo brings that back.
 
 ![A bracket on the Sketch tab, every size pinned down](images/sketch.png)
 
-### Drawing
+**Blue lines can still move, white ones are pinned.** The sketch card counts the *degrees of freedom left* and says *Fully constrained* when nothing is loose. The white dot is the sketch's own zero: start on it, or size things from it, and the sketch is pinned in place. You can finish and cut a sketch either way.
+
+### Drawing (Create)
+- Every button remembers the way you last drew with it; its little arrow, the **Create** list and **Feature Options** in the sketch card have the others:
+  - **Line** (L): end to end, or from its middle
+  - **Rectangle** (R): 2-point, 3-point (any angle), centre, edge centre, rounded
+  - **Circle** (C): centre, 2-point, 3-point, touching 2 or 3 lines
+  - **Arc** (A): 3-point, centre, tangent
+  - **Slot** (K): centre to centre, overall, centre point, along an arc
+  - **Polygon**: corners on a circle, sides on a circle, or from one side
+  - **Spline, Ellipse, Point, Text**, and **X-Lines** (long construction lines, any angle, level or upright)
 - **Line** keeps going: each click adds the next piece. It ends when you close the outline, right-click or press Esc. Press **A** mid-chain (or rest on the last point for a moment) for an arc that flows on from the line.
-- **Type sizes as you draw**: boxes follow the cursor. Type a number (`6`, `1-1/2`, `25mm`), **Tab** to the next box, **Enter** to place it. In a sketch every typed value becomes a dimension.
-- The strip offers the ways to draw each shape: arcs by three points, centre or tangent; circles by centre, two or three points; rectangles by corners, centre or one side (for an angled one). Slots, polygons and splines are there too.
+- **Type sizes as you draw**: boxes follow the cursor. Type a number (`6`, `1-1/2`, `25mm`) or a formula starting with a digit, `(` or `#`, **Tab** to the next box, **Enter** to place it. Every typed value becomes a dimension.
 - Hover an end, middle or centre, then move level with it or straight above it: a dotted guide lines you up. Ends you put on a line stay on it.
-- **Construction** (X) makes guide lines: solved and shown dashed, never cut.
+- **Line Type** in the sketch card: normal, construction (X) or centre line. Construction and centre lines hold things and are never cut.
+- **Text** stands on its corner point: pick the point to change the words, height or font in the sketch card.
 
 ### Dimensions
-Press **D** or **Dimension**, click what to measure, click where the number should go, type the size, Enter.
-- One line gives its length, a circle or arc its Ø or radius, two points or a point and a line the distance, two lines the angle.
-- Double-click a size to change it, and drag its number to move it out of the way.
-- A size that already follows from the others is refused, and the status bar says so.
+Press **D**, click what to measure and type the size: the box is already open. **Enter** places it. Before typing, click a second thing to measure to it, or an empty spot to put the text there.
+- One line gives its length, a circle its Ø, an arc its radius, two points or a point and a line the distance, two lines the angle. To a circle's edge measures the gap; click its centre point to measure to the centre.
+- The first size you give a drawing scales all of it, so it stays the shape you drew.
+- Double-click a size to change it (or click it once with Dimension on), and drag it to move it out of the way.
+- A size that already follows from the others goes in **(brackets)**: it shows the measurement and doesn't hold anything.
+
+### Formulas and named sizes
+Anywhere a size is typed you can use `+ - * / ^`, brackets, `sqrt`, `sin`, `min`, `max`, `round` and names: `width/2 + 1/8`.
+- `width = 6` in a dimension's box names the size as it sets it.
+- **Parameters** lists every named size and every dimension (`d1`, `d2`…). Change one there and every sketch that uses it follows. Sizes that follow a formula start with *fx:* on the drawing.
 
 ### Constraints
-Click a constraint, then what it applies to (or pick the things first): **horizontal, vertical, coincident, tangent, equal, fix, parallel, perpendicular, midpoint, symmetric, concentric, in line**. Small symbols on the drawing show what holds what; click one and press **Del** to remove it. One that can't hold together with the rest isn't added. Drawing near level or plumb, or running smoothly into an arc, adds the constraint for you.
+Click a constraint, then what it applies to (or pick the things first). The six on the toolbar are **horizontal/vertical, coincident, tangent, equal, parallel** and **perpendicular**; the **Constrain** list also has horizontal, vertical, fix, midpoint, concentric, collinear, symmetry, and the **Sketch Constrainer**, which adds whatever two things nearly are already. Small symbols on the drawing show what holds what; click one and press **Del** to remove it. One that can't hold together with the rest isn't added. **Sketch Report** lists them all.
 
-### Changing it
+### Changing it (Modify, Pattern)
 - **Drag** any point or line: the rest follows as the constraints allow. Drop an end on another to join them.
-- **Fillet** rounds a corner, **Trim** (T) removes a piece back to what crosses it, **Extend** runs an end on to the next line, **Break** splits a line, **Offset** (O) makes a copy a set distance away. Trim, Extend and Offset show what will happen before you click.
-- **Mirror**: pick what to copy, press Enter, then click the line to mirror across. The copy follows when you edit the original.
+- **Trim** (T), **Offset** (O), **Fillet**, **Chamfer**, **Extend** and **Break** show what will happen before you click. Trimming an ellipse or spline turns what's left into smooth arcs.
+- **Move/Copy** (M) and **Sketch Scale** work on what's picked, by typed amounts.
+- **Mirror**: pick what to copy, press Enter, then click the line to mirror across.
+- **Circular** and **Rectangular** patterns: pick the original, the point to go round (or the spacing), and how many. The copies follow the original. Pick one and press **Edit Pattern** in the sketch card to change the number.
+- **Project** (P): click another shape in the drawing to bring its outline in as reference lines. They stay where they are if that shape changes later.
 - **Right-click** a line or point for its menu. **Esc** steps back: first the tool, then the selection.
 
 ## Makers (Draw ▸ Make a part)
@@ -170,7 +203,28 @@ Open the **Operations** tab (left panel):
 9. **Common-line**: parts butted together exactly one kerf apart share a cut. With *Cut shared edges once* on, each shared edge is cut only once and the rest of each part starts in that kerf (no pierce delay). The easy way: **Modify ▸ Array ▸ Common-line (gap = kerf)** sets the gap and turns it on. Good for strips, squares and blanks; not for parts that need lead-ins on every edge.
 10. **Start pt** (Cut ribbon): click a part's edge to choose exactly where it pierces.
 
-Run the **Kerf wizard** once with your torch and consumables, then save the result as your own cut chart entry.
+### Tuning: test cuts for your own cutter
+
+Cut charts are only starting points. **Cut (CAM) ▸ Tuning** finds the real numbers for your cutter and metal with a few small test cuts on scrap. Your drawing isn't changed.
+
+![The speed test: nine lines, each a little faster](images/tuning.png)
+
+1. **Start**: pick the nearest cut chart entry, or type the numbers from your cutter's manual.
+2. **Speed**, **Height** and **Pierce** each cut a row of lines on a small coupon, every line with a slightly different value. Save the program, cut it, turn the coupon over and click the best line. The first line is on the coupon's tall side, so you can tell which end is which even upside down. **Closer look** makes another coupon with smaller steps round your pick.
+3. **Kerf** cuts a square with a hole. Type in what your calipers say and it works out the kerf.
+4. **Save** puts the result in your cut charts, and in this drawing if you like. It says which numbers were tested and which are still the chart's.
+
+What to look for, on the underside:
+
+| | Too much one way | Just right | Too much the other way |
+|---|---|---|---|
+| **Speed** | Slow: thick, bubbly dross and a wide slot | Hardly any dross, and it picks off easily | Fast: a thin, hard bead, or not cut through |
+| **Height** | High: slot wider at the top, top edge rounded | Same width top and bottom | Low: slot wider at the bottom, or the torch drags |
+| **Pierce delay** | Long: a big crater; on thin metal the arc can go out | Cut through from the very start | Short: the start of the line isn't cut |
+
+Do them in order, because each test uses what the ones before it found. You can skip any of them. The tests go from the safest value to the riskiest, so **stop the program at the first line that doesn't cut through**. Use good consumables: worn ones give wrong answers. What you've picked is kept if you close SheetForge.
+
+Tables that set the heights and pierce delay themselves (Lincoln Torchmate, QtPlasmaC) can't be told them by a program. There the height and pierce programs stop before each line, and you type the next value on the controller's screen. A table without a powered Z has no height test.
 
 ## 4. Check it
 
@@ -193,7 +247,7 @@ The **Simulate** tab runs the actual G-code SheetForge writes on a 3D model of y
 
 - the gantry and carriage travelling, the **Z axis probing** the plate (IHS), rising to **pierce height**, firing, dropping to **cut height**, and retracting;
 - the floating head being pushed up during the probe and the switch-offset move taking it back, so the torch height shown is the real tip height above the plate;
-- torch on/off (`M3`/`M5`), height control on/off (`H1`/`H0`), the arc, sparks blowing out under the plate, and the kerf burning in behind the torch.
+- torch on/off (`M3`/`M5`, or `M64`/`M65` on a Torchmate), height control on/off (`H1`/`H0`), the arc, sparks blowing out under the plate, and the kerf burning in behind the torch.
 
 Controls: **Play/Pause** (Space), **Restart** (Home), **Prev/Next cut**, speed (¼× to 100×), and drag the timeline (orange ticks are torch firings). Views: Iso, Top, Front, Side, or **Follow torch** for a close-up. Drag to orbit, Shift- or right-drag to pan, scroll to zoom. Show or hide the machine, the planned cuts, rapids and sparks.
 
@@ -201,23 +255,26 @@ The panel on the right shows the state (Rapid, IHS probe, Piercing, Cutting), X,
 
 ### Your table
 
-A **CrossFire PRO** (48 × 33 in), a **PRO MAX** (4 × 4 ft) and an **XR** (4 × 8 ft) are drawn from detailed models made in SolidCraft: the frame, water table and slats, gantry, carriage, Z axis, electronics and fasteners. The screws and ball nuts turn as it moves, and the XR's cable chains roll along with the gantry. Which one you get follows from your machine profile. Choose what is on it right in the ribbon:
+A **CrossFire PRO** (48 × 33 in), a **PRO MAX** (4 × 4 ft) an **XR** (4 × 8 ft), and Lincoln's **Torchmate 4400** (4 × 4 ft) and **4800** (4 × 8 ft) are drawn from detailed models made in SolidCraft: the frame, water table and slats, gantry, carriage, Z axis, electronics and fasteners. The screws and ball nuts turn as it moves, cable chains roll along with the gantry, and the Torchmate's bellows fold and stretch. Which one you get follows from your machine profile. Choose what is on it right in the ribbon:
 
-- **Torch**: a Hypertherm Duramax machine torch, a hand torch, another machine torch (Duramax Lock, PrimeWeld CUT60 or your own size) in the same clamps, or no torch.
+- **Torch**: the table's own machine torch (a Hypertherm Duramax on a CrossFire, Lincoln's on a Torchmate), a hand torch, another machine torch (Duramax Lock, PrimeWeld CUT60 or your own size) in the same clamps, or no torch.
 - PRO and PRO MAX: **Cable tube**, the tall tube that carries the torch lead, and (PRO only) the **Laptop stand**.
 - XR: **Torch guard**, the cover around the torch (untick it to watch the torch and the Z axis), and the **Touchscreen**.
+- Torchmate: the **Touchscreen**, and the **Plasma cutter** (a FlexCut 80 under the table, with its leads).
 
 ![A CrossFire XR cutting a 4 × 8 sheet](images/digital-twin-xr.png)
 
-SheetForge remembers these for next time. The built-in machines have Langmuir's real sizes and rapid speeds: PRO 48.25 × 33.3 in (the limits FireControl uses), PRO MAX 48 × 48, XR 48.05 × 96.05, CrossFire 25 × 23, CrossFire XL 25 × 33. If you set your own **extent of travel** in FireControl, type the same numbers under Cut ▸ Machine.
+![A Lincoln Torchmate 4800 cutting a 4 × 8 sheet](images/digital-twin-torchmate.png)
+
+SheetForge remembers these for next time. The built-in machines have Langmuir's real sizes and rapid speeds: PRO 48.25 × 33.3 in (the limits FireControl uses), PRO MAX 48 × 48, XR 48.05 × 96.05, CrossFire 25 × 23, CrossFire XL 25 × 33. The Torchmates have Lincoln's: 1250 × 1250 mm (49.2 × 49.2 in) and 1250 × 2500 mm (49.2 × 98.4 in), at 500 in/min. If you set your own **extent of travel** in FireControl, type the same numbers under Cut ▸ Machine.
 
 **Twin setup** (or Cut ▸ Machine ▸ *Digital twin*) has the same choices, and the settings for every other table:
 
-- **Detailed model** (PRO, PRO MAX and XR): untick it for simple shapes in your own colours.
+- **Detailed model** (PRO, PRO MAX, XR and Torchmate): untick it for simple shapes in your own colours.
 - **Table**: open frame on legs, benchtop (CrossFire style), full-size (XR / production style) or home-built gantry, sized from your cutting area; frame and gantry colours; slat spacing; water tray.
 - **Torch holder** (floating head with IHS switch, rigid clamp or magnetic breakaway) and **torch size**.
 
-The models are for watching the program run, not for measuring your machine: Langmuir publishes only some sizes, and the rest were scaled from their drawings. (Overall the PRO comes to 66.8 × 52.7 in where Langmuir lists 69.5 × 54.2, and the XR to 62.5 × 111.5 in without its touchscreen where they list 62.4 × 108, so go by theirs for floor space.) The motion and heights come from the program and your machine settings (rapid speed, safe Z, switch offset). If the program would ever drive the torch into the plate, the twin says so.
+The models are for watching the program run, not for measuring your machine: Langmuir publishes only some sizes, and the rest were scaled from their drawings. (Overall the PRO comes to 66.8 × 52.7 in where Langmuir lists 69.5 × 54.2, and the XR to 62.5 × 111.5 in without its touchscreen where they list 62.4 × 108, so go by theirs for floor space. The Torchmates come out at Lincoln's published 74 × 67 and 74 × 114 in.) The motion and heights come from the program and your machine settings (rapid speed, safe Z, switch offset). If the program would ever drive the torch into the plate, the twin says so.
 
 The 3D view uses the graphics card (OpenGL 3.1 or WebGL 2). Without one it falls back to simple shapes by itself; if a driver misbehaves, start SheetForge with `SHEETFORGE_SIMPLE_3D=1` to force that.
 
@@ -228,6 +285,24 @@ The 3D view uses the graphics card (OpenGL 3.1 or WebGL 2). Without one it falls
 - starts with `(v1.6-sc)` so FireControl accepts it,
 - probes (IHS) before each pierce, fires, waits the pierce delay, drops to cut height, and turns THC on (`H1`),
 - turns THC off (`H0`) before the torch goes off, and ends with the `(PS…)` program-speed line the THC needs.
+
+The button carries the file ending your table wants, so on a Torchmate it says **Save .gm**.
+
+### Lincoln Torchmate 4400 and 4800
+
+> ⚠️ Written from Lincoln's VMD manual and **not tried on a real machine yet**. Do a dry run first (**Save dry run…**, or VMD's own dry run), then test on scrap. Please [open an issue](https://github.com/TTTray/sheetforge/issues) with what you find.
+
+1. Pick **Lincoln Torchmate 4400** or **4800** under Cut ▸ Machine. (Tables run by the Accumove controller and VMD software use the same programs: duplicate one and type your own cutting area.)
+2. **Save .gm** and load it in VMD. When it asks *Is Kerf Compensated?*, answer **Yes**: SheetForge has already moved the path over by half a kerf.
+3. Set **pierce height, cut height, pierce delay, arc voltage** and the amps on the Torchmate and the cutter. The controller finds the plate and holds the height by itself, so those aren't commands in the program. It does list the heights and delay as a comment before each operation, for you to check against the screen.
+4. Check that VMD shows the **feed rate** in inches (or mm) per minute. The controller can also be set to read it as a percentage of its top speed.
+5. Program zero is the lower left corner of the sheet.
+
+There is no Lincoln cut chart in SheetForge yet, and the PrimeWeld and Hypertherm ones don't fit a FlexCut: type the kerf, speed and heights from the cutter's own manual into **Cut ▸ Tuning**, and do its test cuts to get them right. The speed test works like the *Line Speed Test* that comes with the table, but spread round your own numbers.
+
+In the pierce delay and cut height tests the program stops (`M00`) before each line. Type the value it asks for on the screen, then press **Run Job** again.
+
+The program uses `G70`/`G71` for inches or mm (`G20` *scales* a program on this controller), `M64`/`M65` for the torch, `'` for comments and `M02` at the end.
 
 Before cutting real parts, **Save dry run…** in the G-code window gives you the same program with the torch and THC disabled, so you can watch the motion and probing safely. A job on several sheets has a button per sheet at the top of that window.
 
@@ -274,8 +349,10 @@ SheetForge also runs in a web browser on a phone, tablet or any computer, built 
 | Arrows (+Shift) | Nudge by grid (×10) |
 | F | Zoom to fit |
 | Ctrl+G | Post and preview G-code |
-| N | Edit nodes |
-| In a sketch: D O X T | Dimension, offset, construction, trim |
+| N | Edit nodes (its own keys are listed under *Editing nodes*) |
+| In a sketch: L R C A K E | Line, rectangle, circle, arc, slot, ellipse, the way you last drew them |
+| In a sketch: D O T X M P I | Dimension, offset, trim, construction, move/copy, project, measure |
+| In a sketch: Esc, Esc quickly | Finish the sketch |
 | In a sketch, with something picked: H V E T | Horizontal, vertical, equal, tangent |
 | Right-click | Menu for what's under the cursor; ends a tool |
 

@@ -3,11 +3,14 @@
 //! one to one. Constraints don't: some need two engine constraints, and some never reach the
 //! engine at all, so each engine constraint remembers which of ours it came from.
 
-use crate::geom::{V2, v2};
+use crate::geom::{Contour, V2, v2};
 use crate::sketch::{Constraint, Curve, SketchState, SolveReport, Sketch};
 use solidcraft_math::{Vec2, Vec2Geom};
 use solidcraft_sketch as engine;
-use solidcraft_sketch::{Analysis, ConstraintKind as E, CurveKind, Hold};
+use solidcraft_sketch::{Analysis, ConstraintKind as E, CurveKind, Hold, TwoCircles};
+
+/// The whole way round.
+use std::f64::consts::TAU;
 
 /// Residuals below this (mm) count as satisfied: the engine's own acceptance limit.
 const ACCEPT: f64 = 1e-6;
@@ -22,6 +25,102 @@ struct Bridge {
     duplicate: Vec<usize>,
     /// Dimensions with a value nothing can have (a negative length).
     bad: Vec<usize>,
+}
+
+/// Which way a spline runs at its end point `p` when something there is tangent to it: that way.
+fn end_run(s: &Sketch, ci: usize, p: usize, last: bool) -> Option<V2> {
+    let other = s.constraints.iter().find_map(|k| match *k {
+        Constraint::Tangent(a, b) if a == ci || b == ci => Some(if a == ci { b } else { a }),
+        _ => None,
+    }.filter(|&o| o != ci && s.ends_of(o).is_some_and(|(a, b)| a == p || b == p)))?;
+    let (a, _) = s.ends_of(other)?;
+    let away = match s.curves[other] {
+        Curve::Line { a: x, b: y } => (if a == p { s.points[y].p - s.points[x].p } else { s.points[x].p - s.points[y].p }).norm(),
+        Curve::Arc { c, .. } => {
+            let t = (s.points[p].p - s.points[c].p).norm().perp();
+            if a == p { t } else { -t }
+        }
+        _ => return None,
+    };
+    // On past the end, or coming into the start.
+    Some(if last { away } else { -away })
+}
+
+/// Points along the smooth curve through `p` (a cubic spline over the distances between them),
+/// `p` themselves among them. `run`: the direction it must have at its ends, if any.
+fn spline_points(p: &[V2], closed: bool, run: [Option<V2>; 2]) -> (Vec<V2>, [Option<V2>; 2]) {
+    const STEPS: usize = 32;
+    let n = p.len();
+    let spans = if closed { n } else { n - 1 };
+    let h: Vec<f64> = (0..spans).map(|i| p[i].dist(p[(i + 1) % n]).max(1e-9)).collect();
+    let d: Vec<V2> = (0..spans).map(|i| (p[(i + 1) % n] - p[i]) * (1.0 / h[i])).collect();
+    // The direction at each point, from the ones either side: settles quickly.
+    let mut m: Vec<V2> = (0..n).map(|i| d[i.min(spans - 1)]).collect();
+    for _ in 0..80 {
+        for i in 0..n {
+            m[i] = if !closed && i == 0 {
+                run[0].unwrap_or((d[0] * 3.0 - m[1]) * 0.5)
+            } else if !closed && i == n - 1 {
+                run[1].unwrap_or((d[n - 2] * 3.0 - m[n - 2]) * 0.5)
+            } else {
+                let (a, b) = ((i + n - 1) % n, (i + 1) % n);
+                let (ha, hb) = (h[if closed { a } else { i - 1 }], h[i]);
+                ((d[i] * ha + d[if closed { a } else { i - 1 }] * hb) * 3.0 - m[a] * hb - m[b] * ha) * (0.5 / (ha + hb))
+            };
+        }
+    }
+    let mut out = Vec::with_capacity(spans * STEPS + 1);
+    for i in 0..spans {
+        let (a, b, ta, tb) = (p[i], p[(i + 1) % n], m[i] * h[i], m[(i + 1) % n] * h[i]);
+        for k in 0..STEPS {
+            let t = k as f64 / STEPS as f64;
+            let (t2, t3) = (t * t, t * t * t);
+            out.push(a * (2.0 * t3 - 3.0 * t2 + 1.0) + ta * (t3 - 2.0 * t2 + t) + b * (3.0 * t2 - 2.0 * t3) + tb * (t3 - t2));
+        }
+    }
+    if !closed {
+        out.push(p[n - 1]);
+    }
+    (out, [Some(m[0]), Some(m[n - 1])])
+}
+
+/// An ellipse or spline as arcs, close enough (0.005 mm) that no torch can tell.
+pub(crate) fn free_path(s: &Sketch, ci: usize) -> Contour {
+    let mut on: Vec<V2> = vec![];
+    let mut ends = [None, None];
+    let (line, closed) = match s.curves[ci] {
+        Curve::Ellipse { c, m, r } => {
+            let (o, d) = (s.points[c].p, s.points[m].p - s.points[c].p);
+            let across = d.norm().perp() * r;
+            let n = 160;
+            on.extend([o + d, o + across, o - d, o - across]);
+            ((0..n).map(|i| TAU * i as f64 / n as f64).map(|a| o + d * a.cos() + across * a.sin()).collect::<Vec<V2>>(), true)
+        }
+        Curve::Spline { ref pts, closed } => {
+            let closed = closed && pts.len() > 2;
+            on.extend(pts.iter().map(|&i| s.points[i].p));
+            let line;
+            (line, ends) = spline_points(&on, closed, [end_run(s, ci, pts[0], false), end_run(s, ci, pts[pts.len() - 1], true)]);
+            (line, closed)
+        }
+        _ => return Contour::new(vec![], false),
+    };
+    if line.len() < 3 {
+        return Contour::polyline(&line, false);
+    }
+    crate::curves::smooth_arcs(&line, closed, &on, ends, 0.005)
+}
+
+/// Which constraints the sketch meets as it stands.
+pub(crate) fn holds(s: &Sketch) -> Vec<bool> {
+    let b = build(s);
+    let mut out = vec![true; s.constraints.len()];
+    for (i, &k) in b.owner.iter().enumerate() {
+        if engine::constraint_residual(&b.eng, i).is_some_and(|r| r.abs() > 1e-5) {
+            out[k] = false;
+        }
+    }
+    out
 }
 
 fn to_vec(p: V2) -> Vec2 {
@@ -41,7 +140,11 @@ fn curve(id: usize, kind: CurveKind, construction: bool) -> engine::Curve {
 /// `Err`: the value is impossible.
 fn translate(s: &Sketch, k: Constraint) -> Result<Vec<E>, ()> {
     let line = |c: usize| matches!(s.curves[c], Curve::Line { .. });
-    let round = |c: usize| !line(c);
+    let round = |c: usize| s.curves[c].is_round();
+    let curved = |c: usize| !line(c);
+    let spline = |c: usize| matches!(s.curves[c], Curve::Spline { .. });
+    let alike = |a: usize, b: usize| line(a) && line(b) || round(a) && round(b) || matches!((&s.curves[a], &s.curves[b]), (Curve::Ellipse { .. }, Curve::Ellipse { .. }));
+    let ring = |c: usize| Some((s.points[s.centre_of(c)?].p, s.radius_of(c)?));
     let size = |v: f64| if v.is_finite() && v >= 0.0 { Ok(v) } else { Err(()) };
     let lines = |a: usize, b: usize| a != b && line(a) && line(b);
     let one = |e: E| Ok(vec![e]);
@@ -54,8 +157,11 @@ fn translate(s: &Sketch, k: Constraint) -> Result<Vec<E>, ()> {
         Constraint::Parallel(a, b) if lines(a, b) => one(E::Parallel { a, b }),
         Constraint::Perpendicular(a, b) if lines(a, b) => one(E::Perpendicular { a, b }),
         Constraint::Collinear(a, b) if lines(a, b) => one(E::Collinear { a, b }),
-        Constraint::Equal(a, b) if a != b && line(a) == line(b) => one(E::Equal { a, b }),
-        Constraint::Tangent(a, b) if a != b && (round(a) || round(b)) => one(E::Tangent { a, b }),
+        Constraint::Equal(a, b) if a != b && alike(a, b) => one(E::Equal { a, b }),
+        // (A spline bends itself to meet what it's tangent to: see `end_run`.)
+        Constraint::Tangent(a, b) if spline(a) || spline(b) => none(),
+        Constraint::PointOnCurve(_, c) if spline(c) => none(),
+        Constraint::Tangent(a, b) if a != b && (curved(a) || curved(b)) => one(E::Tangent { a, b }),
         Constraint::Concentric(a, b) if a != b && round(a) && round(b) => one(E::Concentric { a, b }),
         Constraint::PointOnCurve(p, c) if !s.curves[c].points().contains(&p) => one(E::PointOnCurve { p, c }),
         Constraint::Midpoint(p, l) if line(l) && !s.curves[l].points().contains(&p) => one(E::Midpoint { p, l }),
@@ -65,9 +171,26 @@ fn translate(s: &Sketch, k: Constraint) -> Result<Vec<E>, ()> {
         Constraint::VDistance(p, q, v) if p != q => one(E::DistanceY { p, q, value: size(v)? }),
         Constraint::Length(c, v) if line(c) => one(E::Length { l: c, value: size(v)? }),
         // On an arc or circle a length has always meant the radius.
-        Constraint::Length(c, v) => one(E::Radius { c, value: size(v)? }),
+        Constraint::Length(c, v) if round(c) => one(E::Radius { c, value: size(v)? }),
         Constraint::Radius(c, v) if line(c) => one(E::Length { l: c, value: size(v)? }),
-        Constraint::Radius(c, v) => one(E::Radius { c, value: size(v)? }),
+        Constraint::Radius(c, v) if !matches!(s.curves[c], Curve::Spline { .. }) => one(E::Radius { c, value: size(v)? }),
+        Constraint::LineCircle(l, c, v) if line(l) && round(c) => {
+            let Some((o, r)) = ring(c) else { return none() };
+            one(E::LineCircleDistance { l, c, value: size(v)?, inside: s.line_off(l, o) < r - 1e-9, far: false })
+        }
+        Constraint::PointCircle(p, c, v) if round(c) && !s.curves[c].points().contains(&p) => {
+            let Some((o, r)) = ring(c) else { return none() };
+            one(E::PointCircleDistance { p, c, value: size(v)?, inside: o.dist(s.points[p].p) < r - 1e-9, far: false, axis: Default::default() })
+        }
+        Constraint::CircleCircle(a, b, v) if a != b && round(a) && round(b) => {
+            let Some(((oa, ra), (ob, rb))) = ring(a).zip(ring(b)) else { return none() };
+            let d = oa.dist(ob);
+            let circles = if d >= ra + rb - 1e-9 { TwoCircles::Apart } else if d <= (ra - rb).abs() { TwoCircles::Nested } else { TwoCircles::Crossing };
+            one(E::CircleCircleDistance { a, b, value: size(v)?, circles, axis: Default::default() })
+        }
+        Constraint::PatternTurn(p, q, c, deg, _) if p != q && p != c => one(E::PatternPoint { p, q, center: Some(c), angle: deg.to_radians(), offset: Vec2::ZERO, directions: [None, None] }),
+        Constraint::PatternMove(p, q, d, _) if p != q => one(E::PatternPoint { p, q, center: None, angle: 0.0, offset: to_vec(d), directions: [None, None] }),
+        Constraint::PatternSize(a, b, _) if a != b && alike(a, b) && !line(a) => one(E::PatternRadius { a, b }),
         Constraint::Diameter(c, v) if round(c) => one(E::Diameter { c, value: size(v)? }),
         Constraint::PointLineDistance(p, l, v) if line(l) && !s.curves[l].points().contains(&p) => one(E::PointLineDistance { p, l, value: size(v)? }),
         Constraint::LineDistance(a, b, v) if lines(a, b) => {
@@ -114,6 +237,10 @@ fn build(s: &Sketch) -> Bridge {
                 Curve::Line { a, b } => CurveKind::Line { a, b },
                 Curve::Arc { c, a, b } => CurveKind::Arc { c, a, b },
                 Curve::Circle { c, r } => CurveKind::Circle { c, r },
+                Curve::Ellipse { c, m, r } => CurveKind::Ellipse { c, m, r },
+                // Only its points matter to the solver (the curve follows them), but every curve
+                // needs its place in the list.
+                Curve::Spline { ref pts, closed } => CurveKind::Line { a: pts[0], b: pts[if closed { 1 } else { pts.len() - 1 }] },
             };
             curve(i, kind, s.construction.contains(&i))
         })
@@ -122,6 +249,9 @@ fn build(s: &Sketch) -> Bridge {
     let mut out = Bridge { eng, owner: vec![], duplicate: vec![], bad: vec![] };
     let mut seen = std::collections::HashSet::new();
     for (i, &k) in s.constraints.iter().enumerate() {
+        if s.is_driven(i) {
+            continue;
+        }
         if !seen.insert(format!("{k:?}")) {
             out.duplicate.push(i);
             continue;
@@ -156,7 +286,7 @@ fn write_back(s: &mut Sketch, eng: &engine::Sketch) {
         p.p = v2(q.pos.x, q.pos.y);
     }
     for (c, d) in s.curves.iter_mut().zip(eng.curves.iter()) {
-        if let (Curve::Circle { r, .. }, CurveKind::Circle { r: nr, .. }) = (c, &d.kind) {
+        if let (Curve::Circle { r, .. }, CurveKind::Circle { r: nr, .. }) | (Curve::Ellipse { r, .. }, CurveKind::Ellipse { r: nr, .. }) = (c, &d.kind) {
             *r = *nr;
         }
     }
@@ -173,7 +303,7 @@ fn arcs_consistent(s: &Sketch) -> bool {
 /// Which points can still move, when there are no constraints at all: every one that isn't fixed.
 fn free_dof(s: &Sketch) -> usize {
     let free = s.points.iter().filter(|p| !p.fixed).count();
-    let circles = s.curves.iter().filter(|c| matches!(c, Curve::Circle { .. })).count();
+    let circles = s.curves.iter().filter(|c| matches!(c, Curve::Circle { .. } | Curve::Ellipse { .. })).count();
     let arcs = s.curves.iter().filter(|c| matches!(c, Curve::Arc { .. }) && c.points().iter().any(|&p| !s.points[p].fixed)).count();
     (2 * free + circles).saturating_sub(arcs)
 }
@@ -255,6 +385,9 @@ fn set_value(k: &mut E, v: f64) {
         | E::DistanceX { value, .. }
         | E::DistanceY { value, .. }
         | E::PointLineDistance { value, .. }
+        | E::LineCircleDistance { value, .. }
+        | E::PointCircleDistance { value, .. }
+        | E::CircleCircleDistance { value, .. }
         | E::Length { value, .. }
         | E::Radius { value, .. }
         | E::Diameter { value, .. }
@@ -371,7 +504,7 @@ pub(crate) fn state(s: &Sketch) -> SketchState {
     }
     if s.constraints.is_empty() && arcs_consistent(s) {
         let point_fixed: Vec<bool> = s.points.iter().map(|p| p.fixed).collect();
-        let curve_fixed = s.curves.iter().map(|c| !matches!(c, Curve::Circle { .. }) && c.points().iter().all(|&p| point_fixed[p])).collect();
+        let curve_fixed = s.curves.iter().map(|c| !matches!(c, Curve::Circle { .. } | Curve::Ellipse { .. }) && c.points().iter().all(|&p| point_fixed[p])).collect();
         return SketchState { converged: true, dof: free_dof(s), point_fixed, curve_fixed, conflicting: vec![], redundant: vec![] };
     }
     let b = build(s);
@@ -403,5 +536,12 @@ pub(crate) fn state(s: &Sketch) -> SketchState {
         v.resize(n, false);
         v
     };
-    SketchState { converged, dof: r.dof, point_fixed: fit(r.point_determined, s.points.len()), curve_fixed: fit(r.curve_determined, s.curves.len()), conflicting, redundant }
+    let point_fixed = fit(r.point_determined, s.points.len());
+    let mut curve_fixed = fit(r.curve_determined, s.curves.len());
+    for (f, c) in curve_fixed.iter_mut().zip(&s.curves) {
+        if matches!(c, Curve::Spline { .. }) {
+            *f = c.points().iter().all(|&p| point_fixed[p]);
+        }
+    }
+    SketchState { converged, dof: r.dof, point_fixed, curve_fixed, conflicting, redundant }
 }

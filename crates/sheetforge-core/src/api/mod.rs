@@ -129,13 +129,13 @@ pub static APP_COMMANDS: &[Command] = &[
     cmd("redo", Effect::Edits, "Redo in the app.", &[], app_only),
     cmd("simulate", Effect::Reads, "Start the cut simulation in the app.", &[flag("play", "false = show it paused."), args::num("t", "Seconds into the program to start at.").at_least(0.0)], app_only),
     cmd("show_gcode", Effect::Reads, "Post and open the G-code window in the app.", &[], app_only),
-    cmd("open_file", Effect::Replaces, "Open a file in the app like File ▸ Open: a .sfg project, a DXF/SVG to import, an image (opens the trace window) or .nc/.tap G-code (preview).", &[text("path", "").required(), flag("ask", "Ask about unsaved work first, as when the user opens a file.")], app_only),
+    cmd("open_file", Effect::Replaces, "Open a file in the app like File ▸ Open: a .sfg project, a DXF/SVG to import, an image (opens the trace window) or .nc/.tap/.gm G-code (preview).", &[text("path", "").required(), flag("ask", "Ask about unsaved work first, as when the user opens a file.")], app_only),
     cmd("view", Effect::Reads, "Show or hide things in the app's view.", &[flag("metal", "The finished parts, as metal."), flag("toolpath", ""), flag("rapids", "Moves between cuts."), flag("order", "Cut numbers."), flag("holes", "Ring every small hole with how it will be cut.")], app_only),
     cmd(
         "show_window",
         Effect::Reads,
         "Open or close one of the app's windows.",
-        &[text("name", "script, nest, pattern, generator, machine, posts, cut_chart, kerf, array, offset, bridges, plate, corners, check, gcode or help.").required(), flag("open", "false = close it.")],
+        &[text("name", "script, nest, pattern, generator, machine, posts, cut_chart, tuning, array, offset, bridges, plate, corners, check, gcode or help.").required(), flag("open", "false = close it.")],
         app_only,
     ),
     cmd(

@@ -412,6 +412,9 @@ pub struct Document {
     /// Sheets in this job, laid out left to right with SHEET_GAP between them.
     #[serde(default = "one_sheet")]
     pub sheet_count: usize,
+    /// Named sizes that formulas can use.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub params: Vec<crate::formula::Param>,
 }
 
 fn one_sheet() -> usize {
@@ -445,6 +448,7 @@ impl Default for Document {
             next_id: 1,
             underlay: None,
             sheet_count: 1,
+            params: vec![],
         };
         d.add_layer("Cut");
         d

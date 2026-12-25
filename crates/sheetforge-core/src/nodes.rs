@@ -6,6 +6,14 @@ use crate::geom::{BBox, Contour, Seg, V2, Vertex, seg_intersections};
 
 // ------------------------------------------------------------------------------------- editing
 
+/// The three kinds of node, as Torchmate CAD names them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NodeKind {
+    Sharp,
+    Tangent,
+    Rounded,
+}
+
 impl Contour {
     /// Neighbours of a vertex along the path (None past the end of an open path).
     pub fn prev_index(&self, vi: usize) -> Option<usize> {
@@ -247,6 +255,62 @@ impl Contour {
         self.verts = out;
     }
 
+    /// What a node is: a corner, the smooth end of a straight line, or part of a flowing curve.
+    pub fn node_kind(&self, i: usize) -> NodeKind {
+        let (Some(a), Some(_)) = (self.prev_index(i), self.next_index(i)) else { return NodeKind::Sharp };
+        let (s, t) = (self.seg(a), self.seg(i));
+        let (t0, t1) = (s.tangent(1.0).norm(), t.tangent(0.0).norm());
+        if t0.cross(t1).atan2(t0.dot(t1)).abs() > 0.02 {
+            return NodeKind::Sharp;
+        }
+        match (s, t) {
+            (Seg::Line { .. }, Seg::Line { .. }) => NodeKind::Sharp,
+            (Seg::Arc { .. }, Seg::Arc { .. }) => NodeKind::Rounded,
+            _ => NodeKind::Tangent,
+        }
+    }
+
+    /// The line on one side of each node stays straight and the other side leaves it smoothly.
+    pub fn tangent_nodes(&mut self, picked: &[usize]) {
+        for &i in picked {
+            let (Some(a), Some(b)) = (self.prev_index(i), self.next_index(i)) else { continue };
+            let (pa, p, pb) = (self.verts[a].p, self.verts[i].p, self.verts[b].p);
+            let after_is_line = matches!(self.seg(i), Seg::Line { .. }) && matches!(self.seg(a), Seg::Arc { .. });
+            if after_is_line {
+                self.verts[a].b = half_tan(p - pa, (pb - p).norm());
+            } else {
+                self.verts[a].b = 0.0;
+                self.verts[i].b = half_tan((p - pa).norm(), pb - p);
+            }
+        }
+    }
+
+    /// Every node on one circle, round the middle of them all.
+    pub fn circle_nodes(&mut self) {
+        let n = self.verts.len();
+        if n < 2 || !self.closed {
+            return;
+        }
+        let ccw = self.is_ccw();
+        let c = self.verts.iter().fold(V2::ZERO, |m, v| m + v.p) * (1.0 / n as f64);
+        let r = self.verts.iter().map(|v| v.p.dist(c)).sum::<f64>() / n as f64;
+        if r < 1e-9 {
+            return;
+        }
+        // In the order they were in, spread by the way they faced.
+        let mut ang: Vec<f64> = self.verts.iter().map(|v| (v.p - c).angle()).collect();
+        let turn = |a: f64, b: f64| (if ccw { b - a } else { a - b }).rem_euclid(std::f64::consts::TAU);
+        if (0..n).map(|i| turn(ang[i], ang[(i + 1) % n])).sum::<f64>() > std::f64::consts::TAU + 1e-6 {
+            // They don't go round just once: space them evenly.
+            let step = std::f64::consts::TAU / n as f64 * if ccw { 1.0 } else { -1.0 };
+            ang = (0..n).map(|i| ang[0] + step * i as f64).collect();
+        }
+        for i in 0..n {
+            let sweep = turn(ang[i], ang[(i + 1) % n]);
+            self.verts[i] = Vertex { p: c + V2::from_angle(ang[i]) * r, b: (sweep / 4.0).tan() * if ccw { 1.0 } else { -1.0 } };
+        }
+    }
+
     /// Straight lines either side of these nodes.
     pub fn sharpen_nodes(&mut self, picked: &[usize]) {
         for &i in picked {
@@ -285,13 +349,13 @@ fn bulge_through(a: V2, b: V2, m: V2) -> f64 {
 }
 
 /// Bulge of an arc whose start direction is `t` and chord is `d` (or chord `t`, end direction `d`).
-fn half_tan(t: V2, d: V2) -> f64 {
+pub(crate) fn half_tan(t: V2, d: V2) -> f64 {
     let a = t.cross(d).atan2(t.dot(d));
     if a.abs() < 1e-9 { 0.0 } else { (a / 2.0).tan().clamp(-1e3, 1e3) }
 }
 
 /// Direction at `p` of the circle through three points (straight on when they line up).
-fn circle_tangent(a: V2, p: V2, b: V2) -> Option<V2> {
+pub(crate) fn circle_tangent(a: V2, p: V2, b: V2) -> Option<V2> {
     let (u, w) = (p - a, b - p);
     if u.len() < 1e-9 || w.len() < 1e-9 {
         return None;
@@ -307,7 +371,7 @@ fn circle_tangent(a: V2, p: V2, b: V2) -> Option<V2> {
 }
 
 /// Where two arcs meet that leave `p` along `t0` and arrive at `q` along `t1`.
-fn biarc_joint(p: V2, t0: V2, q: V2, t1: V2) -> Option<V2> {
+pub(crate) fn biarc_joint(p: V2, t0: V2, q: V2, t1: V2) -> Option<V2> {
     let v = q - p;
     let t = t0 + t1;
     let k = 2.0 * (1.0 - t0.dot(t1));
@@ -791,6 +855,33 @@ mod tests {
     /// 100 x 60 rectangle whose top edge makes a 3 mm loop on the way across.
     fn looped() -> Contour {
         poly(&[(0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (48.0, 60.0), (48.0, 63.0), (51.0, 63.0), (51.0, 57.0), (47.0, 57.0), (47.0, 60.0), (0.0, 60.0)], true)
+    }
+
+    #[test]
+    fn node_kinds_change_round_and_back() {
+        let mut c = Contour::polyline(&[v2(0.0, 0.0), v2(40.0, 0.0), v2(60.0, 20.0), v2(30.0, 50.0), v2(0.0, 40.0)], true);
+        assert!((0..5).all(|i| c.node_kind(i) == NodeKind::Sharp));
+        c.tangent_nodes(&[1]);
+        assert_eq!(c.node_kind(1), NodeKind::Tangent);
+        assert!(c.seg(0).tangent(1.0).norm().cross(c.seg(1).tangent(0.0).norm()).abs() < 1e-9);
+        c.smooth_nodes(&[2]);
+        let i = c.verts.iter().position(|v| v.p.near(v2(60.0, 20.0), 1e-9)).unwrap();
+        assert_eq!(c.node_kind(i), NodeKind::Rounded);
+        c.sharpen_nodes(&[i]);
+        assert_eq!(c.node_kind(i), NodeKind::Sharp);
+        // All on a circle, whichever way round it runs.
+        for back in [false, true] {
+            let mut s = Contour::rect(v2(0.0, 0.0), v2(30.0, 20.0));
+            if back {
+                s.reverse();
+            }
+            s.circle_nodes();
+            assert_eq!((s.verts.len(), s.is_ccw()), (4, !back));
+            let r = (15.0f64 * 15.0 + 100.0).sqrt();
+            assert!((s.area().abs() - std::f64::consts::PI * r * r).abs() < 1e-6, "{}", s.area());
+        }
+        let open = Contour::polyline(&[v2(0.0, 0.0), v2(10.0, 0.0), v2(10.0, 10.0)], false);
+        assert_eq!((open.node_kind(0), open.node_kind(2)), (NodeKind::Sharp, NodeKind::Sharp));
     }
 
     #[test]

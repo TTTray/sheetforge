@@ -5,7 +5,7 @@
 //! `sketch_tools`. Editing the nodes of plain shapes lives in `node_edit`.
 
 use crate::app::{App, Ribbon};
-use crate::canvas::{RectBy, Tool};
+use crate::canvas::{LineBy, PolyBy, SlotBy, XBy, RectBy, Tool};
 use egui::{Pos2, Rect};
 use sheetforge_core::Id;
 use sheetforge_core::doc::Prim;
@@ -33,6 +33,23 @@ pub enum SkMode {
     Break,
     Offset,
     Mirror,
+    Chamfer,
+    /// Picking for the pattern, move or scale window.
+    Form,
+    /// Bring another shape's outline in as reference lines.
+    Project,
+    /// A circle touching this many picked lines.
+    TanCircle(u8),
+}
+
+/// A dimension being made: what's typed in its box, and where it was put.
+#[derive(Clone, Debug, Default)]
+pub struct NewDim {
+    pub text: String,
+    pub typed: bool,
+    pub at: Option<V2>,
+    /// The box has just opened.
+    pub fresh: bool,
 }
 
 #[derive(Default)]
@@ -52,9 +69,19 @@ pub struct NodeState {
     pub mode: Option<SkMode>,
     /// Mirror: what to mirror has been picked, now it's the mirror line's turn.
     pub mirror: Option<Vec<usize>>,
-    /// New lines, arcs and circles are drawn as construction.
-    pub draw_construction: bool,
-    pub hide_constraints: bool,
+    /// What new lines are: 0 normal, 1 construction, 2 centre lines.
+    pub line_type: u8,
+    pub new_dim: Option<NewDim>,
+    pub form: Option<crate::sketch_screen::ToolForm>,
+    /// How far back a chamfer goes along each side (the second 0 = the same).
+    pub chamfer: [f64; 2],
+    /// The drawing as it was before this sketch was opened, and just after: for Cancel, and to
+    /// leave no trace of only looking.
+    pub before: Option<Box<(sheetforge_core::Document, sheetforge_core::Document)>>,
+    /// Where each line was clicked for a tangent circle.
+    pub clicks: Vec<V2>,
+    /// When Esc was last pressed with nothing left to cancel.
+    pub last_esc: f64,
     pub box_from: Option<Pos2>,
     /// Curve drag: where it was grabbed and where its points were.
     pub grab: Option<(V2, Vec<(usize, V2)>)>,
@@ -121,16 +148,22 @@ impl App {
         if drag.is_some() {
             f(s);
         } else {
-            let (old, labels) = (s.constraints.clone(), s.labels.clone());
             f(s);
-            if s.constraints.len() != old.len() || s.constraints.iter().zip(&old).any(|(a, b)| a != b) {
-                s.carry_labels(&old, &labels);
-            }
             self.node.state = None;
         }
         let r = s.solve(drag);
         e.contours = s.contours();
+        let linked = s.dims.iter().any(|d| !d.expr.is_empty());
         self.node.report = Some(r);
+        if drag.is_none() {
+            self.doc.name_dims();
+            // Other sizes may follow one that just changed.
+            if (linked || !self.doc.params.is_empty())
+                && let Err(e) = self.doc.update_formulas()
+            {
+                self.status(format!("⚠ {e}"));
+            }
+        }
     }
 
     /// What the solver knows, worked out again after a change (not on every frame of a drag).
@@ -141,7 +174,7 @@ impl App {
             // Where the part sits on the sheet isn't part of its shape (it gets moved and nested),
             // so with nothing fixed one point is taken as the place to measure from.
             let st = match s.curves.first() {
-                Some(c) if !s.points.iter().any(|p| p.fixed) => {
+                Some(c) if s.origin.is_none() && !s.points.iter().any(|p| p.fixed) => {
                     let mut t = s.clone();
                     t.points[c.points()[0]].fixed = true;
                     t.state()
@@ -151,6 +184,29 @@ impl App {
             self.node.state = Some(st);
         }
         self.node.state.clone().unwrap_or_default()
+    }
+
+    /// Where the open sketch's zero is: what the pointer's X and Y are counted from.
+    pub fn sketch_zero(&self) -> V2 {
+        self.open_sketch().and_then(|s| Some(s.points.get(s.origin?)?.p)).unwrap_or(V2::ZERO)
+    }
+
+    /// Leave the sketch as if it hadn't been opened: one step that Undo brings back.
+    pub fn cancel_sketch(&mut self) {
+        let Some(b) = self.node.before.take() else {
+            self.exit_sketch();
+            return;
+        };
+        let changed = self.doc != b.1;
+        let now = self.doc.clone();
+        self.sketch_edit = None;
+        self.exit_sketch();
+        self.sel.clear();
+        self.doc = b.0;
+        if changed {
+            self.push_undo(now);
+            self.status("Sketch cancelled: back to how it was (Undo brings it back)".into());
+        }
     }
 
     pub fn enter_sketch(&mut self, id: Id) {
@@ -164,8 +220,21 @@ impl App {
             self.ribbon = Ribbon::Sketch;
         }
         self.sketch_edit = Some(id);
+        // Sizes can be taken from the sketch's own zero; one without it gets it at its corner.
+        let before = self.doc.clone();
+        if let Some(e) = self.doc.entity_mut(id) {
+            let at = e.bbox();
+            if let Some(Prim::Sketch(s)) = &mut e.prim
+                && s.origin.is_none()
+            {
+                s.add_origin(if at.is_empty() { V2::ZERO } else { at.min });
+            }
+        }
+        self.doc.name_dims();
+        self.node.before = Some(Box::new((before, self.doc.clone())));
         self.node.sel.clear();
         self.node.mode = None;
+        self.node.line_type = 0;
         self.node.state = None;
         self.node.report = None;
         self.sel = vec![id];
@@ -174,6 +243,10 @@ impl App {
         }
         // On a small screen the panel would cover the drawing.
         self.show_right = !self.small_screen;
+        // Face it, with room round it.
+        if !self.small_screen {
+            self.look_at_sketch();
+        }
         self.status("Sketch open. Draw it roughly, then use Dimension to type the sizes.".into());
     }
 
@@ -183,8 +256,15 @@ impl App {
         self.end_chain();
         if let Some(id) = self.sketch_edit.take() {
             self.sel = vec![id];
+            // Only looked at: no trace of having been opened.
+            if let Some(b) = self.node.before.take()
+                && b.1 == self.doc
+                && b.0.entity(id).is_some()
+            {
+                self.doc = b.0;
+            }
             // Nothing drawn: don't leave an empty sketch lying about.
-            if self.sketch_of(id).is_some_and(|s| s.curves.is_empty()) {
+            if self.sketch_of(id).is_some_and(|s| s.curves.is_empty() && s.texts.is_empty()) {
                 self.doc.remove_entities(&[id]);
                 self.sel.clear();
             }
@@ -196,8 +276,7 @@ impl App {
                 self.tool = Tool::Points;
             }
         }
-        let keep = (self.node.fillet_r, self.node.hide_constraints);
-        self.node = NodeState { fillet_r: keep.0, hide_constraints: keep.1, ..Default::default() };
+        self.node = NodeState { fillet_r: self.node.fillet_r, chamfer: self.node.chamfer, ..Default::default() };
     }
 
     /// Convert the selected shapes into one constraint sketch and start editing it.
@@ -233,9 +312,18 @@ impl App {
     /// An empty sketch to draw into (a drawing tool was picked with no sketch open).
     pub fn start_sketch(&mut self) {
         self.checkpoint();
+        let before = self.doc.clone();
         let layer = self.active_layer();
-        let id = self.doc.add_entity(layer, vec![], Some(Prim::Sketch(Sketch::default())));
+        let mut s = Sketch::default();
+        // Its zero goes in the middle of the sheet, on a round number, with room on every side.
+        let step = if self.doc.units.scale() > 2.0 { 25.4 } else { 10.0 };
+        let mid = v2(self.doc.sheet.w, self.doc.sheet.h) * 0.5;
+        s.add_origin(v2((mid.x / step).round() * step, (mid.y / step).round() * step));
+        let id = self.doc.add_entity(layer, vec![], Some(Prim::Sketch(s)));
         self.enter_sketch(id);
+        if let Some(b) = &mut self.node.before {
+            b.0 = before;
+        }
     }
 
     pub fn new_sketch(&mut self) {
@@ -262,21 +350,45 @@ impl App {
         let placed_ref = &mut placed;
         let tool = self.tool;
         let rect_by = self.tool_opts.rect_by;
-        let construction = self.node.draw_construction;
+        let (line_by, slot_by, poly_by) = (self.tool_opts.line_by, self.tool_opts.slot_by, self.tool_opts.poly_by);
+        let line_type = self.node.line_type;
         let slot_w = self.tool_opts.slot_width;
+        let sides = self.tool_opts.sides;
+        let middle = self.ix.pending_middle.take();
+        // The formula typed for each size, if it was one.
+        let exprs = std::mem::take(&mut self.ix.pending_exprs);
+        let unit = self.doc.units.scale();
         // Lines drawn within 3° of level/plumb get H/V constraints; typed values become dimensions.
         self.with_sketch(None, move |s| {
             let new = s.append_drawn(&cs, tol, 3.0);
             *placed_ref = new.clone();
-            if construction {
+            if line_type > 0 {
                 s.construction.extend(&new);
             }
+            if line_type == 2 {
+                s.centerlines.extend(&new);
+            }
+            let sized_from = s.constraints.len();
             if let (Some(prev), Some(&first)) = (tangent_to, new.first())
                 && prev < s.curves.len()
             {
                 s.constraints.push(Constraint::Tangent(prev, first));
             }
             match tool {
+                Tool::Slot if matches!(slot_by, SlotBy::Arc3 | SlotBy::ArcCentre) => {
+                    // The two long arcs go round one centre, and the ends are alike.
+                    let mut arcs: Vec<usize> = new.iter().copied().filter(|&c| matches!(s.curves[c], Curve::Arc { .. })).collect();
+                    arcs.sort_by(|a, b| s.radius_of(*b).unwrap_or(0.0).total_cmp(&s.radius_of(*a).unwrap_or(0.0)));
+                    if let [big, small, e1, e2] = arcs[..] {
+                        s.constraints.extend([Constraint::Concentric(big, small), Constraint::Equal(e1, e2)]);
+                    }
+                }
+                Tool::Line if line_by == LineBy::Mid => {
+                    if let (Some(m), Some(&l)) = (middle, new.first()) {
+                        let p = s.point_at(m, 1e-6);
+                        s.constraints.push(Constraint::Midpoint(p, l));
+                    }
+                }
                 Tool::Slot => {
                     // Both ends the same size, the sides the slot's width apart, and a centre line.
                     let arcs: Vec<usize> = new.iter().copied().filter(|&c| matches!(s.curves[c], Curve::Arc { .. })).collect();
@@ -292,7 +404,8 @@ impl App {
                 Tool::Polygon if new.len() >= 3 => {
                     // Equal sides with their corners on a construction circle: it stays regular.
                     let corners: Vec<usize> = new.iter().filter_map(|&c| if let Curve::Line { a, .. } = s.curves[c] { Some(a) } else { None }).collect();
-                    s.constraints.retain(|k| !matches!(k, Constraint::Horizontal(c) | Constraint::Vertical(c) if new.contains(c)));
+                    let keep: Vec<bool> = s.constraints.iter().map(|k| !matches!(k, Constraint::Horizontal(c) | Constraint::Vertical(c) if new.contains(c))).collect();
+                    s.keep_only(&keep);
                     let mid = corners.iter().fold(V2::ZERO, |m, &p| m + s.points[p].p) * (1.0 / corners.len() as f64);
                     let r = corners.first().map_or(1.0, |&p| s.points[p].p.dist(mid));
                     let c = s.add_point(mid);
@@ -307,6 +420,14 @@ impl App {
                     }
                 }
                 Tool::Rect if rect_by == RectBy::Centre && new.len() == 4 => s.add_rect_centre(&new),
+                Tool::Rect if rect_by == RectBy::EdgeCentre && new.len() == 4 => {
+                    if let Some(m) = middle
+                        && let Some(&l) = new.iter().find(|&&l| s.curve_distance(l, m) < 1e-6)
+                    {
+                        let p = s.point_at(m, 1e-6);
+                        s.constraints.push(Constraint::Midpoint(p, l));
+                    }
+                }
                 Tool::Rect if new.len() == 4 && !s.constraints.iter().any(|k| matches!(k, Constraint::Horizontal(c) | Constraint::Vertical(c) if new.contains(c))) => {
                     // At an angle: nothing says it's square yet.
                     s.constraints.extend([Constraint::Perpendicular(new[0], new[1]), Constraint::Parallel(new[0], new[2]), Constraint::Parallel(new[1], new[3])]);
@@ -314,10 +435,33 @@ impl App {
                 _ => {}
             }
             let Some((tool, v)) = dims else { return };
+            let made = |s: &mut Sketch| {
+                // In the order they were typed: the formula goes with its size.
+                let mut from = sized_from;
+                for (i, e) in exprs.iter().enumerate() {
+                    let (Some(e), Some(v)) = (e, v.get(i).copied().flatten()) else { continue };
+                    if let Some(k) = (from..s.constraints.len()).find(|&k| s.constraints[k].value() == Some(v)) {
+                        let d = s.info_mut(k);
+                        (d.expr, d.unit) = (e.clone(), unit);
+                        from = k + 1;
+                    }
+                }
+            };
             match tool {
                 Tool::Line => {
                     if let (Some(l), Some(&c)) = (v[0], new.first()) {
                         s.constraints.push(Constraint::Length(c, l));
+                    }
+                }
+                Tool::Rect if new.len() == 8 => {
+                    // Rounded: the sizes run from side to side.
+                    let lines: Vec<usize> = new.iter().copied().filter(|&c| s.curves[c].is_line()).collect();
+                    let level = |s: &Sketch, c: usize| s.constraints.contains(&Constraint::Horizontal(c));
+                    let (h, u): (Vec<usize>, Vec<usize>) = lines.iter().partition(|&&c| level(s, c));
+                    for (v, l) in [(v[0], u), (v[1], h)] {
+                        if let (Some(v), [a, b]) = (v, &l[..]) {
+                            s.constraints.push(Constraint::LineDistance(*a, *b, v));
+                        }
                     }
                 }
                 Tool::Rect if new.len() == 4 => {
@@ -329,9 +473,18 @@ impl App {
                     }
                 }
                 // The centre line, and the circle the corners sit on, were added last.
-                Tool::Slot | Tool::Polygon => {
+                Tool::Polygon if poly_by == PolyBy::Edge => {
+                    if let (Some(l), Some(&c)) = (v[0], new.first()) {
+                        s.constraints.push(Constraint::Length(c, l));
+                    }
+                }
+                Tool::Slot | Tool::Polygon if !matches!(slot_by, SlotBy::Arc3 | SlotBy::ArcCentre) || tool == Tool::Polygon => {
                     if let (Some(l), Some(c)) = (v[0], s.curves.len().checked_sub(1).filter(|c| s.construction.contains(c))) {
-                        s.constraints.push(if tool == Tool::Slot { Constraint::Length(c, l) } else { Constraint::Diameter(c, l * 2.0) });
+                        s.constraints.push(match tool {
+                            Tool::Slot => Constraint::Length(c, match slot_by { SlotBy::Overall => (l - slot_w).max(1e-3), SlotBy::Centre => l * 2.0, _ => l }),
+                            _ if poly_by == PolyBy::Outside => Constraint::Diameter(c, l * 2.0 / (std::f64::consts::PI / sides as f64).cos()),
+                            _ => Constraint::Diameter(c, l * 2.0),
+                        });
                     }
                 }
                 Tool::Arc => {
@@ -350,11 +503,139 @@ impl App {
                 }
                 _ => {}
             }
+            made(s);
         });
         if matches!(self.tool, Tool::Line | Tool::Arc) {
             self.ix.chain_last = placed.last().copied();
         }
         true
+    }
+
+    /// Put something that isn't lines and arcs into the sketch: points, splines, ellipses, long
+    /// construction lines. `f` returns the new curves.
+    fn put(&mut self, f: impl FnOnce(&mut Sketch, f64) -> Vec<usize>) {
+        self.checkpoint();
+        let tol = (3.0 / self.view.scale).max(1e-6);
+        let line_type = self.node.line_type;
+        self.with_sketch(None, |s| {
+            let (points, curves) = (s.points.len(), s.curves.len());
+            let new = f(s, tol);
+            if line_type > 0 {
+                let more: Vec<usize> = new.iter().copied().filter(|c| !s.construction.contains(c)).collect();
+                s.construction.extend(more);
+            }
+            if line_type == 2 {
+                s.centerlines.extend(&new);
+            }
+            if !new.is_empty() {
+                s.attach_new(points, curves);
+            }
+        });
+    }
+
+    /// The tools that place something other than lines and arcs. True: it was one of them.
+    pub fn commit_free(&mut self, cur: V2) -> bool {
+        let pts = self.ix.pts.clone();
+        let vals = self.inline_values();
+        match (self.tool, &pts[..]) {
+            (Tool::Ellipse, &[c, m]) => {
+                let d = (m - c).norm();
+                let r = vals[0].unwrap_or(d.cross(cur - c).abs()).max(0.01);
+                let major = self.ix.typed.first().copied().flatten();
+                self.put(|s, tol| {
+                    let c = s.point_at(c, tol);
+                    let m = s.add_point(m);
+                    s.curves.push(Curve::Ellipse { c, m, r });
+                    let new = s.curves.len() - 1;
+                    s.constraints.extend(major.map(|v| Constraint::Distance(c, m, v)));
+                    s.constraints.extend(vals[0].map(|v| Constraint::Radius(new, v)));
+                    vec![new]
+                });
+            }
+            (Tool::XLine, _) => {
+                let long = (self.doc.sheet.w + self.doc.sheet.h) * 1.5;
+                let by = self.tool_opts.x_by;
+                let (at, dir) = match (by, &pts[..]) {
+                    (XBy::Level, _) => (cur, v2(1.0, 0.0)),
+                    (XBy::Plumb, _) => (cur, v2(0.0, 1.0)),
+                    (XBy::Two, &[a]) if !a.near(cur, 1e-6) => (a, (cur - a).norm()),
+                    _ => return false,
+                };
+                let to = (by == XBy::Two).then_some(cur);
+                self.put(|s, tol| {
+                    // The points it was drawn through, so it stays on them.
+                    let on: Vec<usize> = std::iter::once(at).chain(to).map(|p| s.point_at(p, tol)).collect();
+                    let l = s.add_line(at - dir * long, at + dir * long, 0.0);
+                    s.construction.push(l);
+                    s.constraints.extend(on.into_iter().map(|p| Constraint::PointOnCurve(p, l)));
+                    match by {
+                        XBy::Level => s.constraints.push(Constraint::Horizontal(l)),
+                        XBy::Plumb => s.constraints.push(Constraint::Vertical(l)),
+                        XBy::Two => {}
+                    }
+                    vec![l]
+                });
+            }
+            (Tool::Point, _) => {
+                self.put(|s, tol| {
+                    let n = s.points.len();
+                    let p = s.point_at(cur, tol);
+                    if p == n {
+                        let on: Vec<usize> = (0..s.curves.len()).filter(|&c| !matches!(s.curves[c], Curve::Spline { .. }) && s.curve_distance(c, cur) < 1e-6).take(2).collect();
+                        s.constraints.extend(on.into_iter().map(|c| Constraint::PointOnCurve(p, c)));
+                    }
+                    vec![]
+                });
+            }
+            _ => return false,
+        }
+        self.ix.pts.clear();
+        self.ix.inline = Default::default();
+        self.ix.inline_focus = 0;
+        self.end_chain();
+        true
+    }
+
+    /// A spline through the clicked points.
+    pub fn put_spline(&mut self, pts: &[V2], closed: bool) {
+        self.put(|s, tol| {
+            let mut ids: Vec<usize> = vec![];
+            for &p in pts {
+                let i = s.point_at(p, tol);
+                if !ids.contains(&i) {
+                    ids.push(i);
+                }
+            }
+            if ids.len() < 2 {
+                return vec![];
+            }
+            let closed = closed && ids.len() > 2;
+            s.curves.push(Curve::Spline { pts: ids, closed });
+            vec![s.curves.len() - 1]
+        });
+    }
+
+    pub fn text_shape(&self, t: &sheetforge_core::text::TextSpec) -> Vec<sheetforge_core::Contour> {
+        let mut t = t.clone();
+        t.pos = V2::ZERO;
+        Prim::Text(t).build(self.fonts.as_deref())
+    }
+
+    pub fn put_text(&mut self, at: V2) {
+        let spec = self.tool_opts.text.clone();
+        let shape = self.text_shape(&spec);
+        if shape.is_empty() {
+            self.status("Fonts are still loading. Try again in a second.".into());
+            return;
+        }
+        self.put(|s, tol| {
+            s.add_text(at, spec, shape, tol);
+            vec![]
+        });
+        let p = self.open_sketch().and_then(|s| s.texts.last().map(|t| t.p));
+        self.set_tool(Tool::Select);
+        self.node.sel = p.map(NodeRef::Pt).into_iter().collect();
+        self.status("Text placed. Change it in the sketch card; drag its corner point to move it.".into());
     }
 
     // ----------------------------------------------------------------------------------- hits
@@ -399,6 +680,13 @@ impl App {
         let add = mods.shift || mods.command;
         if self.node.drag.is_none() {
             self.node.hover = pointer.and_then(|p| if self.node.mode.is_some() { self.geometry_hit(p) } else { self.node_hit(p) });
+            // With Dimension on and nothing picked, a size can be clicked to change it.
+            if self.node.mode == Some(SkMode::Dimension)
+                && self.node.sel.is_empty()
+                && let Some(k) = pointer.and_then(|p| self.dim_label_at(p))
+            {
+                self.node.hover = Some(NodeRef::Con(k));
+            }
         }
 
         // Right-click: finish the current step, or a menu for what's under the pointer.
@@ -418,6 +706,8 @@ impl App {
             if resp.secondary_clicked() {
                 self.node.mode = None;
                 self.node.mirror = None;
+                self.node.form = None;
+                self.node.new_dim = None;
                 self.node.sel.clear();
             }
         } else {
@@ -475,6 +765,7 @@ impl App {
                 match self.node.mode {
                     None => self.box_in_sketch(a, b, add),
                     Some(SkMode::Mirror) if self.node.mirror.is_none() => self.box_in_sketch(a, b, true),
+                    Some(SkMode::Form) => self.box_in_sketch(a, b, true),
                     _ => {}
                 }
             }
@@ -513,11 +804,18 @@ impl App {
             }
             if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                 // One step back at a time; the sketch itself stays open until Finish.
-                if !self.node.sel.is_empty() || self.node.mirror.is_some() {
+                if self.node.form.is_some() {
+                    self.close_form();
+                } else if !self.node.sel.is_empty() || self.node.mirror.is_some() {
                     self.node.sel.clear();
                     self.node.mirror = None;
-                } else if self.node.mode.take().is_none() {
-                    self.status("Click Finish sketch when you're done".into());
+                    self.node.new_dim = None;
+                    self.node.last_esc = self.time;
+                } else if self.node.mode.take().is_some() || self.time - self.node.last_esc > 0.6 {
+                    self.node.last_esc = self.time;
+                } else {
+                    // Twice, quickly: done.
+                    self.exit_sketch();
                 }
             }
         }
@@ -610,14 +908,11 @@ impl App {
         self.with_sketch(None, move |s| {
             for k in cons.into_iter().rev() {
                 if k < s.constraints.len() {
-                    s.constraints.remove(k);
-                    if k < s.labels.len() {
-                        s.labels.remove(k);
-                    }
+                    s.take_out(k);
                 }
             }
             // Points that only these curves used go with them.
-            let used = |s: &Sketch, p: usize| s.curves.iter().any(|c| c.points().contains(&p));
+            let used = |s: &Sketch, p: usize| s.texts.iter().any(|t| t.p == p) || s.curves.iter().any(|c| c.points().contains(&p));
             let was: Vec<usize> = cvs.iter().filter(|&&c| c < s.curves.len()).flat_map(|&c| s.curves[c].points()).collect();
             for ci in cvs.into_iter().rev() {
                 if ci < s.curves.len() {
@@ -628,7 +923,7 @@ impl App {
             pts.sort_unstable();
             pts.dedup();
             for pi in pts.into_iter().rev() {
-                if pi < s.points.len() {
+                if pi < s.points.len() && s.origin != Some(pi) {
                     s.remove_point(pi);
                 }
             }
@@ -643,8 +938,20 @@ fn crosses(bb: &BBox, a: V2, b: V2) -> bool {
     (0..4).any(|i| !sheetforge_core::geom::seg_intersections(&s, &Seg::Line { a: c[i], b: c[(i + 1) % 4] }).is_empty())
 }
 
+/// An ellipse or spline of the sketch as arcs.
+fn free(s: &Sketch, c: &Curve) -> Option<sheetforge_core::Contour> {
+    s.curves.iter().position(|x| std::ptr::eq(x, c)).filter(|_| c.is_free()).map(|i| s.free_path(i))
+}
+
 /// A curve as points in drawing coordinates.
 pub(crate) fn flat(s: &Sketch, c: &Curve, tol: f64) -> Vec<V2> {
+    if let Some(f) = free(s, c) {
+        let mut pts = f.flatten(tol.max(1e-4));
+        if f.closed && let Some(&a) = pts.first() {
+            pts.push(a);
+        }
+        return pts;
+    }
     match *c {
         Curve::Circle { c, r } => (0..=72).map(|i| s.points[c].p + V2::from_angle(i as f64 / 72.0 * std::f64::consts::TAU) * r).collect(),
         _ => {
@@ -669,22 +976,27 @@ pub(crate) fn curve_seg(s: &Sketch, c: &Curve) -> Option<Seg> {
             }
             Some(Seg::Arc { a: pa, b: pb, c: pc, r: pa.dist(pc), start, sweep })
         }
-        Curve::Circle { .. } => None,
+        _ => None,
     }
 }
 
 pub(crate) fn curve_distance(s: &Sketch, c: &Curve, w: V2) -> f64 {
     match *c {
         Curve::Circle { c, r } => ((w - s.points[c].p).len() - r).abs(),
+        Curve::Ellipse { .. } | Curve::Spline { .. } => free(s, c).map_or(f64::INFINITY, |f| f.distance(w)),
         _ => curve_seg(s, c).map(|sg| sg.closest(w).1).unwrap_or(f64::INFINITY),
     }
 }
 
 /// Middle of a curve and the direction square to it there.
 pub(crate) fn curve_mid(s: &Sketch, c: &Curve) -> (V2, V2) {
-    match (*c, curve_seg(s, c)) {
+    match (c, curve_seg(s, c)) {
         (_, Some(sg)) => (sg.at(0.5), sg.tangent(0.5).norm().perp()),
-        (Curve::Circle { c, r }, _) => (s.points[c].p + v2(0.0, r), v2(0.0, 1.0)),
+        (&Curve::Circle { c, r }, _) => (s.points[c].p + v2(0.0, r), v2(0.0, 1.0)),
+        (Curve::Ellipse { .. } | Curve::Spline { .. }, _) => free(s, c).filter(|f| f.seg_count() > 0).map_or((V2::ZERO, v2(0.0, 1.0)), |f| {
+            let g = f.seg(f.seg_count() / 2);
+            (g.at(0.5), g.tangent(0.5).norm().perp())
+        }),
         _ => (V2::ZERO, v2(0.0, 1.0)),
     }
 }

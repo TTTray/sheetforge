@@ -4,11 +4,12 @@
 //! reads it back with [`Model::from_bytes`]. Lengths are millimetres, Z up, in the design's own
 //! coordinates.
 
-/// Which torch is on the table: one bit each in [`Instance::torch`].
+/// Which torch is on the table: one bit each in [`Instance::torch`]. This is the machine torch the
+/// design was drawn with: the Duramax on the CrossFires, Lincoln's own on the Torchmates.
 pub const DURAMAX: u8 = 1;
 pub const HAND: u8 = 2;
 pub const NO_TORCH: u8 = 4;
-/// Another machine torch: the clamps without the Duramax in them.
+/// Another machine torch: the clamps without the design's own in them.
 pub const OTHER_TORCH: u8 = 8;
 /// Bits for an option that is off / on.
 pub const OFF: u8 = 1;
@@ -23,7 +24,7 @@ pub struct Size {
     pub slat_top: f32,
     /// Inside corners of the water pan.
     pub pan: [[f32; 3]; 2],
-    /// Torch tip with every axis at the reference pose: Duramax, hand torch.
+    /// Torch tip with every axis at the reference pose: machine torch, hand torch.
     pub tip: [[f32; 3]; 2],
 }
 
@@ -45,9 +46,11 @@ pub struct Roll {
     /// Middle of the loop at the reference pose.
     pub at: [f32; 3],
     pub dir: [f32; 3],
-    /// Radians per millimetre of the axis, while it is on the loop: 1 / (2 × loop radius).
+    /// Radians per millimetre of the axis, while it is on the loop: 1 / (2 × loop radius). Below
+    /// zero for a chain that lies down as the axis counts down.
     pub rate: f32,
-    /// How far the axis goes from the reference pose until this link lies still.
+    /// How far the axis goes from the reference pose (counting the way the chain lies down) until
+    /// this link lies still.
     pub lands: f32,
     /// 0 = X, 1 = Y.
     pub driver: u8,
@@ -57,10 +60,20 @@ impl Roll {
     /// How far the link's pivot is along the axis from the middle of the loop at the reference
     /// pose, and how far it still has to turn, with the axis `u` from there.
     fn at(&self, u: f64) -> (f64, f64) {
-        let (lands, rate) = (self.lands as f64, self.rate as f64);
+        let (lands, rate, way) = (self.lands as f64, self.rate.abs() as f64, self.rate.signum() as f64);
+        let u = u * way;
         let lifts = lands - std::f64::consts::PI / rate;
-        (if u < lifts { u - lifts / 2.0 } else { u.min(lands) / 2.0 }, ((lands - u) * rate).clamp(0.0, std::f64::consts::PI))
+        (way * if u < lifts { u - lifts / 2.0 } else { u.min(lands) / 2.0 }, ((lands - u) * rate).clamp(0.0, std::f64::consts::PI))
     }
+}
+
+/// Bellows: folds that spread out or close up as an axis moves.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Stretch {
+    /// The end that stays put, along X.
+    pub from: f32,
+    /// How much longer it gets per millimetre of the X axis, in lengths at the reference pose.
+    pub rate: f32,
 }
 
 /// Parts that move together.
@@ -70,6 +83,7 @@ pub struct Group {
     pub moves: [bool; 3],
     pub spin: Option<Spin>,
     pub roll: Option<Roll>,
+    pub stretch: Option<Stretch>,
 }
 
 impl Group {
@@ -77,6 +91,11 @@ impl Group {
     /// are `d` millimetres from there.
     pub fn moved(&self, d: [f64; 3]) -> [[f64; 4]; 3] {
         let mut t = [0, 1, 2].map(|a| if self.moves[a] { d[a] } else { 0.0 });
+        if let Some(s) = &self.stretch {
+            // (Never quite flat, however far past its end the axis is asked to go.)
+            let k = (1.0 + s.rate as f64 * d[0]).max(0.01);
+            return [[k, 0.0, 0.0, t[0] + s.from as f64 * (1.0 - k)], [0.0, 1.0, 0.0, t[1]], [0.0, 0.0, 1.0, t[2]]];
+        }
         let (dir, at, ang) = if let Some(s) = &self.spin {
             (s.dir, s.at.map(f64::from), s.rate as f64 * d[s.driver as usize])
         } else if let Some(r) = &self.roll {
@@ -120,7 +139,7 @@ pub struct Instance {
     pub sizes: u8,
     pub torch: u8,
     /// `OFF` and `ON` bits of the design's two options. PRO: laptop stand, cable tube. XR:
-    /// touchscreen, torch guard.
+    /// touchscreen, torch guard. Torchmate: touchscreen, plasma cutter.
     pub opts: [u8; 2],
     /// Rows of the 3×4 placement at the reference pose.
     pub xf: [[f32; 4]; 3],
@@ -205,7 +224,7 @@ impl Model {
         o.f(&self.pose);
         o.u(self.groups.len() as u32);
         for g in &self.groups {
-            o.0.push(g.moves.iter().enumerate().map(|(k, m)| (*m as u8) << k).sum::<u8>() | (g.spin.is_some() as u8) << 3 | (g.roll.is_some() as u8) << 4);
+            o.0.push(g.moves.iter().enumerate().map(|(k, m)| (*m as u8) << k).sum::<u8>() | (g.spin.is_some() as u8) << 3 | (g.roll.is_some() as u8) << 4 | (g.stretch.is_some() as u8) << 5);
             if let Some(s) = &g.spin {
                 o.f(&s.at);
                 o.f(&s.dir);
@@ -217,6 +236,9 @@ impl Model {
                 o.f(&r.dir);
                 o.f(&[r.rate, r.lands]);
                 o.0.push(r.driver);
+            }
+            if let Some(s) = &g.stretch {
+                o.f(&[s.from, s.rate]);
             }
         }
         o.u(self.meshes.len() as u32);
@@ -266,10 +288,11 @@ impl Model {
             let k = r.b()?;
             let spin = if k & 8 != 0 { Some(Spin { at: r.f()?, dir: r.f()?, rate: r.f::<1>()?[0], driver: r.b()? }) } else { None };
             let roll = if k & 16 != 0 { Some(Roll { at: r.f()?, dir: r.f()?, rate: r.f::<1>()?[0], lands: r.f::<1>()?[0], driver: r.b()? }) } else { None };
+            let stretch = if k & 32 != 0 { r.f().map(|[from, rate]| Some(Stretch { from, rate }))? } else { None };
             if spin.is_some_and(|s| s.driver > 2) || roll.is_some_and(|r| r.driver > 2) {
                 return Err("bad axis in the model file".into());
             }
-            m.groups.push(Group { moves: [k & 1 != 0, k & 2 != 0, k & 4 != 0], spin, roll });
+            m.groups.push(Group { moves: [k & 1 != 0, k & 2 != 0, k & 4 != 0], spin, roll, stretch });
         }
         for _ in 0..r.n()? {
             let (nv, nt, ne) = (r.n()?, r.n()?, r.n()?);
@@ -323,8 +346,9 @@ mod tests {
             pose: [600.0, 400.0, 20.0],
             groups: vec![
                 Group::default(),
-                Group { moves: [true, true, false], spin: Some(Spin { at: [1.0, 2.0, 3.0], dir: [1.0, 0.0, 0.0], rate: -0.49, driver: 1 }), roll: None },
-                Group { moves: [false, true, false], spin: None, roll: Some(Roll { at: [4.0, 5.0, 6.0], dir: [0.0, 1.0, 0.0], rate: 0.007, lands: 300.0, driver: 0 }) },
+                Group { moves: [true, true, false], spin: Some(Spin { at: [1.0, 2.0, 3.0], dir: [1.0, 0.0, 0.0], rate: -0.49, driver: 1 }), ..Default::default() },
+                Group { moves: [false, true, false], roll: Some(Roll { at: [4.0, 5.0, 6.0], dir: [0.0, 1.0, 0.0], rate: 0.007, lands: 300.0, driver: 0 }), ..Default::default() },
+                Group { moves: [false, true, false], stretch: Some(Stretch { from: -797.0, rate: 0.0017 }), ..Default::default() },
             ],
             meshes: vec![Mesh {
                 lo: [-1.0, 0.0, 5.0],
@@ -349,30 +373,45 @@ mod tests {
     #[test]
     fn a_chain_keeps_its_links_together() {
         const R: f64 = 200.0;
-        // Links 50 mm apart along the chain; the axis along Y, the loop at its far end.
-        let link = |k: usize| {
-            let lands = 100.0 + k as f32 * 100.0;
-            Group { moves: [false; 3], spin: None, roll: Some(Roll { at: [0.0; 3], dir: [-1.0, 0.0, 0.0], rate: (0.5 / R) as f32, lands, driver: 1 }) }
-        };
-        let place = |g: &Group, u: f64| {
-            // The link's pin at the reference pose: on the loop, by how much it has left to turn.
-            let (y, a) = g.roll.unwrap().at(0.0);
-            let p = [0.0, y + R * a.sin(), -R * a.cos()];
-            let m = g.moved([0.0, u, 0.0]);
-            [0, 1, 2].map(|i| m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2] + m[i][3])
-        };
-        for step in 0..40 {
-            let u = step as f64 * 50.0 - 300.0;
-            for k in 0..30 {
-                let (a, b) = (place(&link(k), u), place(&link(k + 1), u));
-                let d = (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt();
-                assert!((49.0..50.01).contains(&d), "axis {u}, link {k}: {d:.2} mm from the next, {a:?} {b:?}");
+        // Links 50 mm apart along the chain; the axis along Y, the loop at its far end or (a
+        // chain that lies down as the axis counts down) at its near end.
+        for way in [1.0, -1.0] {
+            let link = |k: usize| {
+                let lands = 100.0 + k as f32 * 100.0;
+                Group { roll: Some(Roll { at: [0.0; 3], dir: [-way as f32, 0.0, 0.0], rate: (way * 0.5 / R) as f32, lands, driver: 1 }), ..Default::default() }
+            };
+            let place = |g: &Group, u: f64| {
+                // The link's pin at the reference pose: on the loop, by how much it has left to turn.
+                let (y, a) = g.roll.unwrap().at(0.0);
+                let p = [0.0, y + way * R * a.sin(), -R * a.cos()];
+                let m = g.moved([0.0, way * u, 0.0]);
+                [0, 1, 2].map(|i| m[i][0] * p[0] + m[i][1] * p[1] + m[i][2] * p[2] + m[i][3])
+            };
+            for step in 0..40 {
+                let u = step as f64 * 50.0 - 300.0;
+                for k in 0..30 {
+                    let (a, b) = (place(&link(k), u), place(&link(k + 1), u));
+                    let d = (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt();
+                    assert!((49.0..50.01).contains(&d), "axis {u}, link {k}: {d:.2} mm from the next, {a:?} {b:?}");
+                }
             }
+            // It lies still once it has landed, and rides at full speed before it lifts off.
+            let (a, b) = (place(&link(0), 150.0), place(&link(0), 900.0));
+            assert!((0..3).all(|i| (a[i] - b[i]).abs() < 1e-6));
+            let (a, b) = (place(&link(30), 0.0), place(&link(30), 60.0));
+            assert!((b[1] - a[1] - way * 60.0).abs() < 1e-6);
         }
-        // It lies still once it has landed, and rides at full speed before it lifts off.
-        let (a, b) = (place(&link(0), 150.0), place(&link(0), 900.0));
-        assert!((0..3).all(|i| (a[i] - b[i]).abs() < 1e-6));
-        let (a, b) = (place(&link(30), 0.0), place(&link(30), 60.0));
-        assert!((b[1] - a[1] - 60.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn bellows_stay_fixed_at_one_end_and_follow_at_the_other() {
+        // From 800 back to 200 at the reference pose.
+        let g = Group { moves: [false, true, false], stretch: Some(Stretch { from: 800.0, rate: -1.0 / 600.0 }), ..Default::default() };
+        for u in [-300.0, 0.0, 250.0] {
+            let m = g.moved([u, 40.0, 9.0]);
+            let x = |x: f64| m[0][0] * x + m[0][3];
+            assert!((x(800.0) - 800.0).abs() < 1e-3 && (x(200.0) - 200.0 - u).abs() < 1e-3, "{u}: {} {}", x(800.0), x(200.0));
+            assert_eq!([m[1][3], m[2][3]], [40.0, 0.0]);
+        }
     }
 }

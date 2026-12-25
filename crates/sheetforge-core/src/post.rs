@@ -34,8 +34,8 @@ pub struct Post {
     pub max_arc_sweep: f64,
     #[serde(default)]
     pub line_numbers: bool,
-    /// The controller probes and moves the torch up and down by itself (QtPlasmaC does, from its
-    /// own material table), so the program has no Z moves. Only the simulation needs to know.
+    /// The controller probes and moves the torch up and down by itself (QtPlasmaC and Lincoln's
+    /// Accumove do, from their own settings), so the program has no Z moves. Only the simulation needs to know.
     #[serde(default)]
     pub controller_z: bool,
     /// Always write a decimal point ("5.0" not "5"), like Langmuir's own posts.
@@ -70,6 +70,9 @@ pub struct Post {
     pub thc_lock: String,
     #[serde(default)]
     pub thc_unlock: String,
+    /// Wait for the operator to press start again (`M0`). Empty = programs for this table can't.
+    #[serde(default)]
+    pub stop: String,
     #[serde(default)]
     pub footer: String,
     #[serde(default = "default_comment")]
@@ -204,7 +207,7 @@ impl Emitter {
             if l.trim().is_empty() {
                 continue;
             }
-            if self.line_numbers && !l.starts_with('(') && !l.starts_with('%') {
+            if self.line_numbers && !l.starts_with(['(', '%', '\'']) {
                 self.n += 10;
                 self.lines.push(format!("N{} {}", self.n, l));
             } else {
@@ -227,7 +230,7 @@ impl Post {
     /// nothing at all, `G0 Z` with no height, so a post with any of these never runs.
     pub fn problems(&self) -> Vec<String> {
         const JOB: &str = "units_code units_name inch filename app_version date machine safe_z has_z probe_fast_dist probe_fast_feed probe_slow_dist probe_slow_feed switch_offset blend_tol material thickness program_speed comment_filename job_comment";
-        const CUT: &str = "op_name op_comment tool_name amps cut_index kerf pierce_height cut_height pierce_delay pierce_delay_ms edge_start mark end_delay plunge_rate feed heights ihs plunge thc small_hole";
+        const CUT: &str = "op_name op_comment tool_name amps cut_index kerf pierce_height cut_height pierce_delay pierce_delay_ms edge_start mark end_delay end_delay_ms plunge_rate feed heights ihs plunge thc small_hole";
         let cut = [CUT, "x y"].join(" ");
         let line = [&cut, "F"].join(" ");
         let arc = [&line, "i j cx cy r"].join(" ");
@@ -245,6 +248,7 @@ impl Post {
             ("thc_unlock", &self.thc_unlock, &cut),
             ("cut_end", &self.cut_end, &cut),
             ("cut_pause", &self.cut_pause, &cut),
+            ("stop", &self.stop, CUT),
             ("footer", &self.footer, ""),
         ] {
             let known = |n: &str| JOB.split(' ').chain(more.split(' ')).any(|k| !k.is_empty() && k == n);
@@ -360,6 +364,7 @@ impl Post {
             v.insert("mark", Val::Bool(cut.mark));
             v.insert("pierce_delay_ms", Val::Num((delay * 1000.0).round()));
             v.insert("end_delay", Val::Num(t.end_delay));
+            v.insert("end_delay_ms", Val::Num((t.end_delay * 1000.0).round()));
             v.insert("plunge_rate", Val::Num(t.plunge_rate * sc));
             v.insert("feed", Val::Num(cut.feed * sc));
             // A machine without a powered Z can't probe or change height, and one without THC
@@ -382,6 +387,13 @@ impl Post {
             if last_op != Some(cut.op) {
                 em.push_block(&expand(&self.op_start, &v, d));
                 last_op = Some(cut.op);
+                if !op.stop_first.is_empty() {
+                    if self.stop.trim().is_empty() {
+                        return Err(format!("\"{}\" needs the program to stop before it, and the post \"{}\" has no command for that", op.name, self.name));
+                    }
+                    em.push_block(&comment(&format!("STOP: {}", op.stop_first)));
+                    em.push_block(&expand(&self.stop, &v, d));
+                }
             }
             v.insert("x", Val::Num(cut.pierce.x * sc));
             v.insert("y", Val::Num(cut.pierce.y * sc));
@@ -548,63 +560,37 @@ fn check_template(field: &str, tpl: &str, known: impl Fn(&str) -> bool, out: &mu
 
 /// Turn a program into a dry run: the torch never fires and THC is never enabled (with no arc,
 /// THC sees 0 V and would drive the torch into the plate). Probing and motion are kept.
-pub fn dry_run(gcode: &str) -> String {
+/// `comment` is the post's own way to write one.
+pub fn dry_run(gcode: &str, comment: &str) -> String {
+    let note = |t: &str| comment.replace("{text}", t);
+    let head = note("DRY RUN - torch disabled");
     let mut out = String::with_capacity(gcode.len() + 64);
-    out.push_str("(DRY RUN - torch disabled)\n");
     for (i, line) in gcode.lines().enumerate() {
         let t = line.trim();
-        let code = t.split(['(', ';']).next().unwrap_or("").to_ascii_uppercase();
-        let fires = words(&code).any(|(l, n)| (l == 'M' && (n == 3.0 || n == 4.0)) || (l == 'H' && n == 1.0));
-        if i == 0 && t.starts_with("(v") {
-            // Keep FireControl's version line first.
-            out.clear();
-            out.push_str(line);
-            out.push_str("\n(DRY RUN - torch disabled)\n");
-            continue;
+        // FireControl's version line has to stay first.
+        let version = i == 0 && t.starts_with("(v");
+        if i == 0 && !version {
+            out.push_str(&head);
+            out.push('\n');
         }
-        if fires {
+        let words = crate::gcode::words(t);
+        if crate::gcode::fires(&words) || words.contains(&('H', 1.0)) {
             // Comments can't nest: the line's own comment brackets become [ ].
-            let quoted: String = t.chars().map(|c| match c {
-                '(' => '[',
-                ')' => ']',
-                c => c,
-            }).collect();
-            out.push_str(&format!("(dry run: {quoted})\n"));
+            out.push_str(&note(&format!("dry run: {}", t.replace('(', "[").replace(')', "]"))));
         } else {
             out.push_str(line);
+        }
+        out.push('\n');
+        if version {
+            out.push_str(&head);
             out.push('\n');
         }
     }
     out
 }
 
-/// The G-code words in a line (comments already removed): `N10M3S1000` gives N10, M3, S1000.
-/// Spaces between words are optional in G-code, so a word ends where the next letter starts.
-fn words(code: &str) -> impl Iterator<Item = (char, f64)> + '_ {
-    let b: Vec<char> = code.chars().filter(|c| !c.is_whitespace()).collect();
-    let mut out = vec![];
-    let mut i = 0;
-    while i < b.len() {
-        let l = b[i];
-        if l.is_ascii_alphabetic() {
-            let mut j = i + 1;
-            while j < b.len() && (b[j].is_ascii_digit() || matches!(b[j], '.' | '-' | '+')) {
-                j += 1;
-            }
-            let num: String = b[i + 1..j].iter().collect();
-            if let Ok(n) = num.parse::<f64>() {
-                out.push((l, n));
-            }
-            i = j.max(i + 1);
-        } else {
-            i += 1;
-        }
-    }
-    out.into_iter()
-}
-
 pub fn builtin_posts() -> Vec<Post> {
-    [FIRECONTROL, LINUXCNC_PLASMAC, GRBL, GENERIC_Z]
+    [FIRECONTROL, TORCHMATE, LINUXCNC_PLASMAC, GRBL, GENERIC_Z]
         .iter()
         .filter_map(|s| Post::from_toml(s).map_err(|e| eprintln!("builtin post error: {e}")).ok())
         .collect()
@@ -665,6 +651,45 @@ M30
 """
 "#;
 
+/// From appendix A of Lincoln's Torchmate VMD manual. Things to keep: `G20` there scales the
+/// whole program (inches are `G70`), comments start with a `'`, `M64`/`M65` are the torch, and
+/// the last line has to be `M02`. Newer versions want a G or M word on every line. The manual
+/// doesn't say what a full circle does, so there are none.
+pub const TORCHMATE: &str = r#"
+name = "Lincoln Torchmate (Accumove)"
+description = "Lincoln Electric Torchmate 4400 / 4800 and other tables run by the Accumove controller and VMD software. The controller finds the plate, sets the heights, waits for the pierce and holds the arc voltage from its own screen; the program only moves the torch and fires it (M64/M65). Written from Lincoln's VMD manual; not tried on a machine yet."
+extension = "gm"
+decimals = 4
+max_arc_sweep = 180
+controller_z = true
+comment = "'{text}"
+header = """
+{comment_filename}
+'SheetForge {app_version}
+{job_comment}
+'Kerf is already in this program: answer Yes to Is Kerf Compensated
+{?inch}G70{/inch}{!inch}G71{/inch}
+G90
+M06 T1
+"""
+op_start = """
+{op_comment}
+{?heights}'Check on the screen: pierce height {pierce_height}, cut height {cut_height}, pierce delay {pierce_delay} s{/heights}
+"""
+rapid = "G00 X{x} Y{y}"
+pierce = "M64"
+line = "G01 X{x} Y{y}{F}"
+arc_cw = "G02 X{x} Y{y} I{i} J{j}{F}"
+arc_ccw = "G03 X{x} Y{y} I{i} J{j}{F}"
+cut_end = """
+M65
+{?end_delay_ms}G04 D{end_delay_ms}{/end_delay_ms}
+"""
+cut_pause = "M65"
+stop = "M00"
+footer = "M02"
+"#;
+
 pub const LINUXCNC_PLASMAC: &str = r#"
 name = "LinuxCNC QtPlasmaC"
 description = "LinuxCNC with QtPlasmaC. QtPlasmaC does probing and THC itself from its material table, so this post only fires the torch. Check against your config before cutting."
@@ -693,6 +718,7 @@ cut_end = """
 cut_pause = "M5 $0"
 thc_lock = "M62 P2 (THC off)"
 thc_unlock = "M63 P2 (THC on)"
+stop = "M0"
 footer = """
 G0 X0 Y0
 M2
@@ -836,8 +862,9 @@ mod tests {
     #[test]
     fn dry_run_strips_torch_and_thc() {
         let g = "(v1.6-sc)\nG90\nM3\nG4 P0.2\nH1\nG1 X1 F100\nH0\nM5\nM30\n(PS100)\n";
-        let d = dry_run(g);
-        assert!(d.starts_with("(v1.6-sc)\n"));
+        assert_eq!(dry_run("M3 S1 G4 P0.2 M5\n", "({text})").lines().nth(1), Some("(dry run: M3 S1 G4 P0.2 M5)"));
+        let d = dry_run(g, "({text})");
+        assert!(d.starts_with("(v1.6-sc)\n(DRY RUN"));
         assert!(!d.lines().any(|l| l.trim() == "M3" || l.trim() == "H1"));
         assert!(d.contains("G1 X1 F100") && d.trim_end().ends_with("(PS100)"));
     }
@@ -861,7 +888,7 @@ mod tests {
         d.operations.push(Operation::default());
         let tp = generate(&d);
         let posts = builtin_posts();
-        assert_eq!(posts.len(), 4);
+        assert_eq!(posts.len(), 5);
         let fc = &posts[0];
         let m = crate::library::builtin_machines().remove(0);
         let g = fc.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "test" }).unwrap();
@@ -882,6 +909,55 @@ mod tests {
         }
         // No full-circle arcs: every G2/G3 has start != end.
         assert_eq!(g.matches("\nM3\n").count(), 2);
+    }
+
+    /// Everything in a Torchmate program is in the list of codes in Lincoln's manual.
+    #[test]
+    fn torchmate_programs_use_only_what_the_accumove_knows() {
+        let mut d = Document::default();
+        let l = d.default_layer();
+        d.add_entity(l, vec![Contour::rect(v2(20.0, 20.0), v2(220.0, 120.0)), Contour::circle(v2(120.0, 70.0), 20.0)], None);
+        let mut op = Operation::default();
+        op.name = "Bob's part (G20 S50)".into();
+        op.tabs = 2;
+        op.corner_lock = true;
+        op.tool.end_delay = 0.25;
+        d.operations.push(op);
+        let tp = generate(&d);
+        let post = builtin_posts().into_iter().find(|p| p.name.contains("Torchmate")).unwrap();
+        for units in [Units::Inch, Units::Mm] {
+            let mut m = crate::library::builtin_machines().into_iter().find(|m| m.name.contains("Torchmate 4400")).unwrap();
+            m.units = units;
+            let g = post.run(&PostInput { doc: &d, toolpath: &tp, machine: &m, filename: "bob's job" }).unwrap();
+            let code: Vec<&str> = g.lines().filter(|l| !l.starts_with('\'')).collect();
+            assert_eq!(code[..3], [if units == Units::Inch { "G70" } else { "G71" }, "G90", "M06 T1"], "{g}");
+            assert_eq!(code.last(), Some(&"M02"), "{g}");
+            for l in &code {
+                let (first, rest) = l.split_once(' ').unwrap_or((l, ""));
+                let ok = match first {
+                    "G70" | "G71" | "G90" | "M64" | "M65" | "M02" => rest.is_empty(),
+                    "M06" => rest == "T1",
+                    "G04" => rest == "D250",
+                    "G00" => rest.starts_with('X') && !rest.contains(['F', 'I']),
+                    "G01" | "G02" | "G03" => rest.starts_with('X') && rest.contains('Y') && (first == "G01" || rest.contains('I') && rest.contains('J')),
+                    _ => false,
+                };
+                assert!(ok && !l.contains(['(', ')', 'Z', 'P', 'H', 'S']), "{l}\n{g}");
+            }
+            // No arc ends where it starts.
+            let ends: Vec<&str> = code.iter().filter(|l| l.contains(" X")).map(|l| l.split(" I").next().unwrap().split_once(' ').unwrap().1.split(" F").next().unwrap()).collect();
+            assert!(g.contains("G02") && g.contains("G03") && ends.windows(2).all(|w| w[0] != w[1]), "{g}");
+            // The torch is off for every rapid, and every cut starts with its feed.
+            let mut on = false;
+            for w in code.windows(2) {
+                on = w[0] == "M64" || on && w[0] != "M65";
+                assert!(!(on && w[1].starts_with("G00")), "{g}");
+                assert!(w[0] != "M64" || w[1].contains(" F"), "{g}");
+            }
+            assert_eq!(g.matches("\nM64\n").count(), tp.cuts.len());
+            let dry = dry_run(&g, &post.comment);
+            assert!(dry.starts_with("'DRY RUN") && !dry.lines().any(|l| l.starts_with("M64")) && dry.contains("\n'dry run: M64\n"), "{dry}");
+        }
     }
 
     #[test]
@@ -926,10 +1002,10 @@ mod tests {
     #[test]
     fn dry_run_catches_packed_words_and_keeps_comments_valid() {
         let g = "G90\nN10M3S1000\nm03\nG1X1H1\nM3 (fire)\nM30\n";
-        let d = dry_run(g);
+        let d = dry_run(g, "({text})");
         for l in d.lines() {
             let code = l.split('(').next().unwrap().to_ascii_uppercase();
-            assert!(!words(&code).any(|(c, n)| (c == 'M' && (n == 3.0 || n == 4.0)) || (c == 'H' && n == 1.0)), "{l}");
+            assert!(!crate::gcode::words(&code).into_iter().any(|(c, n)| (c == 'M' && (n == 3.0 || n == 4.0)) || (c == 'H' && n == 1.0)), "{l}");
             // One comment per line, never nested.
             assert!(l.matches('(').count() <= 1, "{l}");
         }
@@ -985,7 +1061,7 @@ mod tests {
             }
             // Exactly the program's own M3s: one per cut.
             let strip = |l: &str| l.trim_start().trim_start_matches(|c: char| c == 'N' || c.is_ascii_digit()).trim_start().to_string();
-            assert_eq!(g.lines().filter(|l| { let w = strip(l); let first = w.split_whitespace().next().unwrap_or(""); first == "M3" || first == "M03" }).count(), tp.cuts.len(), "{}:\n{g}", post.name);
+            assert_eq!(g.lines().filter(|l| { let w = strip(l); let first = w.split_whitespace().next().unwrap_or(""); first == "M3" || first == "M03" || first == "M64" }).count(), tp.cuts.len(), "{}:\n{g}", post.name);
         }
     }
     #[test]

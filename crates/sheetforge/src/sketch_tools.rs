@@ -5,6 +5,7 @@
 use crate::app::{App, len_edit};
 use crate::canvas::{ArcBy, CircleBy, RectBy, Tool};
 use crate::icons::{self, Icon};
+use crate::sketch_screen::FormKind;
 use crate::sketch_ui::{NodeRef, SkMode, curve_mid, curve_seg, flat, label_rect};
 use crate::theme;
 use egui::{Color32, Pos2, Rect, RichText, Shape, Stroke, vec2};
@@ -18,28 +19,31 @@ pub fn count(n: usize, what: &str) -> String {
     format!("{n} {what}{}", if n == 1 { "" } else { "s" })
 }
 
-const PINK: Color32 = Color32::from_rgb(236, 112, 190);
-/// A line that can still move.
-const FREE: Color32 = Color32::from_rgb(104, 164, 232);
-const PINNED: Color32 = Color32::from_rgb(236, 239, 244);
+/// What's picked, and what the pointer is on.
+const PICKED: Color32 = Color32::from_rgb(255, 196, 87);
+const HOT: Color32 = Color32::from_rgb(160, 200, 255);
 
 /// Constraint tools: key, icon, name, what to click.
-pub const CONSTRAINTS: [(&str, Icon, &str, &str); 12] = [
-    ("horizontal", Icon::ConHorizontal, "Horizontal", "click a line to make it level, or two points to line them up side by side (H)"),
-    ("vertical", Icon::ConVertical, "Vertical", "click a line to make it plumb, or two points to line them up one above the other (V)"),
+pub const CONSTRAINTS: [(&str, Icon, &str, &str); 13] = [
+    ("hv", Icon::ConHv, "Horizontal/Vertical", "click a line or two points: level or upright, whichever is nearer"),
     ("coincident", Icon::ConCoincident, "Coincident", "click two points to join them, or a point and a line to keep the point on it"),
-    ("tangent", Icon::ConTangent, "Tangent", "click a line and an arc or circle (or two arcs) so they flow into each other (T)"),
-    ("equal", Icon::ConEqual, "Equal", "click two lines, or two arcs or circles, to make them the same size (E)"),
-    ("fix", Icon::ConFix, "Fix", "click a point or line to lock it where it is; click it again to free it"),
+    ("tangent", Icon::ConTangent, "Tangent", "click a line and an arc or circle (or two arcs) so they flow into each other"),
+    ("equal", Icon::ConEqual, "Equal", "click two lines, or two arcs or circles, to make them the same size"),
     ("parallel", Icon::ConParallel, "Parallel", "click two lines"),
     ("perpendicular", Icon::ConPerp, "Perpendicular", "click two lines to make them square to each other"),
-    ("midpoint", Icon::ConMidpoint, "Midpoint", "click a point and a line to keep the point in the line's middle"),
-    ("symmetric", Icon::ConSymmetric, "Symmetric", "click two points, lines or circles, then the line between them"),
+    ("horizontal", Icon::ConHorizontal, "Horizontal", "click a line to make it level, or two points to line them up side by side"),
+    ("vertical", Icon::ConVertical, "Vertical", "click a line to make it upright, or two points to line them up one above the other"),
+    ("fix", Icon::ConFix, "Fix/Unfix", "click a point or line to lock it where it is; click it again to free it"),
+    ("midpoint", Icon::ConMidpoint, "MidPoint", "click a point and a line to keep the point in the line's middle"),
     ("concentric", Icon::ConConcentric, "Concentric", "click two arcs or circles to give them the same centre"),
-    ("collinear", Icon::ConCollinear, "In line", "click two lines to put them on one straight line"),
+    ("collinear", Icon::ConCollinear, "Collinear", "click two lines to put them on one straight line"),
+    ("symmetric", Icon::ConSymmetric, "Symmetry", "click two points, lines or circles, then the line between them"),
 ];
 
 fn constraint_name(key: &str) -> (Icon, &'static str, &'static str) {
+    if key == "auto" {
+        return (Icon::AutoConstrain, "Sketch Constrainer", "click one or two things: they get the constraint they nearly have already");
+    }
     CONSTRAINTS.iter().find(|c| c.0 == key).map_or((Icon::ConFix, "Constraint", ""), |c| (c.1, c.2, c.3))
 }
 
@@ -53,28 +57,63 @@ enum Plan {
 
 fn plan(s: &Sketch, what: &str, pts: &[usize], cvs: &[usize]) -> Option<Plan> {
     use Constraint as K;
-    let line = |c: usize| matches!(s.curves[c], Curve::Line { .. });
+    let line = |c: usize| s.curves[c].is_line();
+    // Nothing to hold on a spline but its points and ends.
+    let spline = |c: usize| matches!(s.curves[c], Curve::Spline { .. });
+    let ends_meet = |a: usize, b: usize| s.ends_of(a).zip(s.ends_of(b)).is_some_and(|((a, b), (c, d))| a == c || a == d || b == c || b == d);
+    let run = |a: usize, b: usize| s.points[b].p - s.points[a].p;
     let all_lines = !cvs.is_empty() && cvs.iter().all(|&c| line(c));
-    let all_round = !cvs.is_empty() && cvs.iter().all(|&c| !line(c));
+    let all_round = !cvs.is_empty() && cvs.iter().all(|&c| s.curves[c].is_round());
+    let ovals = !cvs.is_empty() && cvs.iter().all(|&c| matches!(s.curves[c], Curve::Ellipse { .. }));
     let one = |k: K| Some(Plan::Add(vec![k]));
     let pairs = |f: &dyn Fn(usize, usize) -> K| Some(Plan::Add(cvs[1..].iter().map(|&c| f(cvs[0], c)).collect()));
     match (what, pts, cvs) {
+        ("hv", [], _) if all_lines => Some(Plan::Add(cvs.iter().map(|&c| { let d = s.ends_of(c).map_or(V2::ZERO, |(a, b)| run(a, b)); if d.x.abs() >= d.y.abs() { K::Horizontal(c) } else { K::Vertical(c) } }).collect())),
+        ("hv", &[a, b], []) => one(if run(a, b).x.abs() >= run(a, b).y.abs() { K::VDistance(a, b, 0.0) } else { K::HDistance(a, b, 0.0) }),
+        ("auto", _, _) => {
+            // What they nearly are already: the closest fit wins.
+            let dir = |c: usize| s.ends_of(c).map_or(V2::ZERO, |(a, b)| run(a, b).norm());
+            let key = match (pts, cvs) {
+                (&[], &[c]) if line(c) => "hv",
+                (&[_, _], &[]) => if run(pts[0], pts[1]).len() < 1.0 { "coincident" } else { "hv" },
+                (&[_], &[_]) => "coincident",
+                (&[], &[a, b]) if line(a) && line(b) => {
+                    let (cross, dot) = (dir(a).cross(dir(b)).abs(), dir(a).dot(dir(b)).abs());
+                    let near = s.ends_of(b).map_or(f64::MAX, |(p, _)| s.line_off(a, s.points[p].p));
+                    if cross < dot { if near < 1.0 { "collinear" } else { "parallel" } } else { "perpendicular" }
+                }
+                (&[], &[a, b]) if s.curves[a].is_round() && s.curves[b].is_round() => {
+                    let (p, q) = (s.centre_of(a)?, s.centre_of(b)?);
+                    if run(p, q).len() < s.radius_of(a)?.min(s.radius_of(b)?) * 0.5 { "concentric" } else if ends_meet(a, b) { "tangent" } else { "equal" }
+                }
+                (&[], &[_, _]) => "tangent",
+                _ => return None,
+            };
+            plan(s, key, pts, cvs)
+        }
         ("horizontal", [], _) if all_lines => Some(Plan::Add(cvs.iter().map(|&c| K::Horizontal(c)).collect())),
         ("vertical", [], _) if all_lines => Some(Plan::Add(cvs.iter().map(|&c| K::Vertical(c)).collect())),
         ("horizontal", &[a, b], []) => one(K::VDistance(a, b, 0.0)),
         ("vertical", &[a, b], []) => one(K::HDistance(a, b, 0.0)),
         ("coincident", &[a, b], []) => Some(Plan::Merge(a, b)),
-        ("coincident", &[p], &[c]) if !s.curves[c].points().contains(&p) => one(K::PointOnCurve(p, c)),
+        ("coincident", [], &[a, b]) if a != b && !spline(a) && !spline(b) => {
+            // The two ends that are nearest each other.
+            let ((a0, a1), (b0, b1)) = s.ends_of(a).zip(s.ends_of(b))?;
+            let (p, q) = [(a0, b0), (a0, b1), (a1, b0), (a1, b1)].into_iter().min_by(|x, y| run(x.0, x.1).len().total_cmp(&run(y.0, y.1).len()))?;
+            (p != q).then_some(Plan::Merge(p, q))
+        }
+        ("coincident", &[p], &[c]) if !s.curves[c].points().contains(&p) && !spline(c) => one(K::PointOnCurve(p, c)),
         ("midpoint", &[p], &[c]) if line(c) && !s.curves[c].points().contains(&p) => one(K::Midpoint(p, c)),
-        ("concentric", &[p], &[c]) if !line(c) => s.centre_of(c).filter(|&q| q != p).map(|q| Plan::Merge(q, p)),
+        ("concentric", &[p], &[c]) if !line(c) && !spline(c) => s.centre_of(c).filter(|&q| q != p).map(|q| Plan::Merge(q, p)),
+        ("tangent", [], &[a, b]) if spline(a) || spline(b) => ends_meet(a, b).then(|| Plan::Add(vec![K::Tangent(a, b)])),
         ("tangent", [], &[a, b]) if !(line(a) && line(b)) => one(K::Tangent(a, b)),
-        ("equal", [], _) if cvs.len() >= 2 && (all_lines || all_round) => pairs(&K::Equal),
+        ("equal", [], _) if cvs.len() >= 2 && (all_lines || all_round || ovals) => pairs(&K::Equal),
         ("parallel", [], _) if cvs.len() >= 2 && all_lines => pairs(&K::Parallel),
         ("collinear", [], _) if cvs.len() >= 2 && all_lines => pairs(&K::Collinear),
         ("concentric", [], _) if cvs.len() >= 2 && all_round => pairs(&K::Concentric),
         ("perpendicular", [], &[a, b]) if all_lines => one(K::Perpendicular(a, b)),
         ("symmetric", &[a, b], &[l]) if line(l) => one(K::Symmetric(a, b, l)),
-        ("symmetric", [], &[a, b, l]) if line(l) => match (s.curves[a], s.curves[b]) {
+        ("symmetric", [], &[a, b, l]) if line(l) => match (s.curves[a].clone(), s.curves[b].clone()) {
             (Curve::Circle { c: p, .. }, Curve::Circle { c: q, .. }) => Some(Plan::Add(vec![K::Symmetric(p, q, l), K::Equal(a, b)])),
             (Curve::Line { a: p0, b: p1 }, Curve::Line { a: q0, b: q1 }) => {
                 // Pair up the ends that are already closest to mirroring each other.
@@ -114,6 +153,8 @@ fn con_icon(k: &Constraint) -> Option<Icon> {
         Constraint::Symmetric(..) => Icon::ConSymmetric,
         Constraint::Concentric(..) => Icon::ConConcentric,
         Constraint::Collinear(..) => Icon::ConCollinear,
+        Constraint::PatternTurn(..) => Icon::Circular,
+        Constraint::PatternMove(..) | Constraint::PatternSize(..) => Icon::Rows,
         _ => return None,
     })
 }
@@ -137,18 +178,29 @@ fn shown_value(s: &Sketch, k: &Constraint) -> f64 {
     k.value().unwrap_or(0.0) * if as_diameter(s, k) { 2.0 } else { 1.0 }
 }
 
-fn dim_text(s: &Sketch, k: &Constraint, u: Units) -> String {
+/// A size as it's written on the drawing. `k`: which constraint, for its formula and whether it's
+/// only for reference (in brackets).
+fn dim_text(s: &Sketch, i: Option<usize>, k: &Constraint, u: Units, units: bool) -> String {
     let v = shown_value(s, k);
-    match k {
+    let num = |v: f64| {
+        // At least the places people expect: 4.000 in, 60.00 mm.
+        let (places, t) = (if u == Units::Inch { 3 } else { 2 }, trim_zeros(&u.fmt(v)).to_string());
+        let have = t.split('.').nth(1).map_or(0, |d| d.len());
+        let t = if have < places { format!("{:.*}", places, u.from_mm(v)) } else { t };
+        if units { format!("{t} {}", u.suffix()) } else { t }
+    };
+    let t = match k {
         Constraint::Angle(..) => format!("{}°", trim_zeros(&format!("{v:.2}"))),
-        Constraint::Diameter(..) => format!("Ø{}", trim_zeros(&u.fmt(v))),
-        Constraint::Radius(..) if as_diameter(s, k) => format!("Ø{}", trim_zeros(&u.fmt(v))),
-        Constraint::Radius(..) => format!("R{}", trim_zeros(&u.fmt(v))),
-        _ => trim_zeros(&u.fmt(v)).to_string(),
-    }
+        Constraint::Diameter(..) => format!("Ø{}", num(v)),
+        Constraint::Radius(..) if as_diameter(s, k) => format!("Ø{}", num(v)),
+        Constraint::Radius(..) => format!("R{}", num(v)),
+        _ => num(v),
+    };
+    let info = i.map(|i| s.info(i)).unwrap_or_default();
+    if info.driven { format!("({t})") } else if !info.expr.is_empty() { format!("fx: {t}") } else { t }
 }
 
-fn trim_zeros(t: &str) -> &str {
+pub fn trim_zeros(t: &str) -> &str {
     if t.contains('.') { t.trim_end_matches('0').trim_end_matches('.') } else { t }
 }
 
@@ -191,6 +243,29 @@ fn dim_span(s: &Sketch, k: &Constraint) -> Option<(V2, V2, V2)> {
             let (f, d) = foot(m, a)?;
             (m, f, if f.dist(m) > 1e-9 { (f - m).norm() } else { d.perp() })
         }
+        // To the edge of a circle: square to the line, or along the line between the centres.
+        Constraint::LineCircle(l, c, _) => {
+            let (o, r) = (pt(s.centre_of(c)?), s.radius_of(c)?);
+            let (f, d) = foot(o, l)?;
+            let u = if f.dist(o) > 1e-9 { (f - o).norm() } else { d.perp() };
+            (o + u * r, f, u)
+        }
+        Constraint::PointCircle(p, c, _) => {
+            let (o, r) = (pt(s.centre_of(c)?), s.radius_of(c)?);
+            let u = along(o, pt(p));
+            (pt(p), o + u * r, u)
+        }
+        Constraint::CircleCircle(a, b, _) => {
+            let ((oa, ra), (ob, rb)) = ((pt(s.centre_of(a)?), s.radius_of(a)?), (pt(s.centre_of(b)?), s.radius_of(b)?));
+            let u = along(oa, ob);
+            if oa.dist(ob) <= (ra - rb).abs() {
+                // One inside the other: the thin side.
+                let u = if ra > rb { u } else { -u };
+                (oa + u * ra, ob + u * rb, u)
+            } else {
+                (oa + u * ra, ob - u * rb, u)
+            }
+        }
         _ => return None,
     })
 }
@@ -225,6 +300,9 @@ fn auto_label(s: &Sketch, k: &Constraint, px: f64) -> V2 {
     match *k {
         Constraint::Radius(c, _) | Constraint::Diameter(c, _) => {
             let r = s.radius_of(c).unwrap_or(0.0);
+            if let Curve::Ellipse { c, m, .. } = s.curves[c] {
+                return (s.points[m].p - s.points[c].p).norm().perp() * (r + 30.0 * px);
+            }
             let dir = match curve_seg(s, &s.curves[c]) {
                 Some(sg) => (sg.at(0.5) - dim_anchor(s, k)).norm(),
                 None => V2::from_angle(0.7),
@@ -243,7 +321,8 @@ fn auto_label(s: &Sketch, k: &Constraint, px: f64) -> V2 {
             let across = d.perp();
             let side = if (mid(p, q) - c).dot(across) < -1e-9 { -1.0 } else { 1.0 };
             let reach = (p - q).dot(across).abs() / 2.0;
-            across * (side * (reach + 26.0 * px))
+            // (Further out beside an upright line, where the text itself is wide.)
+            across * (side * (reach + (26.0 + 30.0 * across.x.abs()) * px))
         }
     }
 }
@@ -256,6 +335,14 @@ fn dim_draw(s: &Sketch, k: &Constraint, off: V2, px: f64) -> Option<DimDraw> {
             let o = s.points[s.centre_of(c)?].p;
             let r = s.radius_of(c)?;
             let u = if off.len() > 1e-9 { off.norm() } else { v2(1.0, 0.0) };
+            // An ellipse's is its short half: along that way only.
+            let u = match s.curves[c] {
+                Curve::Ellipse { c, m, .. } => {
+                    let n = (s.points[m].p - s.points[c].p).norm().perp();
+                    if n.dot(u) < 0.0 { -n } else { n }
+                }
+                _ => u,
+            };
             let e = o + u * r;
             if matches!(k, Constraint::Diameter(..)) || as_diameter(s, k) {
                 let f = o - u * r;
@@ -333,7 +420,7 @@ impl App {
 
     /// Every dimension with a size: index, how it's drawn, its text.
     fn dims(&self) -> Vec<(usize, DimDraw, String)> {
-        let Some(s) = self.open_sketch() else { return vec![] };
+        let Some(s) = self.open_sketch().filter(|_| self.sk.dims) else { return vec![] };
         let px = self.px();
         s.constraints
             .iter()
@@ -341,7 +428,7 @@ impl App {
             .filter(|(_, k)| k.value().is_some() && con_icon(k).is_none())
             .filter_map(|(i, k)| {
                 let off = s.labels.get(i).copied().flatten().unwrap_or_else(|| auto_label(s, k, px));
-                Some((i, dim_draw(s, k, off, px)?, dim_text(s, k, self.doc.units)))
+                Some((i, dim_draw(s, k, off, px)?, dim_text(s, Some(i), k, self.doc.units, !self.sk.hide_units)))
             })
             .collect()
     }
@@ -352,15 +439,18 @@ impl App {
 
     /// The constraint symbols beside the lines they hold: (constraint, picture, centre).
     fn glyphs(&self) -> Vec<(usize, Icon, Pos2)> {
-        let Some(s) = self.open_sketch().filter(|_| !self.node.hide_constraints) else { return vec![] };
+        let Some(s) = self.open_sketch().filter(|_| self.sk.constraints) else { return vec![] };
+        let picked_only = self.sk.picked_only;
+        let middle = s.points.iter().fold(V2::ZERO, |m, p| m + p.p) * (1.0 / s.points.len().max(1) as f64);
         let v = &self.view;
         let near = |c: usize| self.node.sel.contains(&NodeRef::Cv(c)) || self.node.hover == Some(NodeRef::Cv(c));
         let mut used: std::collections::HashMap<usize, f32> = Default::default();
         let mut axes: std::collections::HashSet<usize> = Default::default();
+        let mut patterns: std::collections::HashSet<u32> = Default::default();
         let mut out: Vec<(usize, Icon, Pos2)> = vec![];
         // Where there's no room, only what's picked or pointed at shows its symbols.
         let mut place = |i: usize, icon: Icon, at: Pos2, always: bool| {
-            if v.rect.contains(at) && (always || out.iter().all(|g| g.2.distance(at) > 15.0)) {
+            if v.rect.contains(at) && (always || !picked_only && out.iter().all(|g| g.2.distance(at) > 15.0)) {
                 out.push((i, icon, at));
             }
         };
@@ -369,6 +459,10 @@ impl App {
             let this = self.node.sel.contains(&NodeRef::Con(i)) || self.node.hover == Some(NodeRef::Con(i));
             let by_point = |p: usize| v.w2s(s.points[p].p) + vec2(13.0, 13.0);
             match *k {
+                // One symbol for a whole pattern, by its first copy.
+                Constraint::PatternTurn(.., id) | Constraint::PatternMove(.., id) if !patterns.insert(id) => {}
+                Constraint::PatternTurn(_, q, ..) | Constraint::PatternMove(_, q, ..) => place(i, icon, by_point(q), this),
+                Constraint::PatternSize(..) => {}
                 // Held on a construction line: the corners of a polygon on its circle.
                 Constraint::PointOnCurve(_, c) if s.construction.contains(&c) && !this && !near(c) => {}
                 Constraint::PointOnCurve(p, _) | Constraint::Midpoint(p, _) => place(i, icon, by_point(p), this),
@@ -378,6 +472,8 @@ impl App {
                     for c in k.curves() {
                         let Some(cv) = s.curves.get(c) else { continue };
                         let (m, n) = curve_mid(s, cv);
+                        // On the inside, clear of the sizes.
+                        let n = if cv.is_line() && (m - middle).dot(n) > 0.0 { -n } else { n };
                         let n = vec2(n.x as f32, -n.y as f32);
                         let t = vec2(-n.y, n.x);
                         // Side by side along the line, centred on its middle.
@@ -411,7 +507,16 @@ impl App {
         self.set_tool(Tool::Select);
         self.node.sel = sel.into_iter().filter(|r| !matches!(r, NodeRef::Con(_))).collect();
         self.node.mode = Some(m);
+        self.node.form = None;
+        self.node.new_dim = None;
         match m {
+            SkMode::Chamfer => {
+                if self.node.chamfer[0] <= 0.0 {
+                    self.node.chamfer[0] = if self.doc.units == Units::Inch { 0.25 * 25.4 } else { 5.0 };
+                }
+                self.node.sel.clear();
+            }
+            SkMode::Project | SkMode::TanCircle(_) => self.node.sel.clear(),
             SkMode::Mirror if !self.node.sel.is_empty() => self.mirror_next(),
             SkMode::Fillet => {
                 if self.node.fillet_r <= 0.0 {
@@ -439,6 +544,7 @@ impl App {
         if self.node.sel.len() > 2 {
             self.node.sel.clear();
         }
+        self.begin_dimension();
     }
 
     /// A constraint button or key: apply it to what's picked, or wait for clicks.
@@ -461,20 +567,34 @@ impl App {
         }
     }
 
+    /// X: turn picked lines into construction and back, or set what's drawn next.
     pub fn toggle_construction(&mut self) {
         let (_, cvs) = self.picked_geometry();
+        let on = match self.open_sketch() {
+            // A mix becomes all construction.
+            Some(s) if !cvs.is_empty() => !cvs.iter().all(|c| s.construction.contains(c)),
+            _ => self.node.line_type == 0,
+        };
+        self.set_line_type(on as u8);
+    }
+
+    /// Normal (0), construction (1) or centre lines (2): what's picked, or what's drawn next.
+    pub fn set_line_type(&mut self, kind: u8) {
+        let (_, cvs) = self.picked_geometry();
         if cvs.is_empty() {
-            self.node.draw_construction = !self.node.draw_construction;
-            self.status(if self.node.draw_construction { "New lines are drawn as construction: dashed, for reference, never cut".into() } else { "New lines are cut lines again".into() });
+            self.node.line_type = kind;
+            self.status(["New lines are cut lines", "New lines are drawn as construction: dashed, for reference, never cut", "New lines are centre lines: for reference, never cut"][kind.min(2) as usize].into());
             return;
         }
         self.checkpoint();
         self.with_sketch(None, move |s| {
-            // A mix becomes all construction.
-            let on = !cvs.iter().all(|c| s.construction.contains(c));
             s.construction.retain(|c| !cvs.contains(c));
-            if on {
-                s.construction.extend(cvs);
+            s.centerlines.retain(|c| !cvs.contains(c));
+            if kind > 0 {
+                s.construction.extend(&cvs);
+            }
+            if kind == 2 {
+                s.centerlines.extend(&cvs);
             }
         });
     }
@@ -486,12 +606,13 @@ impl App {
         self.checkpoint();
         let mut res: Result<(), String> = Ok(());
         let adding = matches!(p, Plan::Add(_));
+        let zero = self.open_sketch().and_then(|s| s.origin);
         self.with_sketch(None, |s| match p {
             Plan::Add(ks) => s.constraints.extend(ks),
             Plan::Merge(a, b) => res = s.merge_points(a, b).map(|_| ()),
             Plan::Fix(ps) => {
                 let free = ps.iter().all(|&p| s.points[p].fixed);
-                for p in ps {
+                for p in ps.into_iter().filter(|p| Some(*p) != zero) {
                     s.points[p].fixed = !free;
                 }
             }
@@ -541,7 +662,34 @@ impl App {
                     self.node.sel = vec![h];
                 }
             }
-            SkMode::Dimension => self.dimension_click(hit, w),
+            SkMode::Dimension => match self.dim_label_at(p).filter(|_| self.node.sel.is_empty()) {
+                Some(k) => self.open_dim_editor(k),
+                None => self.dimension_click(hit, w),
+            },
+            SkMode::Chamfer => match self.corner_at(p) {
+                Some(c) => {
+                    let [a, b] = self.node.chamfer;
+                    self.sketch_change(|s| s.chamfer_point(c, a, if b > 0.0 { b } else { a }).map(|_| "Corner cut off".into()).map_err(|e| format!("Chamfer: {e}")));
+                }
+                None => self.status("Chamfer: click a corner where two lines meet".into()),
+            },
+            SkMode::Form => self.form_click(hit),
+            SkMode::Project => self.project_click(p),
+            SkMode::TanCircle(n) => {
+                let Some(NodeRef::Cv(c)) = hit.filter(|h| !self.node.sel.contains(h)) else { return };
+                if self.open_sketch().is_some_and(|s| s.curves[c].is_free()) {
+                    self.status("Pick lines, arcs or circles for it to touch".into());
+                    return;
+                }
+                self.node.sel.push(NodeRef::Cv(c));
+                self.node.clicks.push(w);
+                if self.node.sel.len() >= n as usize {
+                    let (_, cvs) = self.picked_geometry();
+                    let at = std::mem::take(&mut self.node.clicks);
+                    self.sketch_change(|s| s.tangent_circle(&cvs, &at).map(|_| "Circle added: it stays touching them".into()));
+                    self.node.sel.clear();
+                }
+            }
             SkMode::Fillet => match self.corner_at(p) {
                 Some(c) => {
                     self.node.sel = vec![NodeRef::Pt(c)];
@@ -555,7 +703,9 @@ impl App {
                 self.sketch_change(|s| s.extend_at(w, tol));
             }
             SkMode::Break => match hit {
-                Some(NodeRef::Cv(c)) => self.sketch_change(|s| s.break_curve(c, w).map(|_| "Broken in two".into())),
+                Some(NodeRef::Cv(c)) => {
+                    self.sketch_change(|s| s.break_curve(c, w).map(|_| "Broken in two".into()));
+                }
                 _ => self.status("Break: click along a line, arc or circle".into()),
             },
             SkMode::Offset => {
@@ -608,21 +758,79 @@ impl App {
     }
 
     /// Change the sketch as one undo step; on an error nothing changes.
-    fn sketch_change(&mut self, f: impl FnOnce(&mut Sketch) -> Result<String, String>) {
+    pub fn sketch_change(&mut self, f: impl FnOnce(&mut Sketch) -> Result<String, String>) -> bool {
         self.checkpoint();
         let mut res = Err(String::new());
         self.with_sketch(None, |s| res = f(s));
         if res.is_ok() && self.node.report.is_some_and(|r| !r.converged) {
             res = Err("That doesn't fit with the constraints on it".into());
         }
+        let ok = res.is_ok();
         match res {
             Ok(m) => self.status(m),
             Err(e) => {
                 self.rollback();
+                self.node.state = None;
                 self.status(e);
             }
         }
         self.node.hover = None;
+        ok
+    }
+
+    /// Picks for the pattern, move and scale windows.
+    fn form_click(&mut self, hit: Option<NodeRef>) {
+        let Some(f) = &mut self.node.form else { return };
+        match hit {
+            Some(NodeRef::Pt(p)) if f.at_centre => {
+                f.centre = Some(p);
+                f.at_centre = false;
+            }
+            // A circle's edge means its centre.
+            Some(NodeRef::Cv(c)) if f.at_centre => {
+                let Some(o) = self.open_sketch().and_then(|s| s.centre_of(c)) else { return };
+                if let Some(f) = &mut self.node.form {
+                    f.centre = Some(o);
+                    f.at_centre = false;
+                }
+            }
+            Some(h) if f.edit.is_none() => {
+                if let Some(i) = self.node.sel.iter().position(|x| *x == h) {
+                    self.node.sel.remove(i);
+                } else {
+                    self.node.sel.push(h);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Project: the outline of another shape comes in as construction lines that stay put.
+    fn project_click(&mut self, p: Pos2) {
+        let w = self.view.s2w(p);
+        let tol = self.tol() as f64 / self.view.scale;
+        let me = self.sketch_edit;
+        let near = self.doc.entities.iter().filter(|e| Some(e.id) != me && self.doc.layer(e.layer).is_some_and(|l| l.visible)).flat_map(|e| &e.contours).map(|c| (c.distance(w), c)).filter(|x| x.0 <= tol).min_by(|a, b| a.0.total_cmp(&b.0));
+        let Some((_, c)) = near else {
+            self.status("Project: click the outline of another shape in the drawing".into());
+            return;
+        };
+        if c.verts.len() > 200 {
+            self.status(format!("That outline has {} points: too many to bring into a sketch", c.verts.len()));
+            return;
+        }
+        let c = c.clone();
+        self.sketch_change(|s| {
+            let (np, nc) = (s.points.len(), s.curves.len());
+            s.append_contours(&[c], 1e-6);
+            let keep: Vec<bool> = s.constraints.iter().map(|k| k.curves().iter().all(|&c| c < nc)).collect();
+            s.keep_only(&keep);
+            s.construction.extend(nc..s.curves.len());
+            for p in &mut s.points[np..] {
+                p.fixed = true;
+            }
+            Ok("Projected: these lines are for reference and stay where they are".into())
+        });
     }
 
     /// Drop a dragged point onto another one: they become one.
@@ -644,6 +852,7 @@ impl App {
 
     /// Fillet: the corner meant by pointing at it, or at a line near it.
     fn corner_at(&self, p: Pos2) -> Option<usize> {
+        self.open_sketch()?;
         let s = self.open_sketch()?;
         let two = |q: usize| {
             let on: Vec<&Curve> = s.curves.iter().filter(|c| c.points().contains(&q)).collect();
@@ -715,9 +924,21 @@ impl App {
 
     // ----------------------------------------------------------------------------------- dimensions
 
+    /// With enough picked for a size, its box opens at the pointer.
+    fn begin_dimension(&mut self) {
+        let (pts, cvs) = self.picked_geometry();
+        let at = self.ix.cursor;
+        self.node.new_dim = match self.open_sketch().map(|s| s.dimension_for(&pts, &cvs, at)) {
+            Some(Ok(_)) => Some(crate::sketch_ui::NewDim { fresh: true, ..Default::default() }),
+            _ => None,
+        };
+    }
+
     fn dimension_click(&mut self, hit: Option<NodeRef>, w: V2) {
         let n = self.node.sel.len();
+        let typed = self.node.new_dim.as_ref().is_some_and(|d| d.typed);
         if n < 2
+            && !typed
             && let Some(h) = hit
             && !self.node.sel.contains(&h)
         {
@@ -727,54 +948,177 @@ impl App {
                 && let Some(Err(e)) = self.open_sketch().map(|s| s.dimension_for(&pts, &cvs, w))
             {
                 self.status(e);
-                self.node.sel = vec![h];
+                self.node.sel.pop();
+                return;
             }
+            self.begin_dimension();
             return;
         }
-        let (pts, cvs) = self.picked_geometry();
-        if n == 0 {
-            self.status("Dimension: click a line, a circle or arc, or two things to measure between".into());
-            return;
-        }
-        match self.open_sketch().map(|s| s.dimension_for(&pts, &cvs, w)) {
-            Some(Ok(k)) => self.place_dimension(k, Some(w)),
-            Some(Err(_)) if n == 1 => self.status("Dimension: now click the second point or line".into()),
-            Some(Err(e)) => self.status(e),
-            None => {}
+        match &mut self.node.new_dim {
+            // Put the text here; the box stays open for the size.
+            Some(d) => {
+                d.at = Some(w);
+                // The click took the keyboard: typing still replaces the number that's there.
+                d.fresh = !d.typed;
+            }
+            None if n == 0 => self.status("Dimension: click a line, a circle or arc, or two things to measure between".into()),
+            None => self.status("Dimension: now click the second point or line".into()),
         }
     }
 
-    /// Add a dimension with its text at `at`, and open it for typing.
-    fn place_dimension(&mut self, k: Constraint, at: Option<V2>) {
+    /// Read a size as typed: (mm or degrees, the formula if it was one). `name = 4` also makes
+    /// the named size.
+    fn read_size(&mut self, text: &str, angle: bool) -> Result<(f64, String), String> {
+        let t = text.trim().trim_start_matches(['Ø', '#']).trim_end_matches('°').trim();
+        if let Some((name, expr)) = t.split_once('=') {
+            let name = name.trim().trim_start_matches('#').trim().to_string();
+            self.doc.set_param(&name, expr.trim(), angle)?;
+            let v = self.doc.work_out(&name, angle)?;
+            return Ok((v, name));
+        }
+        // (R1.5 is a radius; a name can start with R too.)
+        let t = if t.len() > 1 && t.starts_with(['R', 'r']) && t[1..].starts_with(|c: char| c.is_ascii_digit() || c == '.') { &t[1..] } else { t };
+        let plain = if angle { t.parse::<f64>().ok() } else { sheetforge_core::sketch::parse_length(t, self.doc.units.scale()) };
+        let (v, expr) = match plain {
+            Some(v) => (v, String::new()),
+            None => (self.doc.work_out(t, angle)?, t.to_string()),
+        };
+        if v > 0.0 && v.is_finite() { Ok((v, expr)) } else { Err("a size has to be more than zero".into()) }
+    }
+
+    /// Make the dimension that's picked, with what's typed in its box.
+    fn finish_dimension(&mut self) {
+        let Some(d) = self.node.new_dim.clone() else { return };
+        let at = d.at.unwrap_or(self.ix.cursor);
+        let (pts, cvs) = self.picked_geometry();
+        let Some(Ok(k)) = self.open_sketch().map(|s| s.dimension_for(&pts, &cvs, at)) else { return };
+        if self.place_dimension(k, at, d.typed.then_some(d.text.as_str())) {
+            self.node.new_dim = None;
+            self.node.sel.clear();
+        } else if let Some(d) = &mut self.node.new_dim {
+            d.fresh = true;
+        }
+    }
+
+    /// Add a dimension with its text at `at`. One that says nothing new goes in for reference,
+    /// in brackets. False: what was typed can't be used, and nothing changed.
+    fn place_dimension(&mut self, k: Constraint, at: V2, typed: Option<&str>) -> bool {
         let before = self.sketch_state();
         self.checkpoint();
+        let size = match typed.map(|t| self.read_size(t, k.is_angle())) {
+            Some(Err(e)) => {
+                self.rollback();
+                self.status(format!("⚠ {e}"));
+                return false;
+            }
+            Some(Ok(v)) => Some(v),
+            None => None,
+        };
+        let first = self.open_sketch().is_some_and(|s| !s.is_pinned() && !s.constraints.iter().enumerate().any(|(i, k)| !s.is_driven(i) && !k.is_angle() && k.value().is_some_and(|v| v != 0.0)));
         self.with_sketch(None, |s| s.constraints.push(k));
         let clash = self.node.report.is_some_and(|r| !r.converged);
-        if clash || self.sketch_state().redundant.len() > before.redundant.len() {
-            self.rollback();
-            self.status("That size already follows from the other dimensions and constraints".into());
-            self.node.sel.clear();
-            return;
-        }
-        self.node.sel.clear();
-        let Some(id) = self.sketch_edit else { return };
-        let Some(Prim::Sketch(s)) = self.doc.entity_mut(id).and_then(|e| e.prim.as_mut()) else { return };
-        let ki = s.constraints.len() - 1;
-        if let Some(w) = at {
+        let spare = clash || self.sketch_state().redundant.len() > before.redundant.len();
+        let ki = self.open_sketch().map_or(0, |s| s.constraints.len() - 1);
+        self.with_sketch(None, |s| {
+            s.info_mut(ki).driven = spare;
             s.labels.resize(ki + 1, None);
-            s.labels[ki] = Some(w - dim_anchor(s, &k));
+            s.labels[ki] = Some(at - dim_anchor(s, &k));
+        });
+        if spare {
+            self.status("That size already follows from the others, so it's shown in brackets for reference".into());
+            return true;
         }
-        self.open_dim_editor(ki);
+        if let Some((v, expr)) = size {
+            // The first size of all sets the scale: the shape stays as it was drawn.
+            let now = k.value().unwrap_or(v);
+            if first && !k.is_angle() && now > 1e-9 && (v / now - 1.0).abs() > 1e-9 {
+                self.with_sketch(None, |s| s.scale_drawn(&k, v / now));
+            }
+            if !self.set_dimension(ki, v, None) {
+                self.rollback();
+                self.node.state = None;
+                return false;
+            }
+            // One step to undo: the dimension and its size.
+            self.undo.pop();
+            self.set_formula(ki, expr);
+        }
+        self.status("Size set ✔".into());
+        true
+    }
+
+    fn set_formula(&mut self, ki: usize, expr: String) {
+        let unit = self.doc.units.scale();
+        self.with_sketch(None, |s| {
+            let d = s.info_mut(ki);
+            d.unit = if expr.is_empty() { 0.0 } else { unit };
+            d.expr = expr;
+        });
+    }
+
+    /// Change a dimension to what was typed: a number, a formula, or `name = number`.
+    fn retype_dimension(&mut self, ki: usize, text: &str) -> Result<(), String> {
+        let k = self.open_sketch().and_then(|s| s.constraints.get(ki)).copied().ok_or("that size isn't there any more")?;
+        if self.open_sketch().is_some_and(|s| s.is_driven(ki)) {
+            return Err("this size follows from the others (that's why it's in brackets): change one of those".into());
+        }
+        let before = self.doc.clone();
+        let (v, expr) = self.read_size(text, k.is_angle())?;
+        // Older sketches keep a circle's size as a radius.
+        self.with_sketch(None, |s| {
+            if as_diameter(s, &k)
+                && let Constraint::Radius(c, r) = k
+            {
+                s.constraints[ki] = Constraint::Diameter(c, r * 2.0);
+            }
+            s.info_mut(ki).expr.clear();
+        });
+        let steps = self.undo.len();
+        if !self.set_dimension(ki, v, None) {
+            self.doc = before;
+            self.node.state = None;
+            self.node.report = None;
+            return Err("the shape can't take that size with its other constraints".into());
+        }
+        self.undo.truncate(steps);
+        self.set_formula(ki, expr);
+        if let Err(e) = self.doc.update_formulas() {
+            self.doc = before;
+            self.node.state = None;
+            return Err(e);
+        }
+        self.push_undo(before);
+        Ok(())
+    }
+
+    /// From the Parameters window: a dimension of any sketch, by name.
+    pub fn set_dim_by_name(&mut self, name: &str, text: &str) -> Result<(), String> {
+        let found = self.doc.entities.iter().find_map(|e| match &e.prim {
+            Some(Prim::Sketch(s)) => s.dims.iter().position(|d| d.name == name).map(|k| (e.id, k)),
+            _ => None,
+        });
+        let (id, k) = found.ok_or("that size isn't there any more")?;
+        let was = self.sketch_edit.replace(id);
+        let steps = self.undo.len();
+        let r = self.retype_dimension(k, text);
+        self.undo.truncate(steps);
+        self.sketch_edit = was;
+        r
     }
 
     pub fn open_dim_editor(&mut self, ki: usize) {
         let Some(s) = self.open_sketch() else { return };
         let Some(k) = s.constraints.get(ki).copied().filter(|k| k.value().is_some()) else { return };
+        if s.is_driven(ki) {
+            self.status("This size follows from the others (that's why it's in brackets)".into());
+            return;
+        }
         let v = shown_value(s, &k);
-        let text = if k.is_angle() { trim_zeros(&format!("{v:.2}")).to_string() } else { trim_zeros(&self.doc.units.fmt(v)).to_string() };
+        let expr = s.info(ki).expr;
+        let text = if !expr.is_empty() { expr } else if k.is_angle() { trim_zeros(&format!("{v:.2}")).to_string() } else { trim_zeros(&self.doc.units.fmt(v)).to_string() };
         let pos = self.dims().into_iter().find(|d| d.0 == ki).map_or(self.view.rect.center(), |d| self.view.w2s(d.1.label));
         self.node.edit_dim = Some((ki, text, pos, true));
-        self.status("Type the size and press Enter. Fractions (3/8) and units (10mm) work.".into());
+        self.status("Type the size and press Enter. Fractions (3/8), units (10mm) and formulas (width/2) work.".into());
     }
 
     /// Set a dimension to a value as people read it. False: it can't be reached.
@@ -787,7 +1131,8 @@ impl App {
             s.constraints[ki].set_value(v);
             // Nothing holds the part in place: keep its lower left corner where it is, so it
             // doesn't creep across the sheet as sizes change.
-            if !s.points.iter().any(|p| p.fixed)
+            if !s.is_pinned()
+                && !s.origin.is_some_and(|o| s.constraints.iter().any(|k| k.points().contains(&o)) || s.curves.iter().any(|c| c.points().contains(&o)))
                 && let Some(i) = s.curves.iter().flat_map(|c| c.points()).min_by(|&a, &b| (s.points[a].p.x + s.points[a].p.y).total_cmp(&(s.points[b].p.x + s.points[b].p.y)))
             {
                 s.points[i].fixed = true;
@@ -809,44 +1154,70 @@ impl App {
         true
     }
 
-    /// The box for typing a dimension, on the drawing.
+    /// The box for typing a dimension, on the drawing: a new one's, or the one being changed.
     pub fn dim_editor(&mut self, ui: &mut egui::Ui) {
-        let Some((ki, mut text, pos, first)) = self.node.edit_dim.take() else { return };
-        let mut done: Option<bool> = None; // Some(true) = apply, Some(false) = cancel
-        egui::Area::new(egui::Id::NULL.with("dim_editor")).fixed_pos(pos - vec2(48.0, 13.0)).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
-            egui::Frame::new().fill(theme::PANEL_HI).stroke(Stroke::new(1.5, theme::ACCENT)).corner_radius(4).inner_margin(3).show(ui, |ui| {
-                let mut out = egui::TextEdit::singleline(&mut text).desired_width(88.0).font(egui::TextStyle::Monospace).show(ui);
-                if first {
-                    // Everything picked, so typing replaces it.
-                    out.response.request_focus();
-                    let end = egui::text::CCursor::new(text.chars().count());
-                    out.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
-                    out.state.store(ui.ctx(), out.response.id);
-                }
-                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                    done = Some(false);
-                } else if ui.input(|i| i.key_pressed(egui::Key::Enter)) || (out.response.lost_focus() && !first) {
-                    done = Some(true);
-                }
-            });
-        });
-        match done {
-            None => self.node.edit_dim = Some((ki, text, pos, false)),
-            Some(false) => {}
-            Some(true) => {
-                let angle = self.open_sketch().and_then(|s| s.constraints.get(ki)).is_some_and(|k| k.is_angle());
-                let t = text.trim().trim_start_matches(['Ø', 'R', 'r']);
-                let val = if angle { t.trim_end_matches('°').trim().parse::<f64>().ok() } else { sheetforge_core::sketch::parse_length(t, self.doc.units.scale()) };
-                match val.filter(|v| v.is_finite() && *v > 0.0) {
-                    Some(v) => {
-                        if !self.set_dimension(ki, v, None) {
-                            // Still open, to try another.
-                            self.node.edit_dim = Some((ki, text, pos, true));
-                        } else {
-                            self.status("Size set ✔".into());
-                        }
+        // `solid`: it takes clicks. One that follows the pointer lets them through to the drawing.
+        let field = |ui: &mut egui::Ui, text: &mut String, pos: Pos2, pick: bool, solid: bool| -> (egui::Response, bool, bool) {
+            egui::Area::new(egui::Id::NULL.with("dim_editor")).interactable(solid).fixed_pos(pos).order(egui::Order::Foreground).show(ui.ctx(), |ui| {
+                egui::Frame::new().fill(theme::PANEL_LO).stroke(Stroke::new(1.5, theme::ACCENT)).corner_radius(4).inner_margin(3).show(ui, |ui| {
+                    let mut out = egui::TextEdit::singleline(text).desired_width(96.0).font(egui::TextStyle::Monospace).frame(egui::Frame::NONE).show(ui);
+                    if pick {
+                        // Everything picked, so typing replaces it.
+                        out.response.request_focus();
+                        let end = egui::text::CCursor::new(text.chars().count());
+                        out.state.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(0), end)));
+                        out.state.store(ui.ctx(), out.response.id);
                     }
-                    None => self.status(format!("Couldn't read \"{text}\". Try 2.5, 3/4, 1 1/2 or 25mm.")),
+                    let (enter, esc) = ui.input(|i| (i.key_pressed(egui::Key::Enter), i.key_pressed(egui::Key::Escape)));
+                    (out.response.response.clone(), enter, esc)
+                }).inner
+            }).inner
+        };
+        if self.node.edit_dim.is_none()
+            && let Some(mut d) = self.node.new_dim.take()
+        {
+            let (pts, cvs) = self.picked_geometry();
+            let at = d.at.unwrap_or(self.ix.cursor);
+            let Some((k, now)) = self.open_sketch().and_then(|s| s.dimension_for(&pts, &cvs, at).ok().map(|k| (k, shown_value(s, &k)))) else { return };
+            // Until something is typed it shows what's there now.
+            let measured = if k.is_angle() { trim_zeros(&format!("{now:.2}")).to_string() } else { trim_zeros(&self.doc.units.fmt(now)).to_string() };
+            let follow = !d.typed && d.text != measured;
+            if follow {
+                d.text = measured;
+            }
+            // Beside the pointer, not under it: the next click is for the drawing.
+            let pos = self.view.w2s(at) + if d.at.is_some() { vec2(-52.0, -13.0) } else { vec2(16.0, 14.0) };
+            let (r, enter, esc) = field(ui, &mut d.text, pos, d.fresh || follow, d.at.is_some());
+            d.typed |= r.changed();
+            d.fresh = false;
+            if !r.has_focus() && !enter {
+                r.request_focus();
+            }
+            self.node.new_dim = Some(d);
+            if esc {
+                self.node.new_dim = None;
+                self.node.sel.clear();
+            } else if enter {
+                self.finish_dimension();
+            }
+            return;
+        }
+        let Some((ki, mut text, pos, first)) = self.node.edit_dim.take() else { return };
+        let (r, enter, esc) = field(ui, &mut text, pos - vec2(48.0, 13.0), first, true);
+        if esc {
+            return;
+        }
+        if !(enter || r.lost_focus() && !first) {
+            self.node.edit_dim = Some((ki, text, pos, false));
+            return;
+        }
+        match self.retype_dimension(ki, &text) {
+            Ok(()) => self.status("Size set ✔".into()),
+            Err(e) => {
+                self.status(format!("⚠ {e}"));
+                // Still open, to try another.
+                if enter {
+                    self.node.edit_dim = Some((ki, text, pos, true));
                 }
             }
         }
@@ -862,10 +1233,11 @@ impl App {
         let sel = |r: NodeRef| self.node.sel.contains(&r);
         let hov = |r: NodeRef| self.node.hover == Some(r);
         // Closed outlines shaded: what comes out as a part.
-        for (verts, idx) in crate::makers_ui::metal_meshes(&e.contours).iter() {
+        let shade = Color32::from_rgba_unmultiplied(120, 150, 200, 40);
+        for (verts, idx) in crate::makers_ui::metal_meshes(&e.contours).iter().filter(|_| self.sk.profile) {
             let mut mesh = egui::Mesh::default();
             for q in verts {
-                mesh.colored_vertex(v.w2s(*q), theme::ACCENT.gamma_multiply(0.10));
+                mesh.colored_vertex(v.w2s(*q), shade);
             }
             for t in idx.chunks_exact(3) {
                 mesh.add_triangle(t[0], t[1], t[2]);
@@ -887,19 +1259,35 @@ impl App {
         let line = |c: &Curve| -> Vec<Pos2> { flat(s, c, 0.6 * px).into_iter().map(|q| v.w2s(q)).collect() };
         for (i, c) in s.curves.iter().enumerate() {
             let r = NodeRef::Cv(i);
+            let dashed = s.construction.contains(&i);
+            if dashed && !self.sk.construction {
+                continue;
+            }
             let pts = line(c);
-            let col = if clash(i) { theme::ERR } else if pinned(i) { PINNED } else { FREE };
+            let col = if clash(i) { theme::ERR } else if dashed { theme::SK_CONSTRUCTION } else if pinned(i) { theme::SK_FIXED } else { theme::SK_FREE };
             let (w, col) = if sel(r) {
-                (3.0, PINK)
+                (2.8, PICKED)
             } else if hov(r) || held.contains(&i) {
-                (2.8, theme::WARN)
+                (2.8, HOT)
             } else {
                 (1.8, col)
             };
-            if s.construction.contains(&i) {
-                p.add(Shape::dashed_line(&pts, Stroke::new(if w > 2.0 { 2.2 } else { 1.2 }, if w > 2.0 { col } else { col.gamma_multiply(0.75) }), 7.0, 4.0));
+            if s.centerlines.contains(&i) {
+                p.extend(Shape::dashed_line_with_offset(&pts, Stroke::new(f32::min(w, 2.2) - 0.4, col), &[14.0, 3.0], &[4.0, 4.0], 0.0));
+            } else if dashed {
+                p.add(Shape::dashed_line(&pts, Stroke::new(f32::min(w, 2.2) - 0.4, col), 7.0, 4.0));
             } else {
                 p.add(Shape::line(pts, Stroke::new(w, col)));
+            }
+        }
+        for t in &s.texts {
+            let on = [NodeRef::Pt(t.p)].iter().any(|r| sel(*r) || hov(*r));
+            for c in &t.shape {
+                let mut pts: Vec<Pos2> = c.flatten(0.6 * px).into_iter().map(|q| v.w2s(s.points[t.p].p + q)).collect();
+                if c.closed && let Some(&f) = pts.first() {
+                    pts.push(f);
+                }
+                p.add(Shape::line(pts, Stroke::new(1.5, if on { PICKED } else { theme::SK_FIXED })));
             }
         }
         // Dimensions.
@@ -908,46 +1296,54 @@ impl App {
             let col = if state.is_some_and(|t| t.conflicting.contains(&ki)) {
                 theme::ERR
             } else if on {
-                PINK
+                PICKED
             } else if hov(NodeRef::Con(ki)) {
-                theme::WARN
+                HOT
+            } else if s.is_driven(ki) {
+                theme::SK_DRIVEN
             } else {
-                theme::ACCENT
+                theme::SK_DIM
             };
             self.paint_dim(p, &d, if self.node.edit_dim.as_ref().is_some_and(|e| e.0 == ki) { "" } else { &text }, col);
         }
         // Constraint symbols.
         for (ki, icon, at) in self.glyphs() {
-            let r = Rect::from_center_size(at, vec2(18.0, 18.0));
+            let r = Rect::from_center_size(at, vec2(16.0, 16.0));
             let (on, h) = (sel(NodeRef::Con(ki)), hov(NodeRef::Con(ki)));
-            p.rect_filled(r, 3.0, if on { PINK.gamma_multiply(0.5) } else { theme::PANEL.gamma_multiply(0.85) });
-            icons::paint(p, r.shrink(1.5), icon, if on || h { Color32::WHITE } else { theme::OK });
+            let bad = state.is_some_and(|t| t.conflicting.contains(&ki));
+            let col = if bad { theme::ERR } else if on { PICKED } else if h { HOT } else { theme::SK_GLYPH };
+            p.rect(r, 3.0, theme::SK_GLYPH_BG, Stroke::new(1.0, col), egui::StrokeKind::Inside);
+            icons::paint(p, r.shrink(1.0), icon, col);
         }
         // Points.
         for (i, pt) in s.points.iter().enumerate() {
             let r = NodeRef::Pt(i);
             let q = v.w2s(pt.p);
-            let col = if sel(r) {
-                PINK
-            } else if hov(r) {
-                theme::WARN
-            } else if pt.fixed {
-                theme::ORANGE
-            } else if state.is_some_and(|t| t.point_fixed.get(i).copied().unwrap_or(false)) {
-                PINNED
-            } else {
-                FREE
-            };
+            if s.origin == Some(i) {
+                // The sketch's zero, with a bit of each axis.
+                p.line_segment([q, q + vec2(26.0, 0.0)], Stroke::new(1.2, Color32::from_rgb(200, 70, 70)));
+                p.line_segment([q, q - vec2(0.0, 26.0)], Stroke::new(1.2, Color32::from_rgb(80, 170, 90)));
+                p.circle_filled(q, if hov(r) || sel(r) { 5.0 } else { 3.8 }, if sel(r) { PICKED } else if hov(r) { HOT } else { Color32::from_rgb(214, 215, 218) });
+                continue;
+            }
             let big = sel(r) || hov(r);
-            p.circle_filled(q, if big { 4.5 } else { 3.2 }, if big || pt.fixed { col } else { theme::CANVAS });
-            p.circle_stroke(q, if big { 4.5 } else { 3.2 }, Stroke::new(1.4, col));
+            if !self.sk.points && !big {
+                continue;
+            }
+            let held = pt.fixed || state.is_some_and(|t| t.point_fixed.get(i).copied().unwrap_or(false));
+            let col = if sel(r) { PICKED } else if hov(r) { HOT } else if held { theme::SK_FIXED } else { theme::SK_FREE };
+            let w = if big { 9.0 } else { 5.0 };
+            p.rect_filled(Rect::from_center_size(q, vec2(w, w)), 0.5, col);
+            if pt.fixed {
+                p.rect_stroke(Rect::from_center_size(q, vec2(w + 4.0, w + 4.0)), 0.5, Stroke::new(1.0, theme::SK_GLYPH), egui::StrokeKind::Middle);
+            }
         }
         self.draw_mode_preview(p, s);
     }
 
     fn paint_dim(&self, p: &egui::Painter, d: &DimDraw, text: &str, col: Color32) {
         let v = &self.view;
-        let st = Stroke::new(1.0, col.gamma_multiply(0.8));
+        let st = Stroke::new(1.0, col.gamma_multiply(0.85));
         for (a, b) in &d.lines {
             p.line_segment([v.w2s(*a), v.w2s(*b)], st);
         }
@@ -963,9 +1359,9 @@ impl App {
         if text.is_empty() {
             return;
         }
-        let galley = p.layout_no_wrap(text.to_string(), egui::FontId::proportional(13.0), col);
+        let galley = p.layout_no_wrap(text.to_string(), egui::FontId::monospace(12.5), col);
         let r = Rect::from_center_size(v.w2s(d.label), galley.size() + vec2(8.0, 2.0));
-        p.rect_filled(r, 3.0, theme::CANVAS);
+        p.rect_filled(r, 2.0, theme::CANVAS.gamma_multiply(0.92));
         p.galley(r.min + vec2(4.0, 1.0), galley, col);
     }
 
@@ -978,15 +1374,54 @@ impl App {
         if !v.rect.contains(at) || self.node.edit_dim.is_some() {
             return;
         }
-        let show = Stroke::new(2.0, theme::WARN);
+        let show = Stroke::new(2.0, theme::SK_INK);
         let (pts, cvs) = self.picked_geometry();
         match mode {
             SkMode::Dimension => {
-                if let Ok(k) = s.dimension_for(&pts, &cvs, w)
-                    && let Some(d) = dim_draw(s, &k, w - dim_anchor(s, &k), self.px())
+                let at = self.node.new_dim.as_ref().and_then(|d| d.at).unwrap_or(w);
+                if let Ok(k) = s.dimension_for(&pts, &cvs, at)
+                    && let Some(d) = dim_draw(s, &k, at - dim_anchor(s, &k), self.px())
                 {
-                    self.paint_dim(p, &d, &dim_text(s, &k, self.doc.units), theme::WARN);
+                    self.paint_dim(p, &d, "", theme::SK_DIM);
                 }
+            }
+            SkMode::Form => {
+                let Some(f) = &self.node.form else { return };
+                if let Some(q) = f.centre.and_then(|c| s.points.get(c)) {
+                    p.circle_stroke(v.w2s(q.p), 7.0, Stroke::new(1.5, PICKED));
+                }
+                let lines: Vec<sheetforge_core::Contour> = match f.kind {
+                    _ if cvs.is_empty() && f.edit.is_none() => vec![],
+                    crate::sketch_screen::FormKind::Circular | crate::sketch_screen::FormKind::Rows => {
+                        let Ok(pat) = self.form_pattern() else { return };
+                        let centre = f.centre.and_then(|c| s.points.get(c)).map(|q| q.p);
+                        if pat.turn && centre.is_none() || f.edit.is_some() { vec![] } else { s.pattern_preview(&cvs, centre, &pat) }
+                    }
+                    _ => {
+                        let Ok(xf) = self.form_xform() else { return };
+                        s.contours_of(&cvs).iter().map(|c| c.transformed(&xf)).collect()
+                    }
+                };
+                for c in lines {
+                    let mut pts: Vec<Pos2> = c.flatten(0.6 * self.px()).into_iter().map(|q| v.w2s(q)).collect();
+                    if c.closed && let Some(&f) = pts.first() {
+                        pts.push(f);
+                    }
+                    p.add(Shape::line(pts, Stroke::new(1.5, theme::SK_INK)));
+                }
+            }
+            SkMode::Project | SkMode::TanCircle(_) => {}
+            SkMode::Chamfer => {
+                let Some(c) = self.corner_at(at) else { return };
+                let o = s.points[c].p;
+                let far: Vec<V2> = s.curves.iter().enumerate().filter(|(i, _)| !s.construction.contains(i)).filter_map(|(_, k)| match *k { Curve::Line { a, b } if a == c => Some(s.points[b].p), Curve::Line { a, b } if b == c => Some(s.points[a].p), _ => None }).collect();
+                let [q1, q2] = far[..] else { return };
+                let [d1, d2] = self.node.chamfer;
+                let d2 = if d2 > 0.0 { d2 } else { d1 };
+                if d1 < o.dist(q1) && d2 < o.dist(q2) {
+                    p.line_segment([v.w2s(o + (q1 - o).norm() * d1), v.w2s(o + (q2 - o).norm() * d2)], show);
+                }
+                p.circle_stroke(v.w2s(o), 7.0, Stroke::new(1.5, theme::SK_INK));
             }
             SkMode::Fillet => {
                 let Some(c) = self.corner_at(at) else { return };
@@ -1005,7 +1440,7 @@ impl App {
                         p.add(Shape::line((0..=24).map(|i| v.w2s(c + V2::from_angle(start + sweep * i as f64 / 24.0) * r)).collect(), show));
                     }
                 }
-                p.circle_stroke(v.w2s(o), 7.0, Stroke::new(1.5, if fits { theme::WARN } else { theme::ERR }));
+                p.circle_stroke(v.w2s(o), 7.0, Stroke::new(1.5, if fits { theme::SK_INK } else { theme::ERR }));
             }
             SkMode::Extend => {
                 if let Some(pts) = s.extend_preview(w, 10.0 * self.px()) {
@@ -1032,7 +1467,7 @@ impl App {
                         }
                         p.add(Shape::line(pts, show));
                     }
-                    p.text(at + vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, self.doc.units.fmt(d.abs()), egui::FontId::proportional(13.0), theme::WARN);
+                    p.text(at + vec2(14.0, -8.0), egui::Align2::LEFT_BOTTOM, self.doc.units.fmt(d.abs()), egui::FontId::monospace(12.5), theme::SK_INK);
                 }
             }
             SkMode::Constrain(_) | SkMode::Mirror => {
@@ -1040,169 +1475,47 @@ impl App {
                     SkMode::Constrain(k) => constraint_name(k).0,
                     _ => Icon::Mirror,
                 };
-                icons::paint(p, Rect::from_center_size(at + vec2(18.0, 18.0), vec2(17.0, 17.0)), icon, theme::WARN);
+                icons::paint(p, Rect::from_center_size(at + vec2(18.0, 18.0), vec2(17.0, 17.0)), icon, theme::SK_GLYPH);
                 for &c in self.node.mirror.iter().flatten() {
                     if let Some(c) = s.curves.get(c) {
-                        p.add(Shape::line(flat(s, c, 0.6 * self.px()).into_iter().map(|q| v.w2s(q)).collect(), Stroke::new(3.0, PINK)));
+                        p.add(Shape::line(flat(s, c, 0.6 * self.px()).into_iter().map(|q| v.w2s(q)).collect(), Stroke::new(3.0, PICKED)));
                     }
                 }
             }
-        }
-    }
-
-    // ----------------------------------------------------------------------------------- ribbon
-
-    pub fn sketch_ribbon(&mut self, ui: &mut egui::Ui) {
-        let sep = |ui: &mut egui::Ui| {
-            ui.add_space(3.0);
-            ui.separator();
-            ui.add_space(3.0);
-        };
-        let open = self.sketch_edit.is_some();
-        let narrow = self.narrow(ui.ctx());
-        if open {
-            if narrow {
-                self.finish_button(ui);
-                sep(ui);
-            }
-        } else {
-            if icons::big_button(ui, Icon::Pencil, "New sketch", false, "Start an empty sketch").clicked() {
-                self.new_sketch();
-            }
-            if ui.add_enabled_ui(!self.sel.is_empty(), |ui| icons::big_button(ui, Icon::Dimension, "From shapes", false, "Turn the selected shapes into a sketch you can dimension")).inner.on_disabled_hover_text("Select a shape first").clicked() {
-                self.convert_selection_to_sketch();
-            }
-            sep(ui);
-        }
-        let mode = self.node.mode;
-        for (t, i, l, tip) in [
-            (Tool::Select, Icon::Select, "Select", "Pick, drag and box-select (Esc)"),
-            (Tool::Line, Icon::Line, "Line", "Lines, one after another. Rest on the last end, or press A, for a tangent arc (L)"),
-            (Tool::Arc, Icon::Arc, "Arc", "Through three points, round a centre, or tangent to a line's end (A)"),
-            (Tool::Circle, Icon::Circle, "Circle", "From its centre, across it, or through three points (C)"),
-            (Tool::Rect, Icon::Rect, "Rect", "Corner to corner, from the centre, or at an angle (R)"),
-            (Tool::Slot, Icon::Slot, "Slot", "Slot between two centres (K)"),
-            (Tool::Polygon, Icon::Polygon, "Polygon", "Hexagon, triangle… all sides equal (G)"),
-            (Tool::Spline, Icon::Spline, "Spline", "A smooth curve through the points you click"),
-        ] {
-            if icons::big_button(ui, i, l, self.tool == t && mode.is_none(), tip).clicked() {
-                self.set_tool(t);
-            }
-        }
-        sep(ui);
-        ui.add_enabled_ui(open, |ui| {
-            if icons::big_button(ui, Icon::Dimension, "Dimension", mode == Some(SkMode::Dimension), "Click a line, circle or two things, click where the size goes, then type it (D)").clicked() {
-                self.dimension_mode();
-            }
-            // Two rows of little icons are too small for a finger, and a finger can't hover for their
-            // names: on a touch screen they're full-size buttons, and the row swipes sideways.
-            if self.ix.touch {
-                for &(key, icon, name, how) in &CONSTRAINTS {
-                    if icons::big_button(ui, icon, name, mode == Some(SkMode::Constrain(key)), how).clicked() {
-                        self.apply_constraint(key);
-                    }
-                }
-            } else {
-            ui.allocate_ui_with_layout(vec2(167.0, 50.0), egui::Layout::top_down(egui::Align::Min), |ui| {
-                ui.spacing_mut().item_spacing = vec2(1.0, 1.0);
-                for row in CONSTRAINTS.chunks(6) {
-                    ui.allocate_ui_with_layout(vec2(167.0, 24.0), egui::Layout::left_to_right(egui::Align::Min), |ui| {
-                        for &(key, icon, name, how) in row {
-                            if icons::small_button(ui, icon, mode == Some(SkMode::Constrain(key)), &format!("{name}: {how}")).clicked() {
-                                self.apply_constraint(key);
-                            }
-                        }
-                    });
-                }
-            });
-            }
-            sep(ui);
-            for (m, i, l, tip) in [
-                (SkMode::Fillet, Icon::Fillet, "Fillet", "Round a corner: click it"),
-                (SkMode::Extend, Icon::Extend, "Extend", "Lengthen a line or arc until it meets the next one: click near its end"),
-                (SkMode::Break, Icon::Break, "Break", "Split a line in two where you click"),
-                (SkMode::Offset, Icon::Offset, "Offset", "Copy an outline inside or outside itself: click it, move, click (O)"),
-                (SkMode::Mirror, Icon::Mirror, "Mirror", "Mirrored copy that stays symmetric"),
-            ] {
-                if m == SkMode::Extend && icons::big_button(ui, Icon::Scissors, "Trim", self.tool == Tool::Trim, "Click the piece to remove, back to where lines cross (T)").clicked() {
-                    self.set_tool(Tool::Trim);
-                }
-                if icons::big_button(ui, i, l, mode == Some(m), tip).clicked() {
-                    self.set_mode(m);
-                }
-            }
-            if icons::big_button(ui, Icon::Dashed, "Construction", self.node.draw_construction, "Dashed reference lines: they hold other lines but are never cut. Turns picked lines over, or sets what you draw next (X)").clicked() {
-                self.toggle_construction();
-            }
-        });
-        if open && !narrow {
-            sep(ui);
-            self.finish_button(ui);
-        }
-    }
-
-    fn finish_button(&mut self, ui: &mut egui::Ui) {
-        if icons::primary_button(ui, Icon::Check, "Finish sketch", "Done: the sketch becomes shapes to cut. Double-click it later to change it.").clicked() {
-            self.exit_sketch();
         }
     }
 
     /// How well defined the sketch is: text, colour, longer explanation.
-    fn definition(&mut self) -> (String, Color32, &'static str) {
-        if self.open_sketch().is_none_or(|s| s.curves.is_empty()) {
+    pub fn definition(&mut self) -> (String, Color32, &'static str) {
+        if self.open_sketch().is_none_or(|s| s.curves.is_empty() && s.texts.is_empty()) {
             return (String::new(), theme::TEXT_DIM, "");
         }
         let st: SketchState = self.sketch_state();
         if !st.converged || !st.conflicting.is_empty() {
             ("Constraints clash".into(), theme::ERR, "The red dimensions or constraints can't all be true. Delete or change one.")
         } else if st.dof == 0 {
-            ("Fully defined ✔".into(), theme::OK, "Every size is pinned down. Nothing changes shape unless you change a dimension.")
+            ("Fully constrained".into(), theme::OK, "Every size is pinned down. Nothing changes shape unless you change a dimension.")
         } else {
-            (format!("{} left to pin down", st.dof), theme::WARN, "How many sizes, angles or positions are still loose. Blue lines can still move: drag one to see how. It's fine to finish like this.")
+            (format!("{} degree{} of freedom left", st.dof, if st.dof == 1 { "" } else { "s" }), theme::WARN, "How many sizes, angles or positions are still loose. Blue lines can still move: drag one to see how. It's fine to finish like this.")
         }
     }
 
-    /// The strip under the ribbon while a sketch is open: the tool, its settings, what to click.
+    /// The strip under the toolbar on a small screen: the tool, its settings, what to click.
     pub fn sketch_strip(&mut self, ui: &mut egui::Ui) {
-        let u = self.doc.units;
         ui.horizontal(|ui| {
             let (name, hint) = self.sketch_hint();
             let hint = self.say(&hint);
-            ui.label(RichText::new(name).strong().color(theme::ACCENT));
+            ui.label(RichText::new(name).strong().color(theme::SK_INK));
             ui.separator();
-            match self.node.mode {
-                Some(SkMode::Fillet) => {
-                    len_edit(ui, "Radius", &mut self.node.fillet_r, u);
-                    self.node.fillet_r = self.node.fillet_r.max(0.01);
-                    ui.separator();
+            if self.node.mode == Some(SkMode::Mirror) && self.node.mirror.is_none() && !self.node.sel.is_empty() {
+                if ui.button(RichText::new("Next: mirror line").strong()).clicked() {
+                    self.mirror_next();
                 }
-                Some(SkMode::Offset) => {
-                    len_edit(ui, "Distance", &mut self.node.offset_d, u);
-                    self.node.offset_d = self.node.offset_d.max(0.0);
-                    ui.label(RichText::new("0 = follow the pointer").small().color(theme::TEXT_DIM));
-                    ui.separator();
-                }
-                Some(SkMode::Mirror) if self.node.mirror.is_none() && !self.node.sel.is_empty() => {
-                    if ui.button(RichText::new("Next: mirror line").strong()).clicked() {
-                        self.mirror_next();
-                    }
-                    ui.separator();
-                }
-                Some(_) => {}
-                None if self.tool != Tool::Select => {
-                    if self.tool_kinds(ui) {
-                        ui.separator();
-                    }
-                }
-                None => {}
+                ui.separator();
+            } else if self.node.mode.is_none() && self.tool != Tool::Select && self.tool_kinds(ui) {
+                ui.separator();
             }
-            let (def, col, why) = self.definition();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.label(RichText::new(def).strong().color(col)).on_hover_text(why);
-                ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                    ui.add(egui::Label::new(RichText::new(hint).color(theme::TEXT)).truncate());
-                });
-            });
+            ui.add(egui::Label::new(RichText::new(hint).color(theme::TEXT)).truncate());
         });
     }
 
@@ -1210,12 +1523,20 @@ impl App {
     pub fn tool_kinds(&mut self, ui: &mut egui::Ui) -> bool {
         let u = self.doc.units;
         let was = (self.tool_opts.rect_by, self.tool_opts.circle_by, self.tool_opts.arc_by);
+        let in_sketch = self.sketch_edit.is_some();
         let o = &mut self.tool_opts;
+        if matches!(o.circle_by, CircleBy::Tan2 | CircleBy::Tan3) && !in_sketch {
+            o.circle_by = CircleBy::Centre;
+        }
         match self.tool {
             Tool::Rect => {
                 ui.selectable_value(&mut o.rect_by, RectBy::Corners, "Corners");
                 ui.selectable_value(&mut o.rect_by, RectBy::Centre, "From centre");
                 ui.selectable_value(&mut o.rect_by, RectBy::Side, "At an angle").on_hover_text("Click one side's two ends, then how deep");
+                // (The other ways are on the Sketch tab.)
+                if matches!(o.rect_by, RectBy::EdgeCentre | RectBy::Rounded) && !in_sketch {
+                    o.rect_by = RectBy::Corners;
+                }
             }
             Tool::Circle => {
                 ui.selectable_value(&mut o.circle_by, CircleBy::Centre, "Centre");
@@ -1256,9 +1577,9 @@ impl App {
                 if picked > 0 { (name.to_string(), format!("{picked} picked, {how}")) } else { (name.to_string(), format!("{}{}", how[..1].to_uppercase(), &how[1..])) }
             }
             Some(SkMode::Dimension) => match picked {
-                0 => t("Dimension", "Click a line, a circle or arc, or the first of two things"),
+                0 => t("Dimension", "Click a line, a circle or arc, or the first of two things. Click a size to change it"),
                 1 if self.node.sel.iter().any(|r| matches!(r, NodeRef::Pt(_))) => t("Dimension", "Now click the second point or line"),
-                _ => t("Dimension", "Move to where the size should go and click (or click a second thing first)"),
+                _ => t("Dimension", "Type the size and press Enter. Click a second thing to measure to it, or an empty spot to put the size there"),
             },
             Some(SkMode::Fillet) => t("Fillet", "Click a corner to round it"),
             Some(SkMode::Extend) => t("Extend", "Click near the end of a line or arc to run it on to the next one"),
@@ -1267,6 +1588,14 @@ impl App {
             Some(SkMode::Offset) => t("Offset", "Move inside or outside and click"),
             Some(SkMode::Mirror) if self.node.mirror.is_some() => t("Mirror", "Click the line to mirror across"),
             Some(SkMode::Mirror) => t("Mirror", "Click what to mirror, or drag a box round it, then press Enter"),
+            Some(SkMode::Chamfer) => t("Chamfer", "Click a corner to cut it off"),
+            Some(SkMode::Project) => t("Project", "Click the outline of another shape to bring it in as reference lines"),
+            Some(SkMode::TanCircle(n)) => (format!("{n}-Tangent Circle"), format!("Click {n} lines, arcs or circles for it to touch ({picked} picked)")),
+            Some(SkMode::Form) => match &self.node.form {
+                Some(f) if f.at_centre => t("Pattern", "Click the point to go round"),
+                Some(f) if f.edit.is_some() => t("Pattern", "Change the numbers, then OK"),
+                _ => t("Pick", "Click what to use, or drag a box round it, then set the numbers and press OK"),
+            },
             None if self.tool == Tool::Select => match picked {
                 0 => t("Select", "Click or box-select · drag to move · double-click a size to change it · right-click for more"),
                 n => (format!("{n} picked"), "Shift+click adds · pick a constraint, or D for a dimension · Del removes".into()),
@@ -1284,7 +1613,7 @@ impl App {
         let n = self.node.sel.len();
         let Some(s) = self.open_sketch() else { return };
         // Constraints these picks can take.
-        let fits: Vec<(&'static str, Icon, &'static str)> = if pts.is_empty() && cvs.is_empty() { vec![] } else { CONSTRAINTS.iter().filter(|c| c.0 != "fix" && plan(s, c.0, &pts, &cvs).is_some()).map(|c| (c.0, c.1, c.2)).collect() };
+        let fits: Vec<(&'static str, Icon, &'static str)> = if pts.is_empty() && cvs.is_empty() { vec![] } else { CONSTRAINTS.iter().filter(|c| c.0 != "fix" && c.0 != "hv" && plan(s, c.0, &pts, &cvs).is_some()).map(|c| (c.0, c.1, c.2)).collect() };
         let sized = s.dimension_for(&pts, &cvs, self.node.menu_at).is_ok();
         let corner = matches!(pts[..], [p] if s.curves.iter().filter(|c| c.points().contains(&p)).count() == 2);
         let fixed = !pts.is_empty() && pts.iter().all(|&p| s.points[p].fixed);
@@ -1314,8 +1643,11 @@ impl App {
                 self.select_all_curves();
             }
             ui.separator();
-            if item(ui, "Finish sketch") {
+            if item(ui, "Finish Sketch") {
                 self.exit_sketch();
+            }
+            if item(ui, "Cancel Sketch") {
+                self.cancel_sketch();
             }
         } else {
             if has_size && item(ui, "Change size…") {
@@ -1335,8 +1667,11 @@ impl App {
             if !pts.is_empty() || !cvs.is_empty() {
                 ui.separator();
             }
-            if corner && item(ui, "Round this corner") {
+            if corner && item(ui, "Fillet this corner") {
                 self.set_mode(SkMode::Fillet);
+            }
+            if corner && item(ui, "Chamfer…") {
+                self.set_mode(SkMode::Chamfer);
             }
             if !pts.is_empty() && item(ui, if fixed { "Free this point" } else { "Fix in place" }) {
                 self.apply_constraint("fix");
@@ -1357,7 +1692,16 @@ impl App {
                 if item(ui, "Mirror…") {
                     self.set_mode(SkMode::Mirror);
                 }
-                if item(ui, if dashed { "Make it a cut line    X" } else { "Make it construction    X" }) {
+                if item(ui, "Circular Pattern…") {
+                    self.open_form(FormKind::Circular);
+                }
+                if item(ui, "Rectangular Pattern…") {
+                    self.open_form(FormKind::Rows);
+                }
+                if item(ui, "Move/Copy…    M") {
+                    self.open_form(FormKind::Move);
+                }
+                if item(ui, if dashed { "Normal line    X" } else { "Construction line    X" }) {
                     self.toggle_construction();
                 }
             }
@@ -1374,8 +1718,7 @@ impl App {
     // ----------------------------------------------------------------------------------- panel
 
     /// The side panel on the Sketch tab with nothing open.
-    fn sketch_home(&mut self, ui: &mut egui::Ui) {
-        theme::section_label(ui, "Sketch");
+    pub fn sketch_home(&mut self, ui: &mut egui::Ui) {
         ui.label(RichText::new(self.say("Draw the shape roughly, then pin it down: click Dimension and type the sizes, and add constraints (level, tangent, equal…). Blue lines can still move; white ones are pinned.")).color(theme::TEXT_DIM));
         ui.add_space(6.0);
         let w = ui.available_width();
@@ -1386,7 +1729,7 @@ impl App {
             self.convert_selection_to_sketch();
         }
         let u = self.doc.units;
-        let list: Vec<(Id, String)> = self.doc.entities.iter().filter(|e| matches!(e.prim, Some(Prim::Sketch(_)))).map(|e| (e.id, format!("Sketch {} · {} × {} {}", e.id, u.fmt(e.bbox().w().max(0.0)), u.fmt(e.bbox().h().max(0.0)), u.suffix()))).collect();
+        let list: Vec<(Id, String)> = self.doc.entities.iter().filter(|e| matches!(e.prim, Some(Prim::Sketch(_)))).map(|e| (e.id, format!("{} · {} × {} {}", self.sketch_name(e.id), u.fmt(e.bbox().w().max(0.0)), u.fmt(e.bbox().h().max(0.0)), u.suffix()))).collect();
         if !list.is_empty() {
             ui.add_space(8.0);
             theme::section_label(ui, "Sketches in this drawing");
@@ -1415,7 +1758,7 @@ impl App {
             ui.label(RichText::new(why).small().color(theme::TEXT_DIM));
         }
         self.selection_info(ui, u);
-        let Some((cons, shown)) = self.open_sketch().map(|s| (s.constraints.clone(), s.constraints.iter().map(|k| (shown_value(s, k), dim_text(s, k, u))).collect::<Vec<_>>())) else { return };
+        let Some((cons, shown, infos)) = self.open_sketch().map(|s| (s.constraints.clone(), s.constraints.iter().map(|k| (shown_value(s, k), dim_text(s, None, k, u, true))).collect::<Vec<_>>(), (0..s.constraints.len()).map(|i| s.info(i)).collect::<Vec<_>>())) else { return };
         let clash = self.sketch_state().conflicting;
         let mut remove = None;
         let mut set: Option<(usize, f64)> = None;
@@ -1436,12 +1779,17 @@ impl App {
                         Constraint::Radius(..) if shown[i].1.starts_with('Ø') => "Diameter",
                         k => k.label(),
                     };
-                    ui.label(RichText::new(name).color(if clash.contains(&i) { theme::ERR } else { theme::TEXT }));
+                    ui.label(RichText::new(format!("{}  {name}", infos[i].name)).color(if clash.contains(&i) { theme::ERR } else { theme::TEXT }));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.small_button("×").on_hover_text("Delete this dimension").clicked() {
                             remove = Some(i);
                         }
                         let mut v = shown[i].0;
+                        if infos[i].driven || !infos[i].expr.is_empty() {
+                            // For reference, or following a formula: changed elsewhere.
+                            ui.label(RichText::new(if infos[i].driven { format!("({})", shown[i].1) } else { shown[i].1.clone() }).color(theme::TEXT_DIM)).on_hover_text(if infos[i].driven { "Follows from the other sizes".to_string() } else { format!("= {}", infos[i].expr) });
+                            return;
+                        }
                         if k.is_angle() {
                             if ui.add(egui::DragValue::new(&mut v).speed(0.5).range(0.1..=360.0).suffix("°")).changed() {
                                 set = Some((i, v));
@@ -1467,7 +1815,7 @@ impl App {
                         let r = ui.horizontal(|ui| {
                             let (ir, _) = ui.allocate_exact_size(vec2(19.0, 19.0), egui::Sense::hover());
                             if let Some(icon) = con_icon(&cons[i]) {
-                                icons::paint(ui.painter(), ir, icon, if clash.contains(&i) { theme::ERR } else { theme::OK });
+                                icons::paint(ui.painter(), ir, icon, if clash.contains(&i) { theme::ERR } else { theme::SK_GLYPH });
                             }
                             let name = match cons[i] {
                                 Constraint::HDistance(..) => "In line, one above the other",
@@ -1491,10 +1839,7 @@ impl App {
             });
         }
         ui.add_space(8.0);
-        let mut on = !self.node.hide_constraints;
-        if ui.checkbox(&mut on, "Show constraint symbols").changed() {
-            self.node.hide_constraints = !on;
-        }
+        ui.checkbox(&mut self.sk.constraints, "Show constraint symbols");
         if let Some(h) = hover {
             self.node.hover = Some(h);
         }
@@ -1510,7 +1855,7 @@ impl App {
         }
         ui.add_space(8.0);
         let w = ui.available_width();
-        if ui.add_sized([w, 28.0], egui::Button::new(RichText::new("✔ Finish sketch").strong())).clicked() {
+        if ui.add_sized([w, 28.0], egui::Button::new(RichText::new("✔ Finish Sketch").strong())).clicked() {
             self.exit_sketch();
         }
     }
@@ -1548,6 +1893,8 @@ impl App {
                     Curve::Line { .. } => ("Line", format!("{} {} long", u.fmt(len), u.suffix())),
                     Curve::Arc { .. } => ("Arc", format!("Radius {} · {} {} long", u.fmt(round), u.fmt(len), u.suffix())),
                     Curve::Circle { .. } => ("Circle", format!("Ø {} {}", u.fmt(round * 2.0), u.suffix())),
+                    Curve::Ellipse { c, m, r } => ("Ellipse", format!("{} × {} {}", u.fmt(s.points[c].p.dist(s.points[m].p) * 2.0), u.fmt(r * 2.0), u.suffix())),
+                    Curve::Spline { ref pts, .. } => ("Spline", format!("{} points", pts.len())),
                 };
                 theme::section_label(ui, name);
                 ui.label(text);

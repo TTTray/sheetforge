@@ -74,6 +74,100 @@ pub enum Icon {
     ConConcentric,
     ConCollinear,
     ConFix,
+    ConHv,
+    AutoConstrain,
+    LineMid,
+    RectSide,
+    RectCentre,
+    RectEdge,
+    RectRound,
+    Circle2,
+    Circle3,
+    CircleTan2,
+    CircleTan3,
+    ArcCentre,
+    ArcTangent,
+    SlotOverall,
+    SlotCentre,
+    SlotArc,
+    SlotArcCentre,
+    PolyOut,
+    PolyEdge,
+    Point,
+    XLine,
+    XLineH,
+    XLineV,
+    Centerline,
+    Circular,
+    Rows,
+    Chamfer,
+    Scale,
+    Project,
+    Report,
+    Fx,
+    Cross,
+    LookAt,
+    Eye,
+}
+
+/// How an icon is coloured: by what kind of tool it is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tint {
+    Plain,
+    /// Draws or changes sketch lines.
+    Green,
+    /// Constraints.
+    Red,
+    /// Construction lines.
+    Orange,
+    /// Existing lines (grey) with what changes in green.
+    Mixed,
+    Blue,
+}
+
+/// Paint an icon in its kind's colours, shapes filled in.
+pub fn tinted(p: &Painter, r: Rect, icon: Icon, tint: Tint, enabled: bool) {
+    let dim = |c: Color32| if enabled { c } else { c.gamma_multiply(0.4) };
+    let line = dim(match tint {
+        Tint::Plain => crate::theme::TEXT,
+        Tint::Green => Color32::from_rgb(33, 160, 86),
+        Tint::Mixed => Color32::from_rgb(141, 163, 195),
+        Tint::Red => Color32::from_rgb(214, 116, 104),
+        Tint::Orange => Color32::from_rgb(205, 122, 24),
+        Tint::Blue => Color32::from_rgb(92, 160, 240),
+    });
+    let m = r.shrink(r.width() * 0.16);
+    let at = |x: f32, y: f32| pos2(m.min.x + x * m.width(), m.min.y + y * m.width());
+    if tint == Tint::Green {
+        let fill = dim(Color32::from_rgb(122, 183, 146));
+        let w = m.width();
+        match icon {
+            Icon::Rect | Icon::RectCentre | Icon::RectEdge => {
+                p.rect_filled(Rect::from_min_max(at(0.02, 0.17), at(0.98, 0.83)), 1.0, fill);
+            }
+            Icon::RectRound => {
+                p.rect_filled(Rect::from_min_max(at(0.02, 0.17), at(0.98, 0.83)), w * 0.2, fill);
+            }
+            Icon::RectSide => {
+                p.add(Shape::convex_polygon(vec![at(0.0, 0.58), at(0.68, 0.06), at(1.0, 0.42), at(0.32, 0.94)], fill, Stroke::NONE));
+            }
+            Icon::Circle | Icon::Circle2 | Icon::Circle3 => {
+                p.circle_filled(m.center(), w * 0.46, fill);
+            }
+            Icon::Polygon | Icon::PolyOut | Icon::PolyEdge => {
+                let pts = (0..6).map(|k| m.center() + egui::Vec2::angled(TAU * (k as f32 + 0.5) / 6.0) * w * 0.48).collect();
+                p.add(Shape::convex_polygon(pts, fill, Stroke::NONE));
+            }
+            Icon::Ellipse => {
+                p.add(egui::epaint::EllipseShape::filled(m.center(), vec2(w * 0.5, w * 0.3), fill));
+            }
+            Icon::Slot | Icon::SlotOverall | Icon::SlotCentre => {
+                p.rect_filled(Rect::from_min_max(at(0.0, 0.26), at(1.0, 0.74)), w * 0.24, fill);
+            }
+            _ => {}
+        }
+    }
+    paint(p, r, icon, line);
 }
 
 pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
@@ -450,6 +544,146 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
             p.rect_stroke(Rect::from_min_max(at(0.18, 0.45), at(0.82, 0.95)), 2.0, s, egui::StrokeKind::Middle);
             p.add(Shape::line(circle_pts(at(0.5, 0.45), w * 0.22, 0.0, PI, 10), s));
         }
+        Icon::ConHv => {
+            p.line_segment([at(0.12, 0.05), at(0.12, 0.88)], s);
+            p.line_segment([at(0.35, 0.88), at(0.98, 0.88)], s);
+        }
+        Icon::AutoConstrain => {
+            p.rect_stroke(Rect::from_min_max(at(0.0, 0.12), at(1.0, 0.88)), 2.0, s, egui::StrokeKind::Middle);
+            p.line_segment([at(0.2, 0.42), at(0.8, 0.42)], thin);
+            p.line_segment([at(0.2, 0.62), at(0.8, 0.62)], thin);
+        }
+        Icon::LineMid => {
+            p.line_segment([at(0.02, 0.98), at(0.98, 0.02)], s);
+            p.circle_filled(ctr, 2.6, c);
+        }
+        Icon::RectSide => {
+            p.add(Shape::closed_line(vec![at(0.0, 0.58), at(0.68, 0.06), at(1.0, 0.42), at(0.32, 0.94)], s));
+        }
+        Icon::RectCentre | Icon::RectEdge | Icon::RectRound => {
+            p.rect_stroke(Rect::from_min_max(at(0.02, 0.17), at(0.98, 0.83)), if icon == Icon::RectRound { w * 0.2 } else { 1.0 }, s, egui::StrokeKind::Middle);
+            if icon != Icon::RectRound {
+                p.circle_filled(if icon == Icon::RectCentre { ctr } else { at(0.02, 0.5) }, 2.6, c);
+            }
+        }
+        Icon::Circle2 | Icon::Circle3 => {
+            p.circle_stroke(ctr, w * 0.46, s);
+            let on: &[f32] = if icon == Icon::Circle2 { &[0.0, PI] } else { &[PI / 2.0, PI * 7.0 / 6.0, PI * 11.0 / 6.0] };
+            for a in on {
+                p.circle_filled(ctr + vec2(a.cos(), -a.sin()) * w * 0.46, 2.6, c);
+            }
+        }
+        Icon::CircleTan2 | Icon::CircleTan3 => {
+            p.circle_stroke(at(0.52, 0.56), w * 0.3, s);
+            p.line_segment([at(0.0, 0.9), at(1.0, 0.9)], thin);
+            p.line_segment([at(0.0, 0.95), at(0.5, 0.0)], thin);
+            if icon == Icon::CircleTan3 {
+                p.line_segment([at(1.0, 0.95), at(0.5, 0.0)], thin);
+            }
+        }
+        Icon::ArcCentre => {
+            p.add(Shape::line(circle_pts(at(0.2, 0.85), w * 0.72, -0.1, PI / 2.0 + 0.1, 14), s));
+            p.circle_filled(at(0.2, 0.85), 2.4, c);
+        }
+        Icon::ArcTangent => {
+            p.line_segment([at(0.0, 0.9), at(0.45, 0.9)], thin);
+            p.add(Shape::line(circle_pts(at(0.45, 0.42), w * 0.48, -PI / 2.0, PI / 3.0, 14), s));
+        }
+        Icon::SlotOverall | Icon::SlotCentre => {
+            p.rect_stroke(Rect::from_min_max(at(0.0, 0.26), at(1.0, 0.74)), w * 0.24, s, egui::StrokeKind::Middle);
+            if icon == Icon::SlotCentre {
+                p.circle_filled(ctr, 2.4, c);
+            } else {
+                p.circle_filled(at(0.0, 0.5), 2.4, c);
+                p.circle_filled(at(1.0, 0.5), 2.4, c);
+            }
+        }
+        Icon::SlotArc | Icon::SlotArcCentre => {
+            let o = at(0.5, 1.05);
+            for r in [0.98, 0.6] {
+                p.add(Shape::line(circle_pts(o, w * r, PI * 0.24, PI * 0.76, 16), s));
+            }
+            for a in [PI * 0.24, PI * 0.76] {
+                let q = o + vec2(a.cos(), -a.sin()) * w * 0.79;
+                let out = if a < 1.5 { a - PI / 2.0 } else { a + PI / 2.0 };
+                p.add(Shape::line(circle_pts(q, w * 0.19, out - PI / 2.0, out + PI / 2.0, 8), s));
+            }
+            if icon == Icon::SlotArcCentre {
+                p.circle_filled(at(0.5, 0.95), 2.4, c);
+            }
+        }
+        Icon::PolyOut | Icon::PolyEdge => {
+            let pts: Vec<Pos2> = (0..6).map(|k| ctr + egui::Vec2::angled(TAU * (k as f32 + 0.5) / 6.0) * w * 0.48).collect();
+            if icon == Icon::PolyEdge {
+                p.line_segment([pts[0], pts[1]], Stroke::new(3.4, c));
+            } else {
+                p.circle_stroke(ctr, w * 0.4, thin);
+            }
+            p.add(Shape::closed_line(pts, s));
+        }
+        Icon::Point => {
+            p.circle_filled(ctr, w * 0.13, c);
+            p.line_segment([at(0.5, 0.1), at(0.5, 0.9)], thin);
+            p.line_segment([at(0.1, 0.5), at(0.9, 0.5)], thin);
+        }
+        Icon::XLine => {
+            p.extend(Shape::dashed_line(&[at(0.0, 1.0), at(1.0, 0.0)], s, 5.0, 2.5));
+        }
+        Icon::XLineH => {
+            p.extend(Shape::dashed_line(&[at(0.0, 0.5), at(1.0, 0.5)], s, 5.0, 2.5));
+        }
+        Icon::XLineV => {
+            p.extend(Shape::dashed_line(&[at(0.5, 0.0), at(0.5, 1.0)], s, 5.0, 2.5));
+        }
+        Icon::Centerline => {
+            for (a, b) in [(0.0, 0.34), (0.44, 0.56), (0.66, 1.0)] {
+                p.line_segment([at(a, 1.0 - a), at(b, 1.0 - b)], s);
+            }
+        }
+        Icon::Circular => {
+            for k in 0..6 {
+                p.circle(ctr + egui::Vec2::angled(TAU * k as f32 / 6.0) * w * 0.4, w * 0.12, if k == 5 { c } else { c.gamma_multiply(0.35) }, thin);
+            }
+        }
+        Icon::Rows => {
+            for (x, y) in [(0.14, 0.24), (0.5, 0.24), (0.86, 0.24), (0.14, 0.76), (0.5, 0.76), (0.86, 0.76)] {
+                p.rect(Rect::from_center_size(at(x, y), vec2(w * 0.24, w * 0.24)), 1.0, if x < 0.2 && y > 0.5 { c } else { c.gamma_multiply(0.35) }, thin, egui::StrokeKind::Middle);
+            }
+        }
+        Icon::Chamfer => {
+            p.add(Shape::line(vec![at(0.08, 0.98), at(0.08, 0.5), at(0.5, 0.08), at(0.98, 0.08)], s));
+        }
+        Icon::Scale => {
+            p.rect_stroke(Rect::from_min_max(at(0.0, 0.5), at(0.5, 1.0)), 1.0, s, egui::StrokeKind::Middle);
+            p.rect_stroke(Rect::from_min_max(at(0.0, 0.05), at(0.95, 1.0)), 1.0, thin, egui::StrokeKind::Middle);
+            p.line_segment([at(0.55, 0.45), at(0.8, 0.2)], s);
+        }
+        Icon::Project => {
+            p.add(Shape::closed_line(vec![at(0.0, 0.8), at(0.35, 0.6), at(1.0, 0.75), at(0.62, 0.98)], s));
+            p.line_segment([at(0.5, 0.0), at(0.5, 0.52)], thin);
+            p.add(Shape::line(vec![at(0.36, 0.38), at(0.5, 0.54), at(0.64, 0.38)], thin));
+        }
+        Icon::Report => {
+            p.circle_stroke(at(0.42, 0.42), w * 0.34, s);
+            p.line_segment([at(0.68, 0.68), at(1.0, 1.0)], Stroke::new(2.4, c));
+        }
+        Icon::Fx => {
+            p.text(at(0.5, 0.48), egui::Align2::CENTER_CENTER, "fx", egui::FontId::proportional(w * 0.95), c);
+        }
+        Icon::Cross => {
+            p.line_segment([at(0.15, 0.15), at(0.85, 0.85)], s);
+            p.line_segment([at(0.85, 0.15), at(0.15, 0.85)], s);
+        }
+        Icon::LookAt => {
+            p.rect_stroke(Rect::from_min_max(at(0.38, 0.05), at(0.95, 0.95)), 1.5, s, egui::StrokeKind::Middle);
+            p.line_segment([at(0.0, 0.5), at(0.66, 0.5)], s);
+            p.add(Shape::line(vec![at(0.48, 0.32), at(0.66, 0.5), at(0.48, 0.68)], s));
+        }
+        Icon::Eye => {
+            p.add(Shape::line((0..=12).map(|i| { let t = i as f32 / 12.0; at(t, 0.5 - 0.3 * (PI * t).sin()) }).collect(), thin));
+            p.add(Shape::line((0..=12).map(|i| { let t = i as f32 / 12.0; at(t, 0.5 + 0.3 * (PI * t).sin()) }).collect(), thin));
+            p.circle_filled(ctr, w * 0.14, c);
+        }
         Icon::Bridge => {
             p.circle_stroke(ctr, w * 0.42, s);
             p.circle_stroke(ctr, w * 0.2, s);
@@ -470,49 +704,25 @@ pub fn paint(p: &Painter, r: Rect, icon: Icon, c: Color32) {
     }
 }
 
-/// Small icon-only button (constraints, two rows deep in the ribbon).
+/// Small icon-only button.
 pub fn small_button(ui: &mut egui::Ui, icon: Icon, selected: bool, tip: &str) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(vec2(27.0, 24.0), egui::Sense::click());
-    let hovered = resp.hovered();
-    ui.painter().rect_filled(rect, 4.0, if selected { crate::theme::ACCENT_DIM } else if hovered { crate::theme::PANEL_HI } else { Color32::TRANSPARENT });
-    let col = if selected { Color32::WHITE } else if hovered { crate::theme::HOVER } else { crate::theme::TEXT };
-    paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(20.0, 20.0)), icon, col);
+    let hovered = resp.hovered() && ui.is_enabled();
+    ui.painter().rect_filled(rect, 4.0, if selected { crate::theme::ACCENT_DIM } else if hovered { crate::theme::HOVER_BG } else { Color32::TRANSPARENT });
+    let col = if !ui.is_enabled() { crate::theme::TEXT_DIM.gamma_multiply(0.5) } else if selected || hovered { Color32::WHITE } else { crate::theme::TEXT };
+    paint(ui.painter(), Rect::from_center_size(rect.center(), vec2(19.0, 19.0)), icon, col);
     resp.on_hover_text(tip)
 }
 
-/// Icon + label button for the ribbon.
-/// The main action of a toolbar (Save .nc): a green outline so it stands out without looking
-/// like a switch that's on.
+/// The main action of a toolbar (Save .nc): green, so it stands out without looking like a
+/// switch that's on.
 pub fn primary_button(ui: &mut egui::Ui, icon: Icon, label: &str, tip: &str) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(11.0), crate::theme::TEXT);
-    let w = galley.size().x.max(30.0) + 14.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 50.0), egui::Sense::click());
-    let hovered = resp.hovered();
-    let ok = crate::theme::OK;
-    ui.painter().rect_filled(rect, 5.0, if hovered { ok.gamma_multiply(0.35) } else { ok.gamma_multiply(0.15) });
-    ui.painter().rect_stroke(rect.shrink(0.5), 5.0, Stroke::new(1.2, ok), egui::StrokeKind::Inside);
-    let ir = Rect::from_center_size(pos2(rect.center().x, rect.min.y + 17.0), vec2(26.0, 26.0));
-    paint(ui.painter(), ir, icon, if hovered { Color32::WHITE } else { ok });
-    ui.painter().text(pos2(rect.center().x, rect.max.y - 9.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.0), if hovered { Color32::WHITE } else { ok });
-    resp.on_hover_text(tip)
+    let r = crate::sc_ui::tool(ui, icon, Tint::Green, label, false, tip);
+    ui.painter().rect_stroke(r.rect.shrink(0.5), 5.0, Stroke::new(1.2, crate::theme::SK_LINE), egui::StrokeKind::Inside);
+    r
 }
 
+/// Icon over a label, for the ribbon and the touch bar.
 pub fn big_button(ui: &mut egui::Ui, icon: Icon, label: &str, selected: bool, tip: &str) -> egui::Response {
-    let galley = ui.painter().layout_no_wrap(label.to_string(), egui::FontId::proportional(11.0), crate::theme::TEXT);
-    let w = galley.size().x.max(30.0) + 10.0;
-    let (rect, resp) = ui.allocate_exact_size(vec2(w, 50.0), egui::Sense::click());
-    let hovered = resp.hovered();
-    let bg = if selected {
-        crate::theme::ACCENT_DIM
-    } else if hovered {
-        crate::theme::PANEL_HI
-    } else {
-        Color32::TRANSPARENT
-    };
-    ui.painter().rect_filled(rect, 5.0, bg);
-    let col = if selected { Color32::WHITE } else if hovered { crate::theme::HOVER } else { crate::theme::TEXT };
-    let ir = Rect::from_center_size(pos2(rect.center().x, rect.min.y + 17.0), vec2(26.0, 26.0));
-    paint(ui.painter(), ir, icon, col);
-    ui.painter().text(pos2(rect.center().x, rect.max.y - 9.0), egui::Align2::CENTER_CENTER, label, egui::FontId::proportional(11.0), if selected { Color32::WHITE } else { crate::theme::TEXT_DIM });
-    resp.on_hover_text(tip)
+    crate::sc_ui::tool(ui, icon, Tint::Plain, label, selected, tip)
 }

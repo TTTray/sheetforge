@@ -10,11 +10,15 @@ mod gl3d;
 mod icons;
 mod makers_ui;
 mod node_edit;
+mod node_torchmate;
+mod sc_ui;
+mod sketch_screen;
 mod panels;
 mod sketch_tools;
 mod sketch_ui;
 mod table_model;
 mod theme;
+mod tuning_ui;
 mod twin;
 
 #[cfg(not(target_arch = "wasm32"))]

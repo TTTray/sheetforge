@@ -6,28 +6,49 @@ pub const fn hex(c: u32) -> Color32 {
     Color32::from_rgb((c >> 16) as u8, (c >> 8) as u8, c as u8)
 }
 
-pub const PANEL: Color32 = hex(0x2b313c);
-pub const PANEL_HI: Color32 = hex(0x353c49);
-pub const PANEL_LO: Color32 = hex(0x262b34);
-pub const BORDER: Color32 = hex(0x3f4757);
-pub const TEXT: Color32 = hex(0xd8dee9);
-pub const TEXT_DIM: Color32 = hex(0x8c96a8);
-pub const ACCENT: Color32 = hex(0x88c0d0);
-pub const ACCENT_DIM: Color32 = hex(0x4f7d8c);
+pub const PANEL: Color32 = hex(0x272b34);
+pub const PANEL_HI: Color32 = hex(0x2f343e);
+pub const PANEL_LO: Color32 = hex(0x1c1f26);
+pub const BORDER: Color32 = hex(0x3f4552);
+pub const TEXT: Color32 = hex(0xdee2e8);
+pub const TEXT_DIM: Color32 = hex(0x949ba8);
+pub const ACCENT: Color32 = hex(0x3a88ee);
+pub const ACCENT_DIM: Color32 = hex(0x2a466e);
 pub const BLUE: Color32 = hex(0x5e81ac);
-pub const WARN: Color32 = hex(0xebcb8b);
-pub const ERR: Color32 = hex(0xbf616a);
-pub const OK: Color32 = hex(0xa3be8c);
+pub const WARN: Color32 = hex(0xecaa46);
+pub const ERR: Color32 = hex(0xf06460);
+pub const OK: Color32 = hex(0x46be78);
 pub const ORANGE: Color32 = hex(0xd08770);
 pub const PURPLE: Color32 = hex(0xb48ead);
 
-pub const CANVAS: Color32 = hex(0x1d2129);
-pub const GRID_MINOR: Color32 = hex(0x252a33);
-pub const GRID_MAJOR: Color32 = hex(0x2f3541);
-pub const SHEET: Color32 = hex(0x2c3340);
-pub const SHEET_EDGE: Color32 = hex(0x56627a);
-pub const SELECT: Color32 = hex(0x88c0d0);
+pub const CANVAS: Color32 = hex(0x2e3440);
+pub const GRID_MINOR: Color32 = hex(0x353b46);
+pub const GRID_MAJOR: Color32 = hex(0x3d434f);
+pub const SHEET: Color32 = hex(0x343b49);
+pub const SHEET_EDGE: Color32 = hex(0x66718a);
+pub const SELECT: Color32 = hex(0x5c96ff);
 pub const HOVER: Color32 = hex(0xe5e9f0);
+
+/// Outlines of boxes and fields.
+pub const EDGE: Color32 = hex(0x4a5262);
+/// Behind what the pointer is on.
+pub const HOVER_BG: Color32 = hex(0x363d4a);
+/// The main button of a card.
+pub const PRIMARY: Color32 = hex(0x3275cd);
+
+// The Sketch tab (SolidCraft's values): greens for its tools, and the lines on the drawing.
+pub const SK_FILL: Color32 = hex(0x118742);
+pub const SK_LINE: Color32 = hex(0x128d45);
+pub const SK_INK: Color32 = hex(0x46be78);
+pub const SK_SOFT: Color32 = hex(0x1f3b2b);
+/// A sketch line that can still move, and one that can't.
+pub const SK_FREE: Color32 = hex(0x5c96ff);
+pub const SK_FIXED: Color32 = hex(0xe8eaee);
+pub const SK_CONSTRUCTION: Color32 = hex(0xa75d00);
+pub const SK_DIM: Color32 = hex(0xaea2c7);
+pub const SK_DRIVEN: Color32 = hex(0x897f9c);
+pub const SK_GLYPH: Color32 = hex(0xc88278);
+pub const SK_GLYPH_BG: Color32 = hex(0x2c323c);
 
 pub const CUT_OUTER: Color32 = hex(0xd08770);
 pub const CUT_HOLE: Color32 = hex(0xebcb8b);
@@ -52,6 +73,8 @@ pub fn apply(ctx: &egui::Context) {
     v.warn_fg_color = WARN;
     v.error_fg_color = ERR;
     let r = CornerRadius::same(5);
+    v.window_shadow = egui::Shadow { offset: [0, 6], blur: 18, spread: 0, color: Color32::from_black_alpha(110) };
+    v.popup_shadow = v.window_shadow;
     v.widgets.noninteractive.bg_fill = PANEL;
     v.widgets.noninteractive.weak_bg_fill = PANEL;
     v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER);
@@ -63,9 +86,9 @@ pub fn apply(ctx: &egui::Context) {
     v.widgets.inactive.bg_stroke = Stroke::NONE;
     v.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT);
     v.widgets.inactive.corner_radius = r;
-    v.widgets.hovered.bg_fill = hex(0x414a5a);
-    v.widgets.hovered.weak_bg_fill = hex(0x414a5a);
-    v.widgets.hovered.bg_stroke = Stroke::new(1.0, hex(0x56627a));
+    v.widgets.hovered.bg_fill = HOVER_BG;
+    v.widgets.hovered.weak_bg_fill = hex(0x3a4150);
+    v.widgets.hovered.bg_stroke = Stroke::new(1.0, EDGE);
     v.widgets.hovered.fg_stroke = Stroke::new(1.5, hex(0xeceff4));
     v.widgets.hovered.corner_radius = r;
     v.widgets.active.bg_fill = ACCENT_DIM;
@@ -85,6 +108,8 @@ pub fn apply(ctx: &egui::Context) {
         s.spacing.item_spacing = egui::vec2(6.0, 5.0);
         s.spacing.button_padding = egui::vec2(8.0, 4.0);
         s.spacing.interact_size.y = 22.0;
+        // Drop-down lists: room for every machine without scrolling (nothing says they scroll).
+        s.spacing.combo_height = 360.0;
         s.spacing.window_margin = egui::Margin::same(10);
         s.text_styles = [
             (TextStyle::Heading, FontId::new(16.0, FontFamily::Proportional)),
@@ -120,8 +145,13 @@ pub fn install_fallback_fonts(ctx: &egui::Context) {
         "/System/Library/Fonts/Apple Symbols.ttf",
     ];
     let mut fonts = egui::FontDefinitions::default();
-    // The web build always has the bundled font.
-    let mut added = cfg!(target_arch = "wasm32");
+    for (name, bytes, fam) in [
+        ("plex", &include_bytes!("../assets/fonts/IBMPlexSans-Variable.ttf")[..], FontFamily::Proportional),
+        ("plex-mono", &include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf")[..], FontFamily::Monospace),
+    ] {
+        fonts.font_data.insert(name.into(), std::sync::Arc::new(egui::FontData::from_static(bytes)));
+        fonts.families.entry(fam).or_default().insert(0, name.into());
+    }
     // The web build can't read the device's fonts: use the bundled DejaVu Sans for symbols.
     #[cfg(target_arch = "wasm32")]
     {
@@ -142,10 +172,7 @@ pub fn install_fallback_fonts(ctx: &egui::Context) {
                     list.push(name.clone());
                 }
             }
-            added = true;
         }
     }
-    if added {
-        ctx.set_fonts(fonts);
-    }
+    ctx.set_fonts(fonts);
 }

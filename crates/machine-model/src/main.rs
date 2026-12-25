@@ -2,16 +2,20 @@
 //!
 //!     cargo run --release -p machine-model -- "path/to/CrossFire_PRO_4x3.sc"
 //!     cargo run --release -p machine-model -- "path/to/CrossFire_XR_4x8.sc"
+//!     cargo run --release -p machine-model -- "path/to/Torchmate_4400_4x4.sc"
+//!     cargo run --release -p machine-model -- "path/to/Torchmate_4800_4x8.sc"
 //!
 //! SolidCraft's command line exports every configuration with the axes in four places. The
 //! design's joints say what carries and turns each part, and the exports must agree with that;
-//! which configurations hold a part says which option shows it. Then each different part is slimmed
+//! which configurations hold a part says which option shows it (see `torchmate.rs` for how those
+//! designs differ). Then each different part is slimmed
 //! down, triangles nobody can see from outside are dropped, and the rest is written to
 //! `crates/sheetforge/assets/`.
 
 mod glb;
 mod joints;
 mod mesh;
+mod torchmate;
 
 use glb::Xf;
 use joints::{Joints, Turn};
@@ -21,6 +25,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use torchmate::Torchmate;
 
 /// A configuration to read: its name in the design, and what is on the table.
 struct Row {
@@ -42,14 +47,15 @@ struct Design {
     rows: &'static [Row],
     /// Travel of each size, inches (the design's x_max, y_max, z_max columns).
     travel: &'static [P],
-    /// Parts at the torch tip: the Duramax, and the hand torch if there is one.
+    /// Parts at the torch tip: the machine torch, and the hand torch if there is one.
     tips: [&'static str; 2],
     /// Where the axes stand in the exports, mm: the reference pose, one a little further on (to
     /// measure by), and one near each end of the travel (to check by).
     poses: [P; 4],
+    torchmate: Option<Torchmate>,
 }
 
-const DESIGNS: [Design; 2] = [
+const DESIGNS: [Design; 4] = [
     Design {
         file: "crossfire-pro.bin",
         sizes: &["PRO", "PRO MAX"],
@@ -67,6 +73,7 @@ const DESIGNS: [Design; 2] = [
         travel: &[[48.0, 33.45, 2.75], [48.0, 48.5, 2.75]],
         tips: ["Duramax Shield", "Torch Drag Shield and Nozzle"],
         poses: [[600.0, 400.0, 20.0], [700.0, 470.0, 50.0], [1130.0, 810.0, 64.0], [15.0, 10.0, 5.0]],
+        torchmate: None,
     },
     Design {
         file: "crossfire-xr.bin",
@@ -81,7 +88,10 @@ const DESIGNS: [Design; 2] = [
         travel: &[[48.0, 96.0, 4.0]],
         tips: ["Duramax Shield"; 2],
         poses: [[600.0, 400.0, 20.0], [700.0, 470.0, 50.0], [1130.0, 2250.0, 90.0], [15.0, 10.0, 5.0]],
+        torchmate: None,
     },
+    torchmate::T4400,
+    torchmate::T4800,
 ];
 /// How closely SolidCraft follows curves, and how far slimming may move a surface, mm.
 const CHORD: f64 = 0.2;
@@ -116,14 +126,19 @@ fn spread<T: Send>(n: usize, threads: usize, f: impl Fn(usize) -> T + Sync) -> V
 
 /// Every configuration at every pose. SolidCraft takes most of its time and memory to open the
 /// design, so it is opened once.
-fn export(from: &Path, design: &Design, dir: &Path) -> Result<Vec<[glb::Glb; 4]>, String> {
+fn export(from: &Path, joints: &Joints, design: &Design, dir: &Path) -> Result<Vec<[glb::Glb; 4]>, String> {
     let file = |k: usize, p: usize| dir.join(format!("{}-{k}{p}.glb", design.file.trim_end_matches(".bin")));
     let mut steps = vec![];
     for (k, r) in design.rows.iter().enumerate() {
-        steps.push(serde_json::json!({"command": "config.activate", "params": {"row": r.name, "reply": "short"}}));
+        if design.torchmate.is_none() {
+            steps.push(serde_json::json!({"command": "config.activate", "params": {"row": r.name, "reply": "short"}}));
+        }
         for (p, pose) in design.poses.iter().enumerate() {
-            for (joint, value) in joints::AXES.iter().zip(pose) {
-                steps.push(serde_json::json!({"command": "joint.drive", "params": {"joint": joint, "value": value}}));
+            for (k, value) in pose.iter().enumerate() {
+                steps.push(match design.torchmate {
+                    Some(_) => serde_json::json!({"command": "parameters.change", "params": {"name": torchmate::PARAMS[k], "expression": format!("{value} mm")}}),
+                    None => serde_json::json!({"command": "joint.drive", "params": {"joint": joints.axes[k], "value": value}}),
+                });
             }
             steps.push(serde_json::json!({"command": "file.export", "params": {"path": file(k, p), "chord": CHORD}}));
         }
@@ -173,7 +188,7 @@ fn group_of(path: &str, joints: &Joints, poses: &[P; 4], sense: P, at: [&Xf; 4])
             let (c, cot) = (cross(dir, t), 1.0 / (ang / 2.0).tan());
             let at = [0, 1, 2].map(|k| ((t[k] + cot * c[k]) / 2.0) as f32);
             let dir = dir.map(|v| v as f32);
-            [*rate, -rate].map(|r| Group { moves, spin: Some(Spin { at, dir, rate: r as f32, driver: *driver as u8 }), roll: None }).to_vec()
+            [*rate, -rate].map(|r| Group { moves, spin: Some(Spin { at, dir, rate: r as f32, driver: *driver as u8 }), ..Default::default() }).to_vec()
         }
         Some(Turn::Roll { driver, radius, lands, centre, dir }) => {
             // The joint holds the loop's middle with every axis at zero.
@@ -185,7 +200,7 @@ fn group_of(path: &str, joints: &Joints, poses: &[P; 4], sense: P, at: [&Xf; 4])
             if sense[*driver] < 0.0 {
                 return Err(format!("{path}: a chain on an axis that runs backwards isn't supported"));
             }
-            vec![Group { moves, spin: None, roll: Some(roll) }]
+            vec![Group { moves, roll: Some(roll), ..Default::default() }]
         }
     };
     // How far a group is from where the exports have the part, mm at a hand's width from its middle.
@@ -203,7 +218,7 @@ fn group_of(path: &str, joints: &Joints, poses: &[P; 4], sense: P, at: [&Xf; 4])
 }
 
 struct Part {
-    name: String,
+    path: String,
     mesh: usize,
     mat: [u8; 5],
     group: usize,
@@ -211,6 +226,12 @@ struct Part {
     /// Bit per row of the design that shows it.
     rows: u32,
     size: usize,
+}
+
+impl Part {
+    fn name(&self) -> &str {
+        self.path.rsplit('/').next().unwrap_or("")
+    }
 }
 
 /// Torch bits and option bits of a part, from the rows that hold it (one bit each).
@@ -339,15 +360,22 @@ fn cull(parts: &[Part], opts: &[(u8, [u8; 2])], groups: &[Group], meshes: &[mesh
 fn main() -> Result<(), String> {
     let mut args = std::env::args_os().skip(1).map(PathBuf::from);
     let from = args.next().ok_or("usage: machine-model <design.sc> [out.bin]")?;
-    let joints = Joints::read(&from)?;
-    let design = DESIGNS.iter().find(|d| d.rows.iter().all(|r| joints.rows().contains(&r.name))).ok_or("this design doesn't have the configurations of a table I know")?;
+    let mut joints = Joints::read(&from)?;
+    let known = |d: &&Design| match &d.torchmate {
+        Some(t) => joints.param("OverallL") == Some(t.length),
+        None => d.rows.iter().all(|r| joints.rows().contains(&r.name)),
+    };
+    let design = DESIGNS.iter().find(known).ok_or("this isn't a design of a table I know")?;
+    if design.torchmate.is_some() {
+        joints.axes = torchmate::AXES;
+    }
     let out = args.next().unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("../sheetforge/assets").join(design.file));
     // MODEL_EXPORTS keeps SolidCraft's exports in a folder, to try other settings without redoing them.
     let keep = std::env::var_os("MODEL_EXPORTS").map(PathBuf::from);
     let dir = keep.clone().unwrap_or_else(|| std::env::temp_dir().join(format!("machine-model-{}", std::process::id())));
     std::fs::create_dir_all(&dir).map_err(fail)?;
     println!("exporting {} configurations…", design.rows.len());
-    let read = export(&from, design, &dir);
+    let read = export(&from, &joints, design, &dir);
     if keep.is_none() {
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -356,6 +384,7 @@ fn main() -> Result<(), String> {
     // Collect the different meshes, groups and parts over all configurations.
     let mut raw: Vec<mesh::Mesh> = vec![];
     let mut mesh_at: HashMap<Vec<u8>, usize> = HashMap::new();
+    let mut shapes: torchmate::Shapes = HashMap::new();
     let mut groups: Vec<Group> = vec![];
     let mut parts: Vec<Part> = vec![];
     let mut part_at: HashMap<(usize, usize, [u8; 5], usize, [[i64; 4]; 3]), usize> = HashMap::new();
@@ -372,18 +401,23 @@ fn main() -> Result<(), String> {
         if [&b, &c, &d].iter().any(|g| g.placed.len() != a.placed.len()) {
             return Err("the poses hold different parts".into());
         }
-        let ids: Vec<Vec<usize>> = a
+        // Each mesh of the export: which of ours it is, and how far from where ours was drawn.
+        let ids: Vec<Vec<(usize, P)>> = a
             .meshes
             .iter()
             .map(|m| {
                 m.iter()
                     .map(|p| {
+                        if design.torchmate.is_some() {
+                            return torchmate::find(&mut raw, &mut shapes, p);
+                        }
                         let mut key: Vec<u8> = p.pos.iter().flatten().flat_map(|c| ((c * 100.0).round() as i32).to_le_bytes()).collect();
                         key.extend(p.tri.iter().flatten().flat_map(|i| i.to_le_bytes()));
-                        *mesh_at.entry(key).or_insert_with(|| {
+                        let k = *mesh_at.entry(key).or_insert_with(|| {
                             raw.push(mesh::weld(&p.pos, &p.tri));
                             raw.len() - 1
-                        })
+                        });
+                        (k, [0.0; 3])
                     })
                     .collect()
             })
@@ -392,11 +426,23 @@ fn main() -> Result<(), String> {
             if [pb, pc, pd].iter().any(|p| p.path != pa.path) {
                 return Err(format!("{} is missing from a pose", pa.path));
             }
-            let g = group_of(&pa.path, &joints, &design.poses, sense, [&pa.xf, &pb.xf, &pc.xf, &pd.xf])?;
+            if design.torchmate.is_some() && torchmate::left_out(&pa.path) {
+                continue;
+            }
+            // A Torchmate's bellows, chains and hoses are drawn anew for every position.
+            let odd = match &design.torchmate {
+                Some(t) => t.special(&pa.path, &design.poses, [&a, &b, &c, &d])?,
+                None => None,
+            };
+            let (g, mesh, xf) = match odd {
+                Some(o) => o,
+                None => (group_of(&pa.path, &joints, &design.poses, sense, [&pa.xf, &pb.xf, &pc.xf, &pd.xf])?, pa.mesh, pa.xf),
+            };
             let near = |x: &[f32; 3], y: &[f32; 3], e: f32| (0..3).all(|k| (x[k] - y[k]).abs() < e);
             let same = |h: &Group| {
                 h.moves == g.moves
                     && h.roll == g.roll
+                    && h.stretch == g.stretch
                     && match (&h.spin, &g.spin) {
                         (None, None) => true,
                         (Some(a), Some(b)) => near(&a.dir, &b.dir, 1e-3) && a.driver == b.driver && near(&a.at, &b.at, 0.2),
@@ -407,33 +453,39 @@ fn main() -> Result<(), String> {
                 groups.push(g);
                 groups.len() - 1
             });
-            let name = pa.path.rsplit('/').next().unwrap_or("").to_string();
-            for (pi, prim) in a.meshes[pa.mesh].iter().enumerate() {
-                let key = (design.rows[row].size, ids[pa.mesh][pi], prim.mat, gi, pa.xf.map(|r| r.map(|v| (v * 50.0).round() as i64)));
+            for (pi, prim) in a.meshes[mesh].iter().enumerate() {
+                let (id, from) = ids[mesh][pi];
+                let mut xf = xf;
+                let at = place(&xf, from);
+                (0..3).for_each(|k| xf[k][3] = at[k]);
+                let key = (design.rows[row].size, id, prim.mat, gi, xf.map(|r| r.map(|v| (v * 50.0).round() as i64)));
                 let k = *part_at.entry(key).or_insert_with(|| {
-                    parts.push(Part { name: name.clone(), mesh: ids[pa.mesh][pi], mat: prim.mat, group: gi, xf: pa.xf, rows: 0, size: design.rows[row].size });
+                    parts.push(Part { path: pa.path.clone(), mesh: id, mat: prim.mat, group: gi, xf, rows: 0, size: design.rows[row].size });
                     parts.len() - 1
                 });
                 parts[k].rows |= 1 << row;
             }
         }
     }
+    if groups.len() > 256 {
+        return Err(format!("{} groups of parts, and the file has room for 256", groups.len()));
+    }
     println!("{} parts, {} different, {} triangles", parts.len(), raw.len(), raw.iter().map(|m| m.t.len()).sum::<usize>());
 
     // Options. The PRO MAX has fewer configurations: a part it shares by name follows the PRO.
-    let mut opts: Vec<(u8, [u8; 2])> = parts.iter().map(|p| options(design.rows, p.rows, p.size)).collect();
+    let mut opts: Vec<(u8, [u8; 2])> = parts.iter().map(|p| if design.torchmate.is_some() { torchmate::options(&p.path) } else { options(design.rows, p.rows, p.size) }).collect();
     let mut by_name: HashMap<&str, (u8, u8)> = HashMap::new();
     for (p, o) in parts.iter().zip(&opts).filter(|(p, _)| p.size == 0) {
-        let e = by_name.entry(&p.name).or_default();
+        let e = by_name.entry(p.name()).or_default();
         *e = (e.0 | o.0, e.1 | o.1[1]);
     }
     for (p, o) in parts.iter().zip(&mut opts) {
         if p.size > 0 {
-            let n = by_name.get(&*p.name).copied().unwrap_or((7, OFF | ON));
+            let n = by_name.get(p.name()).copied().unwrap_or((7, OFF | ON));
             // The torch bits must agree with where it was seen.
             *o = (if n.0 & 3 == o.0 & 3 { n.0 } else { o.0 }, [OFF | ON, n.1]);
         }
-        if o.0 & DURAMAX != 0 && !p.name.starts_with("Duramax") {
+        if o.0 & DURAMAX != 0 && design.torchmate.is_none() && !p.name().starts_with("Duramax") {
             o.0 |= OTHER_TORCH;
         }
     }
@@ -441,7 +493,7 @@ fn main() -> Result<(), String> {
     // Measurements the app needs to line the table up with the job.
     let bounds = |size: usize, pick: &dyn Fn(&str) -> bool| -> Result<(P, P), String> {
         let (mut lo, mut hi) = ([f64::MAX; 3], [f64::MIN; 3]);
-        for p in parts.iter().filter(|p| p.size == size && pick(&p.name)) {
+        for p in parts.iter().filter(|p| p.size == size && pick(p.name())) {
             for q in &raw[p.mesh].v {
                 let w = place(&p.xf, *q);
                 for k in 0..3 {
@@ -455,7 +507,7 @@ fn main() -> Result<(), String> {
     let mut sizes = vec![Size::default(); design.sizes.len()];
     for (k, s) in sizes.iter_mut().enumerate() {
         let tip = |n: &str| bounds(k, &|m| m == n).map(|(lo, hi)| [(lo[0] + hi[0]) as f32 * 0.5, (lo[1] + hi[1]) as f32 * 0.5, lo[2] as f32]);
-        let pan = bounds(k, &|m| m.contains("Water Table") && ["Half", "Tray"].iter().any(|e| m.ends_with(e)))?;
+        let pan = bounds(k, &|m| m == "Water pan" || m.contains("Water Table") && ["Half", "Tray"].iter().any(|e| m.ends_with(e)))?;
         *s = Size {
             travel: design.travel[k].map(|v| (v * 25.4) as f32),
             slat_top: bounds(k, &|m| m == "Slat" || m == "PRO MAX Slat")?.1[2] as f32,
@@ -468,7 +520,9 @@ fn main() -> Result<(), String> {
     let slim = spread(raw.len(), 8, |k| mesh::simplify(&raw[k], SLIM.min(raw[k].size() * 0.01)));
     println!("slimmed to {} triangles", slim.iter().map(|m| m.t.len()).sum::<usize>());
     let (seen, shown) = cull(&parts, &opts, &groups, &slim);
-    let mut model = Model { sizes, pose: design.poses[0].map(|v| v as f32), groups, ..Default::default() };
+    // (Counted from the start of the travel, which is zero on the CrossFires.)
+    let start = design.torchmate.as_ref().map_or([0.0; 3], |t| t.start);
+    let mut model = Model { sizes, pose: [0, 1, 2].map(|k| (design.poses[0][k] - start[k]) as f32), groups, ..Default::default() };
     let mut new_id = vec![None; slim.len()];
     for (k, (m, s)) in slim.iter().zip(&seen).enumerate() {
         let d = mesh::finish(m, s, m.size() >= LINES_FROM);

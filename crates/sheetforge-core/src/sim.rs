@@ -1,9 +1,10 @@
 //! Machine simulation ("digital twin"): runs a G-code program the way the table would. It
 //! tracks the torch tip's real height above the plate through `G92` offsets, `G38.2`/`G38.4`
-//! probing (IHS), pierce and cut heights and retracts, torch on/off (`M3`/`M5`) and THC on/off
+//! probing (IHS), pierce and cut heights and retracts, torch on/off (`M3`/`M5`, or `M64`/`M65`) and THC on/off
 //! (`H1`/`H0`), so what you watch is what the program will actually do. Programs for controllers
-//! that move the torch up and down themselves (QtPlasmaC) get those moves from [`Firing`].
+//! that move the torch up and down themselves (QtPlasmaC, Accumove) get those moves from [`Firing`].
 
+use crate::gcode;
 use crate::geom::{V2, v2};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -227,7 +228,7 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
         tr.steps.push(s);
     };
     for (ln, raw) in tr.lines.clone().iter().enumerate() {
-        let words = words_of(raw);
+        let words = gcode::words(raw);
         if words.is_empty() {
             continue;
         }
@@ -236,6 +237,15 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
         let mut f_word = None;
         let mut gs: Vec<i32> = vec![];
         let (mut x, mut y, mut z, mut i, mut j, mut pw) = (None, None, None, None, None, None);
+        // Middle of an arc given as a point.
+        let (mut cx, mut cy) = (None, None);
+        for on in gcode::torch(&words) {
+            torch = on;
+            if on {
+                cut += 1;
+                tr.cut_starts.push(t);
+            }
+        }
         for &(l, v) in &words {
             match l {
                 'G' => gs.push((v * 10.0).round() as i32),
@@ -244,27 +254,19 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
                 'Z' => z = Some(v),
                 'I' => i = Some(v),
                 'J' => j = Some(v),
+                'x' => cx = Some(v),
+                'y' => cy = Some(v),
                 'P' => pw = Some(v),
                 'F' => f_word = Some(v),
-                'M' => match v as i32 {
-                    3 | 4 => {
-                        torch = true;
-                        cut += 1;
-                        tr.cut_starts.push(t);
-                    }
-                    5 => torch = false,
-                    2 | 30 => end = true,
-                    _ => {}
-                },
+                'M' => end |= matches!(v as i32, 2 | 30),
                 'H' => thc = v as i32 == 1,
                 _ => {}
             }
         }
         // Modal settings first (a line can set units and move).
+        scale = gcode::units(&words).unwrap_or(scale);
         for &g in &gs {
             match g {
-                200 => scale = 25.4,
-                210 => scale = 1.0,
                 900 => abs = true,
                 910 => abs = false,
                 0 | 10 | 20 | 30 => mode = g,
@@ -341,7 +343,7 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
             continue;
         }
         // An arc with only I/J (no end point) is a full circle back to where it started.
-        let full_circle = matches!(mode, 20 | 30) && (i.is_some() || j.is_some());
+        let full_circle = matches!(mode, 20 | 30) && (i.is_some() || j.is_some() || cx.is_some() || cy.is_some());
         if x.is_none() && y.is_none() && z.is_none() && !full_circle {
             continue;
         }
@@ -359,7 +361,8 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
         }
         match mode {
             20 | 30 => {
-                let c = pos.xy() + v2(i.unwrap_or(0.0), j.unwrap_or(0.0)) * scale;
+                let by = pos.xy() + v2(i.unwrap_or(0.0), j.unwrap_or(0.0)) * scale;
+                let c = v2(cx.map_or(by.x, |v| v * scale - xy_off.x), cy.map_or(by.y, |v| v * scale - xy_off.y));
                 push(&mut tr, &mut t, pos, b, Some((c, mode == 30)), StepKind::Feed, feed, 0.0, torch, thc, ln, cut, feed);
             }
             10 => push(&mut tr, &mut t, pos, b, None, StepKind::Feed, feed, 0.0, torch, thc, ln, cut, feed),
@@ -389,40 +392,6 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
     tr.total = t;
     tr.cuts = cut;
     tr
-}
-
-fn words_of(raw: &str) -> Vec<(char, f64)> {
-    let mut line = String::new();
-    let mut depth = 0;
-    for ch in raw.chars() {
-        match ch {
-            '(' => depth += 1,
-            ')' => depth -= 1,
-            ';' if depth == 0 => break,
-            _ if depth == 0 => line.push(ch.to_ascii_uppercase()),
-            _ => {}
-        }
-    }
-    let chars: Vec<char> = line.chars().filter(|c| !c.is_whitespace()).collect();
-    let mut out = vec![];
-    let mut k = 0;
-    while k < chars.len() {
-        let l = chars[k];
-        if l.is_ascii_alphabetic() {
-            let mut e = k + 1;
-            while e < chars.len() && (chars[e].is_ascii_digit() || chars[e] == '.' || chars[e] == '-' || chars[e] == '+') {
-                e += 1;
-            }
-            let s: String = chars[k + 1..e].iter().collect();
-            if let Ok(v) = s.parse::<f64>() {
-                out.push((l, v));
-            }
-            k = e;
-        } else {
-            k += 1;
-        }
-    }
-    out
 }
 
 impl Track {
@@ -501,6 +470,18 @@ impl Track {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_accumove_dialect_runs_too() {
+        let g = "'M64 X99\nG70\nG90\nM06 T1\nG00 X1 Y1\nM64\nG01 X3 Y1 F200\nG03 X3 Y3 CX3 CY2\nG03 X3 Y1 I0 J-1\nM65\nM02\nG00 X99\n";
+        let f = Firing { pierce: 3.8, cut: 1.5, delay: 0.5 };
+        let tr = simulate(g, &TwinParams { bed: Some(v2(1250.0, 1250.0)), start_height: 25.4, firings: vec![f], ..Default::default() });
+        assert!(tr.warnings.is_empty(), "{:?}", tr.warnings);
+        assert_eq!(tr.cuts, 1);
+        let cut: f64 = tr.steps.iter().filter(|s| s.torch && s.kind == StepKind::Feed).map(|s| s.xy_len()).sum();
+        assert!((cut / 25.4 - 2.0 - std::f64::consts::TAU).abs() < 1e-6, "{}", cut / 25.4);
+        assert!(tr.steps.iter().filter(|s| s.torch && s.xy_len() > 1.0).all(|s| s.a.z == 1.5 && s.feed == 200.0 * 25.4));
+    }
 
     #[test]
     fn firecontrol_probe_and_heights() {

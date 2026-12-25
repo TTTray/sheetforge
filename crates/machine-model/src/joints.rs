@@ -5,9 +5,6 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::path::Path;
 
-/// The joints that drive a table, in X, Y, Z order.
-pub const AXES: [&str; 3] = ["X Axis", "Y Axis", "Z Axis"];
-
 /// Something that turns as an axis moves.
 #[derive(Clone, Debug)]
 pub enum Turn {
@@ -27,6 +24,8 @@ pub struct How {
 }
 
 pub struct Joints {
+    /// The joints that drive the table, in X, Y, Z order.
+    pub axes: [&'static str; 3],
     doc: Value,
     /// (component it is placed in, name) → occurrence.
     placed: HashMap<(u64, String), u64>,
@@ -53,12 +52,35 @@ impl Joints {
             of.insert(id(&o["id"]), (id(&o["component"]), id(&o["parent"])));
         }
         let held = doc["assembly"]["joints"].as_array().ok_or("no joints in the design")?.iter().enumerate().map(|(k, j)| (id(&j["b"]["occurrence"]), k)).collect();
-        Ok(Joints { doc, placed, of, held })
+        Ok(Joints { axes: ["X Axis", "Y Axis", "Z Axis"], doc, placed, of, held })
     }
 
     /// Names of the design's configurations.
     pub fn rows(&self) -> Vec<&str> {
         self.doc["configs"]["rows"].as_array().into_iter().flatten().filter_map(|r| r["name"].as_str()).collect()
+    }
+
+    /// A size the design has as a parameter, mm.
+    pub fn param(&self, name: &str) -> Option<f64> {
+        self.doc["params"].as_array()?.iter().find(|p| p["name"] == name)?["expr"].as_str()?.trim_end_matches(" mm").parse().ok()
+    }
+
+    /// The axes that drive a joint, through any gears and belts between: (axis, how far it goes
+    /// per mm of the axis, which of the joint's own values).
+    fn driven(&self, joint: &Value, depth: usize) -> Vec<(usize, f64, u64)> {
+        let joints = &self.doc["assembly"]["joints"];
+        let links = self.doc["assembly"]["links"].as_array().into_iter().flatten().filter(|l| l["b"] == *joint);
+        links
+            .filter_map(|l| {
+                let (ratio, value) = (l["ratio"].as_f64()?, l["ib"].as_u64()?);
+                let by = joints.as_array()?.iter().find(|q| q["id"] == l["a"])?["name"].as_str()?;
+                match self.axes.iter().position(|a| *a == by) {
+                    Some(k) => Some((k, ratio, value)),
+                    None if depth < 8 => self.driven(&l["a"], depth + 1).first().map(|(k, r, _)| (*k, r * ratio, value)),
+                    None => None,
+                }
+            })
+            .collect()
     }
 
     /// What carries the part at this path (names from the root down, as in the exports).
@@ -86,21 +108,11 @@ impl Joints {
         };
         let name = j["name"].as_str().unwrap_or("");
         let mut how = self.carried(j["a"]["occurrence"].as_u64().unwrap_or(0), depth + 1)?;
-        // The axis that drives this joint: (axis, rate, which of the joint's own values).
-        let links: Vec<(usize, f64, u64)> = self.doc["assembly"]["links"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter(|l| l["b"] == j["id"])
-            .filter_map(|l| {
-                let by = joints.as_array()?.iter().find(|q| q["id"] == l["a"])?["name"].as_str()?;
-                Some((AXES.iter().position(|a| *a == by)?, l["ratio"].as_f64()?, l["ib"].as_u64()?))
-            })
-            .collect();
+        let links = self.driven(&j["id"], 0);
         let limit = |v: &Value, k: usize| v["limits"][k][1].as_f64();
         match j["kind"].as_str().unwrap_or("") {
             "rigid" => {}
-            "slider" if AXES.contains(&name) => how.moves[AXES.iter().position(|a| *a == name).unwrap()] = true,
+            "slider" if self.axes.contains(&name) => how.moves[self.axes.iter().position(|a| *a == name).unwrap()] = true,
             "revolute" => {
                 if let Some((driver, rate, _)) = links.first() {
                     if how.turn.is_some() {

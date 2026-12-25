@@ -228,7 +228,13 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
                 "machine" => Some(&mut d.machine_open),
                 "posts" => Some(&mut d.post_open),
                 "cut_chart" => Some(&mut d.tools_open),
-                "kerf" => Some(&mut d.kerf_open),
+                "tuning" | "kerf" => {
+                    // (By its old name it opens where the kerf is measured.)
+                    if name == "kerf" {
+                        d.tune.step = crate::tuning_ui::Step::Test(sheetforge_core::tune::Test::Kerf);
+                    }
+                    Some(&mut d.tune.open)
+                }
                 "array" => Some(&mut d.array_open),
                 "offset" => Some(&mut d.offset_open),
                 "bridges" => Some(&mut d.bridge_open),
@@ -251,7 +257,7 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
                     }
                     Ok(json!({"ok": true}))
                 }
-                None => Err("unknown window; try script, nest, pattern, generator, machine, posts, cut_chart, kerf, array, offset, bridges, plate, corners, check, gcode, help".into()),
+                None => Err("unknown window; try script, nest, pattern, generator, machine, posts, cut_chart, tuning, array, offset, bridges, plate, corners, check, gcode, help".into()),
             }
         }
         "view" => {
@@ -271,7 +277,9 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
                 app.show_holes = b;
                 app.refresh_toolpath();
             }
-            Ok(json!({"metal": app.show_metal, "toolpath": app.show_toolpath}))
+            // Where the drawing's (or open sketch's) zero is on screen, and how big one unit is.
+            let z = app.view.w2s(app.sketch_zero());
+            Ok(json!({"metal": app.show_metal, "toolpath": app.show_toolpath, "zero": [z.x, z.y], "scale": app.view.scale * app.doc.units.scale()}))
         }
         "edit_sketch" => {
             // Open a sketch for editing (id), or close the open one (no id).
@@ -472,7 +480,7 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
                 m.twin.set_torch(t);
             }
             let t = &mut m.twin;
-            for (key, on) in [("detailed", &mut t.detailed), ("cable_tube", &mut t.cable_tube), ("laptop_stand", &mut t.laptop_stand), ("touchscreen", &mut t.touchscreen), ("torch_guard", &mut t.torch_guard)] {
+            for (key, on) in [("detailed", &mut t.detailed), ("cable_tube", &mut t.cable_tube), ("laptop_stand", &mut t.laptop_stand), ("touchscreen", &mut t.touchscreen), ("torch_guard", &mut t.torch_guard), ("plasma_cutter", &mut t.plasma_cutter)] {
                 if let Some(b) = p.get(key).and_then(|v| v.as_bool()) {
                     *on = b;
                 }
@@ -613,6 +621,12 @@ pub fn input_batches(p: &Value) -> Result<Vec<Vec<egui::Event>>, String> {
                 if !m.is_none() {
                     out.push(vec![Event::ModifiersChanged(Modifiers::NONE)]);
                 }
+            }
+            // A button held down, or let go again: for what appears while it's held.
+            "press" | "release" => {
+                let pos = pos2(f(e, "x"), f(e, "y"));
+                out.push(vec![Event::PointerMoved(pos)]);
+                out.push(vec![Event::PointerButton { pos, button: button(e), pressed: kind == "press", modifiers: m }]);
             }
             "drag" => {
                 let a = pos2(f(e, "x1"), f(e, "y1"));

@@ -47,6 +47,33 @@ impl Cam3 {
         let u = cross(r, f);
         (e, r, u, f)
     }
+
+    /// Back off, starting close to the target, until these points fill `rect` but for a margin.
+    fn stand_back(&mut self, pts: &[V3], rect: Rect) {
+        self.dist = 400.0;
+        let room = rect.shrink2(rect.size() * 0.04);
+        for _ in 0..600 {
+            let pr = Proj::new(self, rect);
+            let at: Option<Vec<(Pos2, f64)>> = pts.iter().map(|q| pr.p(*q)).collect();
+            let mut fits = false;
+            if let Some(at) = at {
+                let near = at.iter().map(|s| s.1).fold(f64::MAX, f64::min);
+                let b = at.iter().fold(Rect::NOTHING, |b, s| b.union(Rect::from_min_max(s.0, s.0)));
+                // Keep it in the middle of the picture, not of the space it takes up. (What is
+                // nearest moves the most on the screen: going by that never goes too far.)
+                let off = b.center() - rect.center();
+                let k = near / pr.focal;
+                self.target = add(self.target, add(mul(pr.r, off.x as f64 * k), mul(pr.u, -off.y as f64 * k)));
+                fits = b.width() <= room.width() && b.height() <= room.height();
+                if fits && off.length() < 0.01 * rect.width().min(rect.height()) {
+                    break;
+                }
+            }
+            if !fits {
+                self.dist *= 1.025;
+            }
+        }
+    }
 }
 
 impl Cam3 {
@@ -647,25 +674,8 @@ impl App {
             lo = v3(lo.x.min(p.x), lo.y.min(p.y), lo.z.min(p.z));
             hi = v3(hi.x.max(p.x), hi.y.max(p.y), hi.z.max(p.z));
         }
-        let c = &mut self.twin.cam;
-        c.target = mul(add(lo, hi), 0.5);
-        c.dist = 400.0;
-        let room = rect.shrink2(rect.size() * 0.04);
-        for _ in 0..200 {
-            let pr = Proj::new(c, rect);
-            // Keep it in the middle of the picture, not of the space it takes up.
-            let at: Option<Vec<Pos2>> = pts.iter().map(|q| pr.p(*q).map(|s| s.0)).collect();
-            let inside = at.is_some_and(|at| {
-                let b = Rect::from_points(&at);
-                let off = (b.center() - rect.center()) * (c.dist / pr.focal) as f32;
-                c.target = add(c.target, add(mul(pr.r, off.x as f64), mul(pr.u, -off.y as f64)));
-                b.width() <= room.width() && b.height() <= room.height()
-            });
-            if inside {
-                break;
-            }
-            c.dist *= 1.025;
-        }
+        self.twin.cam.target = mul(add(lo, hi), 0.5);
+        self.twin.cam.stand_back(&pts, rect);
     }
 
     /// When the twin should show cut `k` (0-based): the start of the travel move to its pierce.
@@ -699,7 +709,7 @@ impl App {
             self.twin.scroll_to_line = true;
         }
         // Watched it run and it looks right: save from here.
-        if icons::primary_button(ui, Icon::Save, "Save .nc", "Check the job and write the G-code file for your table").clicked() {
+        if icons::primary_button(ui, Icon::Save, &self.save_label(), "Check the job and write the G-code file for your table").clicked() {
             self.save_gcode_dialog();
         }
         ui.vertical(|ui| {
@@ -872,7 +882,8 @@ impl App {
             ui.label(RichText::new(if pose.torch { "ON" } else { "off" }).strong().color(if pose.torch { theme::ORANGE } else { theme::TEXT_DIM }));
             ui.end_row();
             ui.label("THC");
-            ui.label(RichText::new(if pose.thc { "ON (H1)" } else { "off (H0)" }).color(if pose.thc { theme::OK } else { theme::TEXT_DIM }));
+            let own = self.post().is_some_and(|p| p.controller_z);
+            ui.label(RichText::new(if own { "by the controller" } else if pose.thc { "ON (H1)" } else { "off (H0)" }).color(if pose.thc { theme::OK } else { theme::TEXT_DIM }));
             ui.end_row();
         });
         for w in &tr.warnings {
@@ -1254,6 +1265,9 @@ pub fn table_extras(ui: &mut egui::Ui, which: TableModel, t: &mut TwinConfig) {
     if which == TableModel::CrossFireXr {
         ui.checkbox(&mut t.torch_guard, "Torch guard").on_hover_text("The cover around the torch. Untick it to watch the torch and the Z axis");
         ui.checkbox(&mut t.touchscreen, "Touchscreen");
+    } else if which.is_torchmate() {
+        ui.checkbox(&mut t.touchscreen, "Touchscreen");
+        ui.checkbox(&mut t.plasma_cutter, "Plasma cutter").on_hover_text("Lincoln's FlexCut 80 under the table, and its leads");
     } else {
         ui.checkbox(&mut t.cable_tube, "Cable tube");
     }
@@ -1287,6 +1301,27 @@ mod tests {
             }
             let (gw, gd) = ((hi[0] - lo[0]) / IN, (hi[1] - lo[1]) / IN);
             assert!((gw - w).abs() < 0.8 && (gd - d).abs() < 0.8, "{name}: {gw:.1} × {gd:.1}, published {w} × {d}");
+        }
+    }
+
+    /// Every table is in the picture from every side, in the middle, and not tiny.
+    #[test]
+    fn every_table_fits_the_view() {
+        for m in sheetforge_core::library::builtin_machines().iter().filter(|m| table_model::fits(m).is_some()) {
+            let pts = table_model::outline(m);
+            for (w, h) in [(1180.0, 720.0), (400.0, 600.0), (700.0, 260.0)] {
+                let rect = Rect::from_min_size(pos2(10.0, 90.0), vec2(w, h));
+                for (yaw, pitch) in [(-0.6, 0.55), (0.0, 1.5607), (0.0, 0.18), (-std::f64::consts::FRAC_PI_2, 0.2)] {
+                    let mut c = Cam3 { yaw, pitch, dist: 1.0, target: v3(m.bed_w * 0.5, m.bed_h * 0.5, 0.0), fov: 0.75 };
+                    c.stand_back(&pts, rect);
+                    let pr = Proj::new(&c, rect);
+                    let b = Rect::from_points(&pts.iter().map(|p| pr.p(*p).unwrap().0).collect::<Vec<_>>());
+                    let what = format!("{} in {w} × {h} from {yaw:.1}, {pitch:.1}: {b:?}", m.name);
+                    assert!(rect.contains_rect(b), "{what}");
+                    assert!((b.center() - rect.center()).length() < 0.03 * h.min(w), "{what}");
+                    assert!(b.width() > 0.8 * w || b.height() > 0.8 * h, "{what}");
+                }
+            }
         }
     }
 

@@ -31,6 +31,14 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
+The toolbar, cards and colours of the Sketch tab are laid out after SolidCraft's interface, whose code is
+offered under the same licenses. All icons are SheetForge's own drawings.
+
+## IBM Plex fonts
+
+The app is set in IBM Plex Sans and IBM Plex Mono, Copyright © 2017 IBM Corp., under the SIL Open Font
+License 1.1 ([crates/sheetforge/assets/fonts/IBMPlex-OFL.txt](crates/sheetforge/assets/fonts/IBMPlex-OFL.txt)).
+
 ## solidcore
 
 SolidCraft's solver builds on parts of its geometry kernel, solidcore (the `solidcore-*` crates in the

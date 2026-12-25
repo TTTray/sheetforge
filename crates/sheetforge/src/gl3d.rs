@@ -156,7 +156,9 @@ uniform mat4 u_vp; uniform mat4 u_m;
 out vec3 v_pos; out vec3 v_nor; out vec4 v_col;
 void main() {
     vec4 w = u_m * vec4(a_pos, 1.0);
-    v_pos = w.xyz; v_nor = mat3(u_m) * a_nor.xyz; v_col = a_col;
+    // (A stretched part's normals lean the other way.)
+    vec3 k = vec3(dot(u_m[0].xyz, u_m[0].xyz), dot(u_m[1].xyz, u_m[1].xyz), dot(u_m[2].xyz, u_m[2].xyz));
+    v_pos = w.xyz; v_nor = mat3(u_m) * (a_nor.xyz / k); v_col = a_col;
     gl_Position = u_vp * w;
 }";
 const SOLID_FS: &str = "

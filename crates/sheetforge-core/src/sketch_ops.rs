@@ -9,26 +9,28 @@ use std::f64::consts::TAU;
 const SAME: f64 = 1e-6;
 
 impl Sketch {
-    fn ends_of(&self, ci: usize) -> Option<(usize, usize)> {
+    /// The two points an open curve runs between.
+    pub fn ends_of(&self, ci: usize) -> Option<(usize, usize)> {
         match self.curves[ci] {
             Curve::Line { a, b } | Curve::Arc { a, b, .. } => Some((a, b)),
-            Curve::Circle { .. } => None,
+            Curve::Spline { ref pts, closed: false } => Some((*pts.first()?, *pts.last()?)),
+            _ => None,
         }
     }
 
     /// The point a curve is centred on (arcs and circles).
     pub fn centre_of(&self, ci: usize) -> Option<usize> {
         match self.curves[ci] {
-            Curve::Arc { c, .. } | Curve::Circle { c, .. } => Some(c),
-            Curve::Line { .. } => None,
+            Curve::Arc { c, .. } | Curve::Circle { c, .. } | Curve::Ellipse { c, .. } => Some(c),
+            _ => None,
         }
     }
 
     pub fn radius_of(&self, ci: usize) -> Option<f64> {
         match self.curves[ci] {
             Curve::Arc { c, a, .. } => Some(self.points[a].p.dist(self.points[c].p)),
-            Curve::Circle { r, .. } => Some(r),
-            Curve::Line { .. } => None,
+            Curve::Circle { r, .. } | Curve::Ellipse { r, .. } => Some(r),
+            _ => None,
         }
     }
 
@@ -80,7 +82,8 @@ impl Sketch {
                     return Err("that's already the end of the line".into());
                 }
                 let m = self.add_point(q);
-                self.constraints.retain(|k| !whole(k));
+                let keep: Vec<bool> = self.constraints.iter().map(|k| !whole(k)).collect();
+                self.keep_only(&keep);
                 self.curves[ci] = Curve::Line { a, b: m };
                 self.curves.push(Curve::Line { a: m, b });
                 let new = self.curves.len() - 1;
@@ -100,7 +103,8 @@ impl Sketch {
                     return Err("that's already the end of the arc".into());
                 }
                 let m = self.add_point(q);
-                self.constraints.retain(|k| !whole(k));
+                let keep: Vec<bool> = self.constraints.iter().map(|k| !whole(k)).collect();
+                self.keep_only(&keep);
                 self.curves[ci] = Curve::Arc { c, a, b: m };
                 self.curves.push(Curve::Arc { c, a: m, b });
                 let new = self.curves.len() - 1;
@@ -112,17 +116,19 @@ impl Sketch {
                 // A circle opens into two arcs: at the click and straight across from it.
                 let pc = self.points[c].p;
                 let (m, o) = (self.add_point(q), self.add_point(pc * 2.0 - q));
-                self.constraints.retain(|k| !whole(k));
+                let keep: Vec<bool> = self.constraints.iter().map(|k| !whole(k)).collect();
+                self.keep_only(&keep);
                 self.curves[ci] = Curve::Arc { c, a: m, b: o };
                 self.curves.push(Curve::Arc { c, a: o, b: m });
                 let new = self.curves.len() - 1;
                 self.keep_construction(ci, &[new]);
                 Ok(m)
             }
+            Curve::Ellipse { .. } | Curve::Spline { .. } => Err("ellipses and splines can't be broken; trim them instead".into()),
         }
     }
 
-    fn keep_construction(&mut self, of: usize, new: &[usize]) {
+    pub(crate) fn keep_construction(&mut self, of: usize, new: &[usize]) {
         if self.construction.contains(&of) {
             self.construction.extend(new);
         }
@@ -150,7 +156,7 @@ impl Sketch {
     /// Where an extend at `w` would go: (curve, its end point, new position, curve it reaches).
     fn extend_plan(&self, w: V2, tol: f64) -> Result<(usize, usize, V2, usize), String> {
         let ci = (0..self.curves.len()).map(|c| (self.curve_distance(c, w), c)).filter(|x| x.0 <= tol).min_by(|a, b| a.0.total_cmp(&b.0)).map(|x| x.1).ok_or("Click near the end of the line or arc to extend")?;
-        let Some((a, b)) = self.ends_of(ci) else { return Err("A circle has no end to extend".into()) };
+        let Some((a, b)) = self.ends_of(ci).filter(|_| !self.curves[ci].is_free()) else { return Err("Only lines and arcs can be extended".into()) };
         let end = if self.points[a].p.dist(w) < self.points[b].p.dist(w) { a } else { b };
         let from = self.points[end].p;
         // What the curve would run along past that end.
@@ -167,7 +173,7 @@ impl Sketch {
                 let (s0, sw) = if end == b { (start + sweep, rest) } else { (start, -rest) };
                 Seg::Arc { a: from, b: pc + V2::from_angle(s0 + sw) * r, c: pc, r, start: s0, sweep: sw }
             }
-            Curve::Circle { .. } => return Err("A circle has no end to extend".into()),
+            _ => return Err("Only lines and arcs can be extended".into()),
         };
         let len = run.length();
         let mut best: Option<(f64, usize)> = None;
@@ -216,14 +222,15 @@ impl Sketch {
             return Err("That end is fixed in place".into());
         }
         // A size on the old length can't stay.
-        self.constraints.retain(|k| match *k {
+        let keep: Vec<bool> = self.constraints.iter().map(|k| match *k {
             Constraint::Length(c, _) => c != ci,
             Constraint::Equal(a, b) => a != ci && b != ci || !matches!(self.curves[ci], Curve::Line { .. }),
             Constraint::Midpoint(p, c) => c != ci && p != end,
             Constraint::Distance(a, b, _) | Constraint::HDistance(a, b, _) | Constraint::VDistance(a, b, _) => a != end && b != end,
             Constraint::PointOnCurve(p, _) | Constraint::PointLineDistance(p, _, _) if p == end => false,
             _ => true,
-        });
+        }).collect();
+        self.keep_only(&keep);
         // Meeting an end: share the point. Meeting the middle: sit on the curve.
         let meet = self.ends_of(hit).and_then(|(a, b)| [a, b].into_iter().find(|&p| self.points[p].p.near(to, 1e-4)));
         match meet {
@@ -232,7 +239,7 @@ impl Sketch {
                     Curve::Line { a, b } | Curve::Arc { a, b, .. } => {
                         if *a == end { *a = p } else { *b = p }
                     }
-                    Curve::Circle { .. } => {}
+                    _ => {}
                 }
                 self.remove_point(end);
             }
@@ -253,7 +260,8 @@ impl Sketch {
         for c in &self.curves[curves.min(self.curves.len())..] {
             match *c {
                 Curve::Line { a, b } | Curve::Arc { a, b, .. } => ends.extend([a, b]),
-                Curve::Circle { c, .. } => ends.push(c),
+                Curve::Circle { c, .. } | Curve::Ellipse { c, .. } => ends.push(c),
+                Curve::Spline { ref pts, .. } => ends.extend(pts),
             }
         }
         ends.retain(|&p| p >= points);
@@ -261,7 +269,7 @@ impl Sketch {
         ends.dedup();
         for p in ends {
             let q = self.points[p].p;
-            let on: Vec<usize> = (0..curves).filter(|&c| self.curve_distance(c, q) < 1e-6).collect();
+            let on: Vec<usize> = (0..curves).filter(|&c| !matches!(self.curves[c], Curve::Spline { .. }) && self.curve_distance(c, q) < 1e-6).collect();
             for &c in on.iter().take(2) {
                 let mid = match self.curves[c] {
                     Curve::Line { a, b } => ((self.points[a].p + self.points[b].p) * 0.5).near(q, 1e-6),
@@ -279,6 +287,7 @@ impl Sketch {
     pub fn contours_of(&self, curves: &[usize]) -> Vec<Contour> {
         let mut t = self.clone();
         t.construction = (0..t.curves.len()).filter(|i| !curves.contains(i)).collect();
+        t.texts.clear();
         t.contours()
     }
 
@@ -327,11 +336,25 @@ impl Sketch {
             }
             (&[], &[c]) => match self.curves[c] {
                 Curve::Circle { r, .. } => Ok(Constraint::Diameter(c, r * 2.0)),
+                Curve::Spline { .. } => Err("Pick two of the spline's points to measure between".into()),
+                // Off the end of the long axis: the short half; beside it: the long one.
+                Curve::Ellipse { c: o, m, r } => {
+                    let (o_, m_) = (self.points[o].p, self.points[m].p);
+                    let along = (m_ - o_).norm().dot(at - o_).abs();
+                    let have = |k: &Constraint| matches!(*k, Constraint::Radius(x, _) if x == c);
+                    let minor = along > o_.dist(m_) && !self.constraints.iter().any(have);
+                    Ok(if minor { Constraint::Radius(c, r) } else { Constraint::Distance(o, m, o_.dist(m_)) })
+                }
                 _ => Ok(Constraint::Radius(c, self.radius_of(c).unwrap_or(0.0))),
             },
             (&[a, b], &[]) => Ok(self.linear(a, b, at)),
             (&[p], &[c]) if line(c) => self.off_line(p, c),
-            (&[p], &[c]) => self.centres(p, self.centre_of(c).unwrap_or(p), at),
+            (&[p], &[c]) if self.curves[c].is_round() => {
+                let k = Constraint::PointCircle(p, c, 0.0);
+                if self.centre_of(c) == Some(p) { return Ok(Constraint::Radius(c, self.radius_of(c).unwrap_or(0.0))); }
+                Ok(Constraint::PointCircle(p, c, self.measure(&k).unwrap_or(0.0)))
+            }
+            (&[p], &[c]) => self.centres(p, self.centre_of(c).ok_or("Pick one of the spline's points instead")?, at),
             (&[], &[a, b]) => match (line(a), line(b)) {
                 (true, true) => {
                     let (Some(d1), Some(d2)) = (self.dir(a), self.dir(b)) else { return Err("pick two lines".into()) };
@@ -343,9 +366,15 @@ impl Sketch {
                         Ok(Constraint::Angle(a, b, self.angle_between(a, b).unwrap_or(90.0)))
                     }
                 }
-                (true, false) => self.off_line(self.centre_of(b).unwrap_or(0), a),
-                (false, true) => self.off_line(self.centre_of(a).unwrap_or(0), b),
-                (false, false) => self.centres(self.centre_of(a).unwrap_or(0), self.centre_of(b).unwrap_or(0), at),
+                (true, false) | (false, true) => {
+                    let (l, c) = if line(a) { (a, b) } else { (b, a) };
+                    if !self.curves[c].is_round() {
+                        return self.off_line(self.centre_of(c).ok_or("Pick one of the spline's points instead")?, l);
+                    }
+                    Ok(Constraint::LineCircle(l, c, self.measure(&Constraint::LineCircle(l, c, 0.0)).unwrap_or(0.0)))
+                }
+                (false, false) if self.curves[a].is_round() && self.curves[b].is_round() => Ok(Constraint::CircleCircle(a, b, self.measure(&Constraint::CircleCircle(a, b, 0.0)).unwrap_or(0.0))),
+                (false, false) => self.centres(self.centre_of(a).ok_or("Pick the spline's points instead")?, self.centre_of(b).ok_or("Pick the spline's points instead")?, at),
             },
             _ => Err("Pick a line, a circle or arc, or two things to measure between".into()),
         }
@@ -383,30 +412,6 @@ impl Sketch {
             }
         }
         Constraint::Distance(a, b, len)
-    }
-
-    /// Keep the dimension texts with their dimensions after `constraints` changed from `old`
-    /// (removing a point or curve renumbers what's left, in the same order).
-    pub fn carry_labels(&mut self, old: &[Constraint], labels: &[Option<V2>]) {
-        if labels.iter().all(|l| l.is_none()) {
-            self.labels.clear();
-            return;
-        }
-        let kind = std::mem::discriminant::<Constraint>;
-        let same_shape = old.len() <= self.constraints.len() && old.iter().zip(&self.constraints).all(|(a, b)| kind(a) == kind(b));
-        let mut out = vec![None; self.constraints.len()];
-        if same_shape {
-            out[..labels.len().min(old.len())].copy_from_slice(&labels[..labels.len().min(old.len())]);
-        } else {
-            let mut from = 0;
-            for (i, k) in self.constraints.iter().enumerate() {
-                if let Some(j) = (from..old.len()).find(|&j| kind(&old[j]) == kind(k) && old[j].value() == k.value()) {
-                    out[i] = labels.get(j).copied().flatten();
-                    from = j + 1;
-                }
-            }
-        }
-        self.labels = out;
     }
 }
 
@@ -525,9 +530,9 @@ mod tests {
         assert_eq!(s.dimension_for(&[], &[0], v2(60.0, 20.0)).unwrap(), Constraint::VDistance(0, 1, 40.0));
         assert_eq!(s.dimension_for(&[], &[1, 2], V2::ZERO).unwrap(), Constraint::LineDistance(1, 2, 20.0));
         assert_eq!(s.dimension_for(&[], &[3], V2::ZERO).unwrap(), Constraint::Diameter(3, 10.0));
-        assert!(matches!(s.dimension_for(&[], &[3, 4], v2(100.0, 25.0)).unwrap(), Constraint::Distance(_, _, v) if (v - 50.0).abs() < 1e-9));
+        assert!(matches!(s.dimension_for(&[], &[3, 4], v2(100.0, 25.0)).unwrap(), Constraint::CircleCircle(_, _, v) if (v - 50.0 + s.radius_of(3).unwrap() + s.radius_of(4).unwrap()).abs() < 1e-9));
         assert!(matches!(s.dimension_for(&[], &[0, 1], V2::ZERO).unwrap(), Constraint::Angle(0, 1, _)));
-        assert!(matches!(s.dimension_for(&[], &[1, 3], V2::ZERO).unwrap(), Constraint::PointLineDistance(_, 1, v) if (v - 100.0).abs() < 1e-9));
+        assert!(matches!(s.dimension_for(&[], &[1, 3], V2::ZERO).unwrap(), Constraint::LineCircle(1, 3, v) if (v - 95.0).abs() < 1e-9));
         assert!(s.dimension_for(&[], &[], V2::ZERO).is_err());
     }
 
@@ -614,9 +619,9 @@ mod tests {
         let mut s = lines(&[(0.0, 0.0, 10.0, 0.0), (0.0, 20.0, 10.0, 20.0), (0.0, 40.0, 30.0, 40.0)]);
         s.constraints = vec![Constraint::Length(0, 10.0), Constraint::Horizontal(1), Constraint::Length(2, 30.0)];
         s.labels = vec![Some(v2(1.0, 1.0)), None, Some(v2(3.0, 3.0))];
-        let (k, l) = (s.constraints.clone(), s.labels.clone());
+        s.info_mut(2).name = "gap".into();
         s.remove_curve(0);
-        s.carry_labels(&k, &l);
+        assert_eq!(s.info(1).name, "gap");
         assert_eq!(s.labels, vec![None, Some(v2(3.0, 3.0))]);
     }
 }

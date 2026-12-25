@@ -149,12 +149,7 @@ pub struct Dialogs {
     pub corner_open: bool,
     pub corner_r: f64,
     pub simplify_tol: f64,
-    pub kerf_open: bool,
-    pub kerf_square: f64,
-    pub kerf_hole: f64,
-    pub kerf_meas_square: f64,
-    pub kerf_meas_hole: f64,
-    pub kerf_used: f64,
+    pub tune: crate::tuning_ui::TuneState,
     /// What the shown program was posted from: (toolpath generation, machine, post).
     pub gcode_key: Option<GcodeKey>,
     /// Sheets with a program, and which of them is shown.
@@ -230,12 +225,7 @@ impl Default for Dialogs {
             corner_open: false,
             corner_r: 0.125 * 25.4,
             simplify_tol: 0.005 * 25.4,
-            kerf_open: false,
-            kerf_square: 25.4,
-            kerf_hole: 12.7,
-            kerf_meas_square: 25.4,
-            kerf_meas_hole: 12.7,
-            kerf_used: 0.0,
+            tune: Default::default(),
             gcode_key: None,
             gcode_sheets: vec![],
             gcode_sheet: 0,
@@ -292,7 +282,7 @@ pub fn show(app: &mut App, ctx: &egui::Context) {
     plate_window(app, ctx);
     pattern_window(app, ctx);
     script_window(app, ctx);
-    kerf_window(app, ctx);
+    crate::tuning_ui::window(app, ctx);
     app.makers_windows(ctx);
 }
 
@@ -601,95 +591,6 @@ fn plate_window(app: &mut App, ctx: &egui::Context) {
             app.sel.extend(ids);
             app.status("Backing plate added".into());
         }
-    }
-}
-
-fn kerf_window(app: &mut App, ctx: &egui::Context) {
-    let mut open = app.dialogs.kerf_open;
-    let u = app.doc.units;
-    let mut place = false;
-    let mut apply: Option<f64> = None;
-    // The operation that cuts the parts out (not an etch).
-    let target = app.doc.operations.iter().position(|o| o.enabled && o.side != sheetforge_core::cam::CutSide::OnLine).or(if app.doc.operations.is_empty() { None } else { Some(0) });
-    let target_name = target.map(|i| app.doc.operations[i].name.clone()).unwrap_or_default();
-    egui::Window::new("Kerf wizard").open(&mut open).default_width(340.0).show(ctx, |ui| {
-        let d = &mut app.dialogs;
-        let cur_kerf = target.map(|i| app.doc.operations[i].tool.kerf).unwrap_or(1.5);
-        if d.kerf_used == 0.0 {
-            d.kerf_used = cur_kerf;
-        }
-        ui.label(RichText::new("1. Place the test coupon and cut it with your normal settings.").strong());
-        egui::Grid::new("kw1").num_columns(2).show(ui, |ui| {
-            ui.label("Square");
-            len_edit(ui, "", &mut d.kerf_square, u);
-            ui.end_row();
-            ui.label("Hole");
-            len_edit(ui, "", &mut d.kerf_hole, u);
-            ui.end_row();
-        });
-        if ui.button("Place test coupon").clicked() {
-            place = true;
-        }
-        ui.add_space(6.0);
-        ui.label(RichText::new("2. Measure the cut part with calipers.").strong());
-        egui::Grid::new("kw2").num_columns(2).show(ui, |ui| {
-            ui.label("Kerf used for the cut");
-            len_edit(ui, "", &mut d.kerf_used, u);
-            ui.end_row();
-            ui.label("Measured square");
-            len_edit(ui, "", &mut d.kerf_meas_square, u);
-            ui.end_row();
-            ui.label("Measured hole");
-            len_edit(ui, "", &mut d.kerf_meas_hole, u);
-            ui.end_row();
-        });
-        // Outer grows by (used - actual); hole shrinks by (used - actual).
-        let from_outer = d.kerf_used - (d.kerf_meas_square - d.kerf_square);
-        let from_hole = d.kerf_used - (d.kerf_hole - d.kerf_meas_hole);
-        let k = ((from_outer + from_hole) / 2.0).max(0.0);
-        ui.add_space(6.0);
-        ui.label(RichText::new(format!("3. Real kerf ≈ {} {}", u.fmt(k), u.suffix())).strong().color(theme::ACCENT));
-        ui.label(RichText::new(format!("(outside says {}, hole says {})", u.fmt(from_outer), u.fmt(from_hole))).small().color(theme::TEXT_DIM));
-        // Readings way off the test part are a units mix-up or a typo, not a kerf.
-        let off = |meas: f64, want: f64| want > 0.0 && ((meas - want) / want).abs() > 0.2;
-        let silly = off(d.kerf_meas_square, d.kerf_square) || off(d.kerf_meas_hole, d.kerf_hole) || !(0.25..=5.0).contains(&k);
-        if silly {
-            ui.label(RichText::new(format!("Those readings are far off the {} {} test part (or give an impossible kerf). Measured in the other units ({})?", u.fmt(d.kerf_square), u.suffix(), if u == Units::Inch { "mm" } else { "inches" })).small().color(theme::ERR));
-        } else if (from_outer - from_hole).abs() > 0.01 * 25.4 {
-            ui.label(RichText::new("The two disagree a lot: check for bevel/taper (cut height, speed) before trusting this number.").small().color(theme::WARN));
-        }
-        if target.is_some() && ui.add_enabled(!silly, egui::Button::new(format!("Use this kerf for \"{target_name}\""))).clicked() {
-            apply = Some(k);
-        }
-    });
-    app.dialogs.kerf_open = open;
-    if place {
-        let mut p = Params(vec![]);
-        p.set("square", app.dialogs.kerf_square);
-        p.set("hole diameter", app.dialogs.kerf_hole);
-        p.set("count", 1.0);
-        let cs = generators::generate("Kerf test", &p, v2(0.5 * 25.4, 0.5 * 25.4));
-        app.checkpoint();
-        let layer = app.active_layer();
-        let g = app.doc.add_group("Kerf test");
-        let mut ids = vec![];
-        for c in cs {
-            let id = app.doc.add_entity(layer, vec![c], None);
-            app.doc.entity_mut(id).unwrap().group = Some(g);
-            ids.push(id);
-        }
-        app.sel = ids;
-        app.dialogs.kerf_meas_square = app.dialogs.kerf_square;
-        app.dialogs.kerf_meas_hole = app.dialogs.kerf_hole;
-    }
-    if let Some(k) = apply
-        && let Some(i) = target
-    {
-        app.checkpoint();
-        let op = &mut app.doc.operations[i];
-        op.tool.kerf = k;
-        app.dialogs.kerf_used = k;
-        app.status_msg = (format!("Kerf set to {} {}", u.fmt(k), u.suffix()), app.time);
     }
 }
 
@@ -1637,12 +1538,15 @@ fn machine_window(app: &mut App, ctx: &egui::Context) {
                 ui.end_row();
             });
             let note = if detailed && t.detailed {
-                "For watching the program run, not for measuring your machine. The table and the cutting area above pick the PRO, PRO MAX or XR."
+                "For watching the program run, not for measuring your machine. The post-processor, the table and the cutting area pick which model is shown."
             } else {
                 "Shapes are approximate, for watching the program run. Sizes come from the cutting area above."
             };
             ui.label(RichText::new(note).small().color(theme::TEXT_DIM));
         });
+        if !m.notes.is_empty() {
+            ui.label(&m.notes);
+        }
         let name = m.name.clone();
         let used = app.doc.machine == name;
         ui.horizontal(|ui| {

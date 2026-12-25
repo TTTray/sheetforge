@@ -1,6 +1,7 @@
 //! Importers: DXF, SVG, raster images (traced), and G-code (for preview).
 
 use crate::curves::{fit_arcs, flatten_cubic, flatten_quad};
+use crate::gcode;
 use crate::geom::{Contour, V2, Vertex, Xform, v2};
 use std::collections::HashMap;
 
@@ -787,7 +788,9 @@ pub struct GcodePreview {
 
 pub fn parse_gcode(text: &str) -> GcodePreview {
     let mut out = GcodePreview::default();
-    let mut scale = 1.0;
+    // The Accumove takes a program for inches until it says otherwise; it fires with a bare M64.
+    let accumove = text.lines().any(|l| l.contains("M64") && gcode::fires(&gcode::words(l)));
+    let mut scale = if accumove { 25.4 } else { 1.0 };
     let mut abs = true;
     let mut mode = 0; // 0,1,2,3
     let mut pos = V2::ZERO;
@@ -807,40 +810,15 @@ pub fn parse_gcode(text: &str) -> GcodePreview {
         if n % 1024 == 0 && out.paths.iter().map(|p| p.1.len()).sum::<usize>() + cur.len() > BUDGET {
             break;
         }
-        // Strip comments.
-        let mut line = String::new();
-        let mut depth = 0;
-        for ch in raw.chars() {
-            match ch {
-                '(' => depth += 1,
-                ')' => depth -= 1,
-                ';' if depth == 0 => break,
-                _ if depth == 0 => line.push(ch.to_ascii_uppercase()),
-                _ => {}
-            }
-        }
-        let mut words: Vec<(char, f64)> = vec![];
-        let chars: Vec<char> = line.chars().filter(|c| !c.is_whitespace()).collect();
-        let mut i = 0;
-        while i < chars.len() {
-            let l = chars[i];
-            if l.is_ascii_alphabetic() {
-                let mut j = i + 1;
-                while j < chars.len() && (chars[j].is_ascii_digit() || chars[j] == '.' || chars[j] == '-' || chars[j] == '+') {
-                    j += 1;
-                }
-                let s: String = chars[i + 1..j].iter().collect();
-                if let Ok(v) = s.parse::<f64>() {
-                    words.push((l, v));
-                }
-                i = j;
-            } else {
-                i += 1;
-            }
+        let words = gcode::words(raw);
+        scale = gcode::units(&words).unwrap_or(scale);
+        if gcode::fires(&words) {
+            out.pierces.push(pos);
         }
         let mut target = pos;
         let mut has_xy = false;
         let (mut ii, mut jj) = (0.0, 0.0);
+        let (mut cx, mut cy) = (None, None);
         for &(l, v) in &words {
             match l {
                 'G' => {
@@ -850,14 +828,11 @@ pub fn parse_gcode(text: &str) -> GcodePreview {
                         10 => mode = 1,
                         20 => mode = 2,
                         30 => mode = 3,
-                        200 => scale = 25.4,
-                        210 => scale = 1.0,
                         900 => abs = true,
                         910 => abs = false,
                         _ => {}
                     }
                 }
-                'M' if v as i32 == 3 => out.pierces.push(pos),
                 'X' => {
                     target.x = if abs { v * scale } else { target.x + v * scale };
                     has_xy = true;
@@ -868,6 +843,8 @@ pub fn parse_gcode(text: &str) -> GcodePreview {
                 }
                 'I' => ii = v * scale,
                 'J' => jj = v * scale,
+                'x' => cx = Some(v * scale),
+                'y' => cy = Some(v * scale),
                 _ => {}
             }
         }
@@ -881,7 +858,7 @@ pub fn parse_gcode(text: &str) -> GcodePreview {
         }
         match mode {
             2 | 3 => {
-                let c = pos + v2(ii, jj);
+                let c = v2(cx.unwrap_or(pos.x + ii), cy.unwrap_or(pos.y + jj));
                 let seg = crate::cam::Move::Arc { to: target, c, ccw: mode == 3 }.seg(pos);
                 // Coarser on big arcs so one line can't make thousands of points.
                 seg.flatten_into(0.05_f64.max(seg.length() / 512.0), &mut cur);
@@ -986,6 +963,12 @@ mod tests {
 
     #[test]
     fn gcode_parse_basic() {
+        // Without its G70 a Torchmate program is still in inches.
+        let g = "'Made by hand\nG90\nG00X1.058Y1.433\nM64\nG01X0.848Y1.377F100.\nG03X0.793Y1.168CX0.881Y1.256\nM65\nM02\n";
+        let p = parse_gcode(g);
+        assert_eq!(p.pierces, [v2(1.058, 1.433) * 25.4]);
+        let cut = p.paths.iter().find(|p| !p.0).unwrap();
+        assert!(cut.1.len() > 5 && cut.1.iter().skip(1).all(|q| (q.dist(v2(0.881, 1.256) * 25.4) - 0.1249 * 25.4).abs() < 0.05), "{:?}", cut.1);
         let g = "G20\nG0 X1 Y1\nM3\nG1 X2 Y1 F100\nG2 X2 Y1 I0.5 J0\n";
         let p = parse_gcode(g);
         assert_eq!(p.pierces.len(), 1);

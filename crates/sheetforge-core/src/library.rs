@@ -101,6 +101,8 @@ pub enum TorchModel {
     HyperthermLock,
     /// PrimeWeld CUT60-type straight machine torch.
     PrimeWeldMachine,
+    /// The machine torch on Lincoln's Torchmate tables (LC100M / LC125M).
+    LincolnMachine,
     /// A hand torch clamped in a holder.
     HandTorch,
     Custom,
@@ -109,12 +111,13 @@ pub enum TorchModel {
 }
 
 impl TorchModel {
-    pub const ALL: [TorchModel; 6] = [TorchModel::HyperthermMachine, TorchModel::HyperthermLock, TorchModel::PrimeWeldMachine, TorchModel::HandTorch, TorchModel::Custom, TorchModel::NoTorch];
+    pub const ALL: [TorchModel; 7] = [TorchModel::HyperthermMachine, TorchModel::HyperthermLock, TorchModel::PrimeWeldMachine, TorchModel::LincolnMachine, TorchModel::HandTorch, TorchModel::Custom, TorchModel::NoTorch];
     pub fn label(self) -> &'static str {
         match self {
             TorchModel::HyperthermMachine => "Hypertherm Duramax-type machine torch",
             TorchModel::HyperthermLock => "Hypertherm Duramax Lock-type machine torch",
             TorchModel::PrimeWeldMachine => "PrimeWeld CUT60-type machine torch",
+            TorchModel::LincolnMachine => "Lincoln Torchmate machine torch",
             TorchModel::HandTorch => "Hand torch in a holder",
             TorchModel::Custom => "Custom",
             TorchModel::NoTorch => "No torch",
@@ -127,6 +130,7 @@ impl TorchModel {
             TorchModel::HyperthermMachine => Some((380.0, 35.0, 30.0)),
             TorchModel::HyperthermLock => Some((300.0, 44.5, 32.0)),
             TorchModel::PrimeWeldMachine => Some((330.0, 32.0, 28.0)),
+            TorchModel::LincolnMachine => Some((265.0, 35.0, 43.0)),
             TorchModel::HandTorch => Some((230.0, 40.0, 35.0)),
             TorchModel::Custom | TorchModel::NoTorch => None,
         }
@@ -148,7 +152,7 @@ pub struct TwinConfig {
     /// Slat spacing, mm (0 = no slats drawn).
     pub slat_pitch: f64,
     pub water_tray: bool,
-    /// Draw the detailed CrossFire model when the table is one there is a model of.
+    /// Draw the detailed model when the table is one there is a model of.
     #[serde(default = "yes")]
     pub detailed: bool,
     /// Extras on the detailed model.
@@ -161,6 +165,9 @@ pub struct TwinConfig {
     /// The XR's cover around the torch.
     #[serde(default = "yes")]
     pub torch_guard: bool,
+    /// The Torchmate's plasma cutter and its leads.
+    #[serde(default = "yes")]
+    pub plasma_cutter: bool,
 }
 
 fn yes() -> bool {
@@ -186,6 +193,7 @@ impl Default for TwinConfig {
             laptop_stand: false,
             touchscreen: true,
             torch_guard: true,
+            plasma_cutter: true,
         }
     }
 }
@@ -196,6 +204,8 @@ pub enum TableModel {
     CrossFirePro,
     CrossFireProMax,
     CrossFireXr,
+    Torchmate4400,
+    Torchmate4800,
 }
 
 impl TableModel {
@@ -204,21 +214,39 @@ impl TableModel {
             TableModel::CrossFirePro => "CrossFire PRO",
             TableModel::CrossFireProMax => "CrossFire PRO MAX",
             TableModel::CrossFireXr => "CrossFire XR",
+            TableModel::Torchmate4400 => "Torchmate 4400",
+            TableModel::Torchmate4800 => "Torchmate 4800",
         }
+    }
+    pub fn is_torchmate(self) -> bool {
+        matches!(self, TableModel::Torchmate4400 | TableModel::Torchmate4800)
+    }
+    /// The machine torch it is drawn with. (Others are plain shapes in its clamps.)
+    pub fn torch(self) -> TorchModel {
+        if self.is_torchmate() { TorchModel::LincolnMachine } else { TorchModel::HyperthermMachine }
     }
 }
 
 impl Machine {
     /// The detailed model this table can be drawn with: an open frame, 4 ft wide, and as deep as
     /// a PRO (33 in of travel) or a PRO MAX (48 in); or a full-size 4 × 8 ft table run by
-    /// FireControl, which only runs Langmuir's: an XR. (Other makes of 4 × 8 look different.)
+    /// FireControl, which only runs Langmuir's: an XR. A full-size 4 × 4 or 4 × 8 table with
+    /// Lincoln's controller is a Torchmate. (Other makes look different.)
     pub fn table_model(&self) -> Option<TableModel> {
         let (w, h) = (self.bed_w / IN, self.bed_h / IN);
         if !(44.0..=50.0).contains(&w) {
             None
         } else if self.twin.frame == FrameStyle::FullTable {
-            let xr = self.post.contains("FireControl") || self.name.contains("XR");
-            (xr && (90.0..=98.0).contains(&h)).then_some(TableModel::CrossFireXr)
+            let is = |post: &str, name: &str| self.post.contains(post) || self.name.contains(name);
+            if is("Torchmate", "Torchmate") {
+                if (44.0..=52.0).contains(&h) {
+                    Some(TableModel::Torchmate4400)
+                } else {
+                    (90.0..=100.0).contains(&h).then_some(TableModel::Torchmate4800)
+                }
+            } else {
+                (is("FireControl", "XR") && (90.0..=98.0).contains(&h)).then_some(TableModel::CrossFireXr)
+            }
         } else if self.twin.frame != FrameStyle::OpenFrame {
             None
         } else if (24.0..=36.0).contains(&h) {
@@ -266,13 +294,30 @@ impl Machine {
             twin: TwinConfig::default(),
         }
     }
+
+    /// Lincoln's Torchmates, `h` mm deep. The Accumove controller does the touch-off, heights and
+    /// arc voltage by itself, so the heights and probing here are only for the simulation.
+    fn torchmate(name: &str, h: f64) -> Machine {
+        let mut m = Machine {
+            bed_w: 1250.0,
+            bed_h: h,
+            post: "Lincoln Torchmate (Accumove)".into(),
+            notes: "Pierce height, cut height, pierce delay and arc voltage come from the Torchmate's own screen. When it asks \"Is Kerf Compensated?\", answer Yes. Check that it shows the feed rate in inches (or mm) per minute: the controller can also be set to read it as a percentage. Not tried on a real machine yet: do a dry run, then test on scrap.".into(),
+            ..Machine::langmuir(name, 0.0, 0.0, 500.0, true)
+        };
+        m.twin = TwinConfig { frame: FrameStyle::FullTable, frame_color: [44, 46, 49], gantry_color: [190, 20, 40], holder: TorchHolder::Breakaway, ..Default::default() };
+        m.twin.set_torch(TorchModel::LincolnMachine);
+        m
+    }
 }
 
 impl Machine {
-    /// The sheet a new drawing starts with: the cutting area, in whole inches on an inch table
-    /// (nobody buys a 48.25 × 33.3 in sheet).
+    /// The sheet a new drawing starts with: the size sheets are sold in when the cutting area is
+    /// just over that, or else the cutting area in whole inches on an inch table (nobody buys a
+    /// 48.25 × 33.3 in sheet).
     pub fn start_sheet(&self) -> (f64, f64) {
-        let f = |v: f64| if self.units == Units::Inch && v >= IN { (v / IN + 1e-6).floor() * IN } else { v };
+        let sold = |v: f64| [48.0, 60.0, 96.0, 120.0].into_iter().find(|s| (0.0..3.0).contains(&(v - s)));
+        let f = |v: f64| if self.units == Units::Inch && v >= IN { sold(v / IN + 1e-6).unwrap_or((v / IN + 1e-6).floor()) * IN } else { v };
         (f(self.bed_w), f(self.bed_h))
     }
     /// Seconds a touch-off takes, for time estimates (none without a powered Z).
@@ -338,6 +383,10 @@ pub struct Library {
     pub tools: Vec<Tool>,
     pub parts: Vec<LibraryPart>,
     pub remnants: Vec<Remnant>,
+    /// Names of the built-in machines this library has had. A new version's new ones are added
+    /// once; the ones the user deleted don't come back.
+    #[serde(default)]
+    pub offered: Vec<String>,
     /// What couldn't be read while loading, for the user to see.
     #[serde(skip)]
     pub problems: Vec<String>,
@@ -346,7 +395,7 @@ pub struct Library {
 impl Library {
     /// Only what comes with SheetForge.
     pub fn builtin() -> Library {
-        Library { machines: builtin_machines(), posts: crate::post::builtin_posts(), tools: builtin_tools(), ..Default::default() }
+        Library { machines: builtin_machines(), posts: crate::post::builtin_posts(), tools: builtin_tools(), offered: builtin_names(), ..Default::default() }
     }
 
     pub fn load(dir: &Path) -> Library {
@@ -365,14 +414,34 @@ impl Library {
         if machines.is_empty() {
             machines = builtin_machines();
         }
-        correct_machines(&mut machines);
+        let offered = std::fs::read_to_string(offered_path(dir)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
         let mut tools = read_list(&dir.join("tools.json"), builtin_tools, &mut problems);
         if tools.is_empty() {
             tools = builtin_tools();
         }
         tools.iter_mut().for_each(Tool::fill_from_name);
         let remnants = read_list(&remnants_path(dir), Vec::new, &mut problems);
-        Library { dir: Some(dir.to_path_buf()), machines, posts, tools, parts: load_parts(dir), remnants, problems }
+        let mut lib = Library { dir: Some(dir.to_path_buf()), machines, posts, tools, parts: load_parts(dir), remnants, offered, problems };
+        lib.catch_up();
+        lib
+    }
+
+    /// Bring a library saved by an earlier version up to date: corrected and new built-in
+    /// machines, and new built-in posts.
+    pub fn catch_up(&mut self) {
+        correct_machines(&mut self.machines);
+        for m in builtin_machines() {
+            let had = if self.offered.is_empty() { !m.name.contains("Torchmate") } else { self.offered.contains(&m.name) };
+            if !had && !self.machines.iter().any(|x| x.name == m.name) {
+                self.machines.push(m);
+            }
+        }
+        self.offered = builtin_names();
+        for p in crate::post::builtin_posts() {
+            if !self.posts.iter().any(|q| q.name == p.name) {
+                self.posts.push(p);
+            }
+        }
     }
 
     /// The machine this drawing is set up for. Never some other one: a program for the wrong
@@ -392,7 +461,10 @@ impl Library {
     }
 
     pub fn save_machines(&self) -> Result<(), String> {
-        self.dir.as_ref().map_or(Ok(()), |d| write_json(&d.join("machines.json"), &self.machines))
+        self.dir.as_ref().map_or(Ok(()), |d| {
+            write_json(&d.join("machines.json"), &self.machines)?;
+            write_json(&offered_path(d), &self.offered)
+        })
     }
 
     pub fn save_tools(&self) -> Result<(), String> {
@@ -484,6 +556,14 @@ impl Library {
     }
 }
 
+fn offered_path(dir: &Path) -> PathBuf {
+    dir.join("known-machines.json")
+}
+
+fn builtin_names() -> Vec<String> {
+    builtin_machines().into_iter().map(|m| m.name).collect()
+}
+
 fn post_files(dir: &Path) -> Vec<(PathBuf, String)> {
     let mut v: Vec<PathBuf> = std::fs::read_dir(dir.join("posts")).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "toml")).collect();
     v.sort();
@@ -497,6 +577,8 @@ fn post_file(dir: &Path, name: &str) -> Option<PathBuf> {
 const PRO: &str = "Langmuir CrossFire PRO 4x3 (THC)";
 const PRO_MAX: &str = "Langmuir CrossFire PRO MAX 4x4 (THC)";
 const XR: &str = "Langmuir CrossFire XR (THC)";
+const TORCHMATE_4400: &str = "Lincoln Torchmate 4400 (4x4)";
+const TORCHMATE_4800: &str = "Lincoln Torchmate 4800 (4x8)";
 const CROSSFIRE_Z: &str = "Langmuir CrossFire + Z/THC";
 const CROSSFIRE: &str = "Langmuir CrossFire (no Z)";
 const CROSSFIRE_XL: &str = "Langmuir CrossFire XL (no Z)";
@@ -551,6 +633,8 @@ pub fn builtin_machines() -> Vec<Machine> {
         basic.notes = "No powered Z: tools should have IHS off (pierce/cut height 0).".into();
         v.push(basic);
     }
+    // Lincoln's largest cutting range: 1250 × 1250 and 1250 × 2500 mm.
+    v.extend([Machine::torchmate(TORCHMATE_4400, 1250.0), Machine::torchmate(TORCHMATE_4800, 2500.0)]);
     v.push(Machine {
         name: "LinuxCNC QtPlasmaC table".into(),
         bed_w: 1220.0,
@@ -939,8 +1023,42 @@ mod machine_tests {
         assert_eq!(all[0].name, PRO, "the default table");
         let (w, h) = all[0].start_sheet();
         assert!((w / IN - 48.0).abs() < 1e-9 && (h / IN - 33.0).abs() < 1e-9);
+        // Lincoln's spec sheet: 1250 mm wide, 1250 and 2500 mm deep, 500 in/min.
+        for (name, h, sheet) in [(TORCHMATE_4400, 1250.0, 48.0), (TORCHMATE_4800, 2500.0, 96.0)] {
+            let m = all.iter().find(|m| m.name == name).unwrap();
+            assert_eq!((m.bed_w, m.bed_h, m.rapid / IN), (1250.0, h, 500.0), "{name}");
+            let (w, h) = m.start_sheet();
+            assert!((w / IN - 48.0).abs() < 1e-9 && (h / IN - sheet).abs() < 1e-9, "{name}: {w} × {h}");
+        }
         let mm = all.iter().find(|m| m.units == Units::Mm).unwrap();
         assert_eq!(mm.start_sheet(), (mm.bed_w, mm.bed_h));
+    }
+
+    #[test]
+    fn new_machines_reach_a_saved_library_once() {
+        let dir = std::env::temp_dir().join(format!("sf-machines-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let torchmates = |l: &Library| l.machines.iter().filter(|m| m.name.contains("Torchmate")).count();
+        // As the version before the Torchmates saved it, with one machine deleted.
+        let mut old = builtin_machines();
+        old.retain(|m| !m.name.contains("Torchmate") && m.name != CROSSFIRE_XL);
+        write_json(&dir.join("machines.json"), &old).unwrap();
+        let mut lib = Library::load(&dir);
+        assert_eq!((torchmates(&lib), lib.machines.len()), (2, old.len() + 2), "both, and the deleted one stays away");
+        assert_eq!(lib.machines[..old.len()], old);
+        // Delete one: it doesn't come back.
+        lib.machines.retain(|m| m.name != TORCHMATE_4800);
+        lib.save_machines().unwrap();
+        assert_eq!(torchmates(&Library::load(&dir)), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+        // The browser keeps the whole library in one piece; an old one has no list, and no post.
+        let mut web = Library { machines: old, offered: vec![], ..Library::builtin() };
+        web.posts.retain(|p| !p.name.contains("Torchmate"));
+        web.catch_up();
+        assert_eq!(torchmates(&web), 2);
+        for m in web.machines.iter() {
+            web.post_of(m).unwrap();
+        }
     }
 
     #[test]

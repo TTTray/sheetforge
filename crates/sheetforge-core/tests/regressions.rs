@@ -251,3 +251,20 @@ fn every_documented_parameter_is_in_the_schema() {
         assert!(schema["properties"].get(k).is_some(), "set_operation's schema doesn't mention {k}");
     }
 }
+
+#[test]
+fn test_cuts_are_their_own_job_and_leave_the_drawing_alone() {
+    let mut r = Rig::new();
+    let before = r.doc.clone();
+    let v = r.run("test_cuts", json!({"test": "speed", "from": 100, "to": 140, "lines": 5}));
+    assert_eq!(v["lines"], json!(["100 ipm", "110 ipm", "120 ipm", "130 ipm", "140 ipm"]));
+    assert_eq!(v["stops_before_each_line"], json!(false));
+    // Two values that are the same, and a test there isn't.
+    assert!(r.try_run("test_cuts", json!({"test": "speed", "from": 100, "to": 100})).is_err());
+    assert!(r.try_run("test_cuts", json!({"test": "amps"})).is_err());
+    r.run("set_machine", json!({"name": "Torchmate 4400"}));
+    let v = r.run("test_cuts", json!({"test": "pierce_delay"}));
+    assert_eq!(v["stops_before_each_line"], json!(true));
+    r.doc.machine = before.machine.clone();
+    assert_eq!(r.doc, before);
+}
