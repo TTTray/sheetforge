@@ -120,7 +120,7 @@ impl App {
         }
     }
 
-    /// Start drawing one way or another; that way is the one the button and key use from then on.
+    /// Start drawing one way or another; that way is the one the button uses from then on.
     pub fn draw_way(&mut self, t: Tool, i: usize) {
         let o = &mut self.tool_opts;
         match t {
@@ -175,7 +175,7 @@ impl App {
         let head = sc::group(ui, "Create", true, |ui| {
             for (t, _, name, key, tip) in &FAMILIES[..5] {
                 let (ways, now) = self.ways(*t);
-                let tip = if key.is_empty() { tip.to_string() } else { format!("{} ({key})\n{tip}", ways[now].1) };
+                let tip = if key.is_empty() || now > 0 { format!("{}\n{tip}", ways[now].1) } else { format!("{} ({key})\n{tip}", ways[now].1) };
                 let tint = if *t == Tool::XLine { Tint::Orange } else { Tint::Green };
                 let (main, more) = sc::family(ui, ways[now].0, tint, name, self.drawing(*t), &tip);
                 if main.clicked() && !more.clicked() {
@@ -794,14 +794,29 @@ impl App {
     /// The pattern the open window describes.
     pub fn form_pattern(&self) -> Result<Pattern, String> {
         let f = self.node.form.as_ref().ok_or("")?;
-        let n = |i: usize| self.doc.work_out(&f.f[i], true).and_then(|v| if (1.0..=500.0).contains(&v) { Ok(v.round() as usize) } else { Err("the number of copies has to be 1 to 500".into()) });
+        let n = |i: usize| self.doc.work_out(&f.f[i], true).and_then(|v| if (1.0..=500.0).contains(&v) { Ok(v.round() as usize) } else { Err("The number of copies has to be 1 to 500".into()) });
         let d = |i: usize| self.doc.work_out(&f.f[i], false);
         let id = f.edit.unwrap_or(0);
-        Ok(if f.kind == FormKind::Circular {
+        let p = if f.kind == FormKind::Circular {
             Pattern { id, turn: true, n: [n(0)?, 1], step: [V2::ZERO; 2], total: self.doc.work_out(&f.f[1], true)? }
         } else {
             Pattern { id, turn: false, n: [n(0)?, n(2)?], step: [v2(d(1)?, 0.0), v2(0.0, d(3)?)], total: 0.0 }
-        })
+        };
+        // Said here, in the window, before OK is pressed.
+        match p.n[0] * p.n[1] {
+            0 | 1 => Err("It takes at least 2 to make a pattern".into()),
+            n if n > 500 => Err(format!("That's {n} copies: too many for one sketch (500 at most)")),
+            _ => Ok(p),
+        }
+    }
+
+    /// The point the open window turns or scales about. None: the middle of what's picked.
+    pub fn form_about(&self) -> Option<usize> {
+        let f = self.node.form.as_ref()?;
+        let s = self.open_sketch()?;
+        // A part drawn from the sketch's zero grows from there and stays on it.
+        let zero = || s.origin.filter(|o| f.kind == FormKind::Scale && self.picked_geometry().1.iter().any(|&c| s.curves[c].points().contains(o)));
+        f.centre.or_else(zero).filter(|&c| c < s.points.len())
     }
 
     /// The move or scale the open window describes.
@@ -814,12 +829,12 @@ impl App {
             b.add(s.points[p].p);
             b
         });
-        let mid = f.centre.and_then(|c| s.points.get(c)).map_or(if bb.is_empty() { V2::ZERO } else { bb.center() }, |p| p.p);
+        let mid = self.form_about().map_or(if bb.is_empty() { V2::ZERO } else { bb.center() }, |c| s.points[c].p);
         Ok(match f.kind {
             FormKind::Scale => {
                 let k = self.doc.work_out(&f.f[0], true)?;
                 if !(1e-3..=1e3).contains(&k) {
-                    return Err("the scale has to be more than zero".into());
+                    return Err("The scale has to be more than zero".into());
                 }
                 Xform::about(mid, Xform::scale(k, k))
             }
@@ -855,7 +870,7 @@ impl App {
                 if pick(ui, "Objects", if n == 0 { "Select".into() } else { format!("{n} selected") }, !f.at_centre) {
                     f.at_centre = false;
                 }
-                if f.kind != FormKind::Rows && pick(ui, if f.kind == FormKind::Circular { "Center Point" } else { "About" }, match f.centre { Some(_) => "1 selected".into(), None if f.kind == FormKind::Circular => "Select".into(), None => "Middle".into() }, f.at_centre) {
+                if f.kind != FormKind::Rows && pick(ui, if f.kind == FormKind::Circular { "Center Point" } else { "About" }, match f.centre { Some(_) => "1 selected".into(), None if f.kind == FormKind::Circular => "Select".into(), None if self.form_about().is_some() => "Sketch zero".into(), None => "Middle".into() }, f.at_centre) {
                     f.at_centre = true;
                 }
             }

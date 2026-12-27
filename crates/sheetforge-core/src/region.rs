@@ -8,7 +8,7 @@
 //!   all, with true arcs in the result.
 //! * [`BoxIndex`]: "what's near here?" without looking at every shape in the drawing.
 
-use crate::geom::{BBox, BoolOp, Contour, Seg, V2, Vertex, point_in_poly, v2};
+use crate::geom::{BBox, BoolOp, Contour, Seg, V2, Vertex, point_in_poly, seg_intersections, v2};
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
 
@@ -110,12 +110,82 @@ impl Nesting {
     }
 }
 
+/// How far a hole may stick out of the outline around it and still be its hole: drawings are
+/// often a hair off, and a torch can't tell.
+const POKE: f64 = 0.1;
+
+/// The pieces of one outline, sorted for finding which are near something.
+struct Edges {
+    segs: Vec<Seg>,
+    ix: BoxIndex,
+}
+
+impl Edges {
+    fn new(c: &Contour) -> Edges {
+        let segs: Vec<Seg> = c.segs().collect();
+        Edges { ix: BoxIndex::new(segs.iter().map(|s| s.bbox()).collect()), segs }
+    }
+    /// Does `c` cross to the outside of this outline (`poly` is the same one, flattened)?
+    fn pokes_out(&self, c: &Contour, poly: &[V2]) -> bool {
+        c.segs().any(|s| {
+            // Pieces nowhere near the outline can't cross it.
+            let near = self.ix.touching(&s.bbox());
+            let mut ts: Vec<f64> = near.iter().flat_map(|&i| seg_intersections(&s, &self.segs[i])).map(|t| t.0).collect();
+            if ts.is_empty() {
+                return false;
+            }
+            ts.extend([0.0, 1.0]);
+            ts.sort_by(f64::total_cmp);
+            // Between two crossings it's all in or all out, and furthest off about halfway.
+            ts.windows(2).any(|w| {
+                let q = s.at((w[0] + w[1]) * 0.5);
+                !point_in_poly(poly, q) && self.segs.iter().all(|e| e.closest(q).1 > POKE)
+            })
+        })
+    }
+    fn crosses(&self, c: &Contour) -> bool {
+        c.segs().any(|s| self.ix.any(&s.bbox(), |i| !seg_intersections(&s, &self.segs[i]).is_empty()))
+    }
+}
+
+/// The same outlines with those that cross each other made into one, as they'd come off the
+/// table. Everything else is left as it is.
+pub fn merge_crossing(cs: &[Contour]) -> Vec<Contour> {
+    let boxes: Vec<BBox> = cs.iter().map(|c| if solid(c) { c.bbox() } else { BBox::EMPTY }).collect();
+    let ix = BoxIndex::new(boxes.clone());
+    let edges: Vec<std::cell::OnceCell<Edges>> = cs.iter().map(|_| Default::default()).collect();
+    // Which bunch each outline belongs to: the lowest number in it.
+    let mut group: Vec<usize> = (0..cs.len()).collect();
+    fn top(g: &[usize], mut i: usize) -> usize {
+        while g[i] != i {
+            i = g[i];
+        }
+        i
+    }
+    for i in 0..cs.len() {
+        for j in ix.touching(&boxes[i]).into_iter().filter(|&j| j > i) {
+            let (a, b) = (top(&group, i), top(&group, j));
+            // The longer one is looked up, the shorter one walked along.
+            let (long, short) = if cs[i].verts.len() >= cs[j].verts.len() { (i, j) } else { (j, i) };
+            if a != b && edges[long].get_or_init(|| Edges::new(&cs[long])).crosses(&cs[short]) {
+                group[a.max(b)] = a.min(b);
+            }
+        }
+    }
+    let mut bunches: Vec<Vec<Contour>> = vec![vec![]; cs.len()];
+    for (i, c) in cs.iter().enumerate() {
+        bunches[top(&group, i)].push(c.clone());
+    }
+    bunches.into_iter().flat_map(|b| if b.len() > 1 { weld(&b) } else { b }).collect()
+}
+
 pub fn nesting<C: AsRef<Contour>>(cs: &[C]) -> Nesting {
     let n = cs.len();
     let boxes: Vec<BBox> = cs.iter().map(|c| if c.as_ref().closed { c.as_ref().bbox() } else { BBox::EMPTY }).collect();
     let areas: Vec<f64> = cs.iter().map(|c| c.as_ref().area().abs()).collect();
     // Flattened only for the loops something might be inside of.
     let polys: Vec<std::cell::OnceCell<Vec<V2>>> = (0..n).map(|_| Default::default()).collect();
+    let edges: Vec<std::cell::OnceCell<Edges>> = (0..n).map(|_| Default::default()).collect();
     let ix = BoxIndex::new(boxes.clone());
     let mut parent = vec![None; n];
     for i in 0..n {
@@ -133,7 +203,9 @@ pub fn nesting<C: AsRef<Contour>>(cs: &[C]) -> Nesting {
                 continue;
             }
             let poly = polys[j].get_or_init(|| cs[j].as_ref().flatten(0.05));
-            if probes.iter().filter(|p| point_in_poly(poly, **p)).count() >= 2 {
+            if probes.iter().filter(|p| point_in_poly(poly, **p)).count() >= 2
+                && !edges[j].get_or_init(|| Edges::new(cs[j].as_ref())).pokes_out(c, poly)
+            {
                 best = Some(j);
             }
         }
@@ -405,9 +477,14 @@ pub fn weld(cs: &[Contour]) -> Vec<Contour> {
             }
             p
         })
-        .collect();
+        .collect::<Vec<Path>>();
     let src = Source::new(cs.iter());
-    added(paths).iter().filter_map(|p| rebuild(p, &src)).collect()
+    // Outlines count up and holes count down, so where two holes overlap it's below zero: still
+    // a hole.
+    use i_overlay::core::fill_rule::FillRule;
+    use i_overlay::float::simplify::SimplifyShape;
+    let out: Vec<Path> = if paths.is_empty() { vec![] } else { paths.simplify_shape(FillRule::Positive).into_iter().flatten().collect() };
+    out.iter().filter_map(|p| rebuild(p, &src)).collect()
 }
 
 /// Turn a result polygon back into lines and arcs. None when it's a hairline left where two
@@ -636,6 +713,54 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Area covered by two circles together.
+    fn both(r0: f64, r1: f64, d: f64) -> f64 {
+        let a = ((d * d + r0 * r0 - r1 * r1) / (2.0 * d * r0)).acos();
+        let b = ((d * d + r1 * r1 - r0 * r0) / (2.0 * d * r1)).acos();
+        let lens = r0 * r0 * (a - (2.0 * a).sin() / 2.0) + r1 * r1 * (b - (2.0 * b).sin() / 2.0);
+        PI * (r0 * r0 + r1 * r1) - lens
+    }
+
+    #[test]
+    fn a_circle_poking_out_of_another_is_no_hole_in_it() {
+        // Its box is inside the big one's box, and so is most of its outline.
+        let big = Contour::circle(v2(0.0, 0.0), 76.2);
+        let want = both(76.2, 38.1, 34.925 * 2f64.sqrt());
+        for (x, y) in [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)] {
+            let small = Contour::circle(v2(34.925 * x, 34.925 * y), 38.1);
+            assert_eq!(nesting(&[big.clone(), small.clone()]).depth, [0, 0], "{x} {y}");
+            let w = weld(&[big.clone(), small]);
+            assert_eq!(w.len(), 1, "{x} {y}");
+            assert!((net_area(&w) - want).abs() < 1.0, "{x} {y}: {} {want}", net_area(&w));
+        }
+        // One that only touches the edge from inside, or sticks out by a hair, is still a hole.
+        for r in [38.1, 38.12] {
+            assert_eq!(nesting(&[big.clone(), Contour::circle(v2(26.94, 26.94), r)]).depth, [0, 1], "{r}");
+        }
+    }
+
+    #[test]
+    fn overlapping_holes_weld_into_one_hole() {
+        let cs = [sq(0.0, 0.0, 200.0, 100.0), Contour::circle(v2(80.0, 50.0), 20.0), Contour::circle(v2(105.0, 50.0), 20.0)];
+        let w = weld(&cs);
+        assert_eq!(w.len(), 2);
+        assert!((net_area(&w) - (20000.0 - both(20.0, 20.0, 25.0))).abs() < 1.0, "{}", net_area(&w));
+    }
+
+    #[test]
+    fn only_crossing_outlines_are_merged() {
+        // A ring of circles: one outline and the gap left in the middle.
+        let ring: Vec<Contour> = (0..6).map(|i| Contour::circle(V2::from_angle(i as f64 * TAU / 6.0) * 40.0, 22.0)).collect();
+        let m = merge_crossing(&ring);
+        assert_eq!(nesting(&m).depth.iter().fold([0, 0], |mut a, d| { a[*d] += 1; a }), [1, 1]);
+        // Holes in a plate stay just as they were drawn, the crossing pair becomes one hole.
+        let plate = [sq(0.0, 0.0, 200.0, 100.0), Contour::circle(v2(30.0, 50.0), 10.0), Contour::circle(v2(100.0, 50.0), 20.0), Contour::circle(v2(125.0, 50.0), 20.0)];
+        let m = merge_crossing(&plate);
+        assert_eq!(m.len(), 3);
+        assert!(m[..2] == plate[..2]);
+        assert_eq!(nesting(&m).depth, [0, 1, 1]);
     }
 
     #[test]

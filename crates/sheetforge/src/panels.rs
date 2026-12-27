@@ -521,12 +521,17 @@ fn document_props(app: &mut App, ui: &mut egui::Ui) {
     ui.horizontal(|ui| {
         for (name, w, h) in [("2×2'", 24.0, 24.0), ("4×4'", 48.0, 48.0), ("4×8'", 48.0, 96.0), ("Bed", 0.0, 0.0)] {
             if ui.small_button(name).clicked() {
+                let was = (app.doc.sheet.w, app.doc.sheet.h);
                 if w == 0.0 {
                     let m = app.machine();
                     (app.doc.sheet.w, app.doc.sheet.h) = m.start_sheet();
                 } else {
                     app.doc.sheet.w = w * 25.4;
                     app.doc.sheet.h = h * 25.4;
+                }
+                // Show the whole of the new size (not from under an open sketch).
+                if was != (app.doc.sheet.w, app.doc.sheet.h) && app.sketch_edit.is_none() {
+                    app.zoom_sheet();
                 }
             }
         }

@@ -97,7 +97,7 @@ Press **New Sketch**, or just pick a drawing tool. **From Shapes** turns the sel
 **Blue lines can still move, white ones are pinned.** The sketch card counts the *degrees of freedom left* and says *Fully constrained* when nothing is loose. The white dot is the sketch's own zero: start on it, or size things from it, and the sketch is pinned in place. You can finish and cut a sketch either way.
 
 ### Drawing (Create)
-- Every button remembers the way you last drew with it; its little arrow, the **Create** list and **Feature Options** in the sketch card have the others:
+- Every button remembers the way you last drew with it (its key always gives the first one in the list); its little arrow, the **Create** list and **Feature Options** in the sketch card have the others:
   - **Line** (L): end to end, or from its middle
   - **Rectangle** (R): 2-point, 3-point (any angle), centre, edge centre, rounded
   - **Circle** (C): centre, 2-point, 3-point, touching 2 or 3 lines
@@ -129,7 +129,7 @@ Click a constraint, then what it applies to (or pick the things first). The six 
 ### Changing it (Modify, Pattern)
 - **Drag** any point or line: the rest follows as the constraints allow. Drop an end on another to join them.
 - **Trim** (T), **Offset** (O), **Fillet**, **Chamfer**, **Extend** and **Break** show what will happen before you click. Trimming an ellipse or spline turns what's left into smooth arcs.
-- **Move/Copy** (M) and **Sketch Scale** work on what's picked, by typed amounts.
+- **Move/Copy** (M) and **Sketch Scale** work on what's picked, by typed amounts. A part drawn from the sketch's zero scales from there and stays on it; to scale about another point, click **About** and then the point. Moving a part off zero lets it go from zero but keeps its shape and sizes.
 - **Mirror**: pick what to copy, press Enter, then click the line to mirror across.
 - **Circular** and **Rectangular** patterns: pick the original, the point to go round (or the spacing), and how many. The copies follow the original. Pick one and press **Edit Pattern** in the sketch card to change the number.
 - **Project** (P): click another shape in the drawing to bring its outline in as reference lines. They stay where they are if that shape changes later.
@@ -350,7 +350,7 @@ SheetForge also runs in a web browser on a phone, tablet or any computer, built 
 | F | Zoom to fit |
 | Ctrl+G | Post and preview G-code |
 | N | Edit nodes (its own keys are listed under *Editing nodes*) |
-| In a sketch: L R C A K E | Line, rectangle, circle, arc, slot, ellipse, the way you last drew them |
+| In a sketch: L R C A K E | Line, two-corner rectangle, centre circle, three-point arc, slot, ellipse: always these, whatever you last picked from the menus |
 | In a sketch: D O T X M P I | Dimension, offset, trim, construction, move/copy, project, measure |
 | In a sketch: Esc, Esc quickly | Finish the sketch |
 | In a sketch, with something picked: H V E T | Horizontal, vertical, equal, tangent |

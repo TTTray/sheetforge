@@ -1387,7 +1387,7 @@ impl App {
             }
             SkMode::Form => {
                 let Some(f) = &self.node.form else { return };
-                if let Some(q) = f.centre.and_then(|c| s.points.get(c)) {
+                if let Some(q) = self.form_about().and_then(|c| s.points.get(c)) {
                     p.circle_stroke(v.w2s(q.p), 7.0, Stroke::new(1.5, PICKED));
                 }
                 let lines: Vec<sheetforge_core::Contour> = match f.kind {
@@ -1592,7 +1592,11 @@ impl App {
             Some(SkMode::Project) => t("Project", "Click the outline of another shape to bring it in as reference lines"),
             Some(SkMode::TanCircle(n)) => (format!("{n}-Tangent Circle"), format!("Click {n} lines, arcs or circles for it to touch ({picked} picked)")),
             Some(SkMode::Form) => match &self.node.form {
-                Some(f) if f.at_centre => t("Pattern", "Click the point to go round"),
+                Some(f) if f.at_centre => match f.kind {
+                    crate::sketch_screen::FormKind::Scale => t("Scale", "Click the point to scale from: it stays where it is"),
+                    crate::sketch_screen::FormKind::Move => t("Move", "Click the point to turn about"),
+                    _ => t("Pattern", "Click the point to go round"),
+                },
                 Some(f) if f.edit.is_some() => t("Pattern", "Change the numbers, then OK"),
                 _ => t("Pick", "Click what to use, or drag a box round it, then set the numbers and press OK"),
             },

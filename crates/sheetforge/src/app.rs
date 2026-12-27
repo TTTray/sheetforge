@@ -1570,10 +1570,11 @@ impl App {
                 self.set_tool(Tool::Measure);
                 return;
             }
-            // Shapes start the way they were last drawn.
-            for (k, t) in [(Key::L, Tool::Line), (Key::R, Tool::Rect), (Key::C, Tool::Circle)] {
+            // A key always starts the first way in its menu, the one it's shown beside, whatever
+            // was picked there last (as in SolidCraft).
+            for (k, t) in [(Key::L, Tool::Line), (Key::R, Tool::Rect), (Key::C, Tool::Circle), (Key::A, Tool::Arc), (Key::K, Tool::Slot)] {
                 if pressed(k) {
-                    self.start_draw(t);
+                    self.draw_way(t, 0);
                     return;
                 }
             }

@@ -325,52 +325,41 @@ pub struct MetalCache {
 }
 
 pub fn build_metal(doc: &sheetforge_core::Document) -> Vec<(Vec<V2>, Vec<u32>)> {
-    use sheetforge_core::geom::point_in_poly;
-    let mut loops: Vec<(Vec<V2>, BBox, f64)> = vec![];
-    for e in &doc.entities {
-        if !doc.layer(e.layer).is_some_and(|l| l.visible) {
-            continue;
-        }
-        for c in &e.contours {
-            if c.closed && c.area().abs() > 1e-6 {
-                let mut pts = c.flatten(0.15);
-                pts.pop();
-                loops.push((pts, c.bbox(), c.area().abs()));
-            }
-        }
-    }
+    use sheetforge_core::region::{merge_crossing, nesting};
+    let loops: Vec<Contour> = doc
+        .entities
+        .iter()
+        .filter(|e| doc.layer(e.layer).is_some_and(|l| l.visible))
+        .flat_map(|e| e.contours.iter())
+        .filter(|c| c.closed && c.area().abs() > 1e-6)
+        .cloned()
+        .collect();
     if loops.len() > 6000 {
         return vec![];
     }
-    loops.sort_by(|a, b| b.2.total_cmp(&a.2));
-    let n = loops.len();
-    let mut parent: Vec<Option<usize>> = vec![None; n];
-    let mut depth = vec![0usize; n];
-    for i in 0..n {
-        let probe = loops[i].0[0];
-        for j in (0..i).rev() {
-            if loops[j].1.contains_box(&loops[i].1) && point_in_poly(&loops[j].0, probe) {
-                parent[i] = Some(j);
-                depth[i] = depth[j] + 1;
-                break;
-            }
+    let loops = merge_crossing(&loops);
+    let nest = nesting(&loops);
+    let flat = |i: usize| {
+        let mut pts = loops[i].flatten(0.15);
+        pts.pop();
+        pts
+    };
+    let mut holes_in: Vec<Vec<usize>> = vec![vec![]; loops.len()];
+    for (k, p) in nest.parent.iter().enumerate() {
+        if let Some(p) = p {
+            holes_in[*p].push(k);
         }
     }
     let mut out = vec![];
-    for i in 0..n {
-        if !depth[i].is_multiple_of(2) {
-            continue;
-        }
-        let mut verts: Vec<V2> = loops[i].0.clone();
+    for i in (0..loops.len()).filter(|&i| nest.depth[i].is_multiple_of(2)) {
+        let mut verts = flat(i);
         let mut holes: Vec<usize> = vec![];
-        for k in 0..n {
-            if parent[k] == Some(i) {
-                holes.push(verts.len());
-                verts.extend(loops[k].0.iter().copied());
-            }
+        for &k in &holes_in[i] {
+            holes.push(verts.len());
+            verts.extend(flat(k));
         }
-        let flat: Vec<f64> = verts.iter().flat_map(|p| [p.x, p.y]).collect();
-        if let Ok(tris) = earcutr::earcut(&flat, &holes, 2) {
+        let xy: Vec<f64> = verts.iter().flat_map(|p| [p.x, p.y]).collect();
+        if let Ok(tris) = earcutr::earcut(&xy, &holes, 2) {
             out.push((verts, tris.into_iter().map(|t| t as u32).collect()));
         }
     }
@@ -868,7 +857,7 @@ impl App {
         }
     }
 
-    fn zoom_sheet(&mut self) {
+    pub fn zoom_sheet(&mut self) {
         let n = self.doc.sheet_count.max(1) - 1;
         let mut bb = BBox::from_pts(V2::ZERO, self.doc.sheet_origin(n) + v2(self.doc.sheet.w, self.doc.sheet.h));
         bb = bb.union(&self.doc.bbox());

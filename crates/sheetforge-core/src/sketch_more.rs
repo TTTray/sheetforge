@@ -138,7 +138,7 @@ impl Sketch {
         }
         if !ok {
             *self = was;
-            return Err("no circle touches all of those".into());
+            return Err("No circle touches all of those. Try other lines or circles".into());
         }
         Ok(new)
     }
@@ -268,12 +268,39 @@ impl Sketch {
         Some(k)
     }
 
+    /// A corner drawn on the sketch's zero is that very point, and zero never moves. What's about
+    /// to move gets its own point there, along with the lines that end on it, so the shape goes
+    /// as it is instead of being pulled out of shape by the corner left behind.
+    fn leave_zero(&mut self, curves: &[usize], on: &mut Vec<usize>) {
+        let Some(o) = self.origin else { return };
+        if !curves.iter().any(|&c| self.curves[c].points().contains(&o)) {
+            return;
+        }
+        let at = self.points[o].p;
+        let own = self.add_point(at);
+        for c in 0..self.curves.len() {
+            // Something else centred on zero stays there.
+            if curves.contains(&c) || self.centre_of(c) != Some(o) {
+                self.curves[c].map_points(&|p| if *p == o { *p = own });
+            }
+        }
+        on.push(own);
+        // Sizes and ties between that corner and the rest of what moves are the shape's own.
+        let curve_moves: Vec<bool> = (0..self.curves.len()).map(|c| curves.contains(&c) || self.curves[c].points().iter().all(|p| on.contains(p))).collect();
+        for k in &mut self.constraints {
+            let ps = k.points();
+            if ps.len() + k.curves().len() > 1 && ps.contains(&o) && ps.iter().all(|p| *p == o || on.contains(p)) && k.curves().iter().all(|&c| curve_moves[c]) {
+                k.remap(&|p| if *p == o { *p = own }, &|_| {});
+            }
+        }
+    }
+
     /// Move, turn or scale part of the sketch, or a copy of it. What ties a moved part to what
     /// stays is let go where it no longer fits. Returns the curves that moved.
     pub fn move_picked(&mut self, curves: &[usize], pts: &[usize], xf: &Xform, copy: bool) -> Result<Vec<usize>, String> {
         let curves: Vec<usize> = curves.iter().copied().filter(|&c| c < self.curves.len()).collect();
-        let on: Vec<usize> = self.points_of(&curves, pts).into_iter().filter(|p| Some(*p) != self.origin || copy).collect();
-        if on.is_empty() {
+        let mut on: Vec<usize> = self.points_of(&curves, pts).into_iter().filter(|p| Some(*p) != self.origin || copy).collect();
+        if on.is_empty() && curves.is_empty() {
             return Err("pick what to move first".into());
         }
         let s = xf.uniform_scale();
@@ -309,6 +336,11 @@ impl Sketch {
         if on.iter().any(|&p| self.points[p].fixed) {
             return Err("part of that is fixed in place: free it first (Fix/Unfix)".into());
         }
+        // Zero staying where it is (scaled about it, say) goes along with anything.
+        let zero = self.origin.filter(|&o| xf.apply(self.points[o].p).near(self.points[o].p, 1e-6));
+        if zero.is_none() {
+            self.leave_zero(&curves, &mut on);
+        }
         for &p in &on {
             self.points[p].p = xf.apply(self.points[p].p);
         }
@@ -320,7 +352,10 @@ impl Sketch {
         let was = self.clone();
         // Wholly inside what moved: it goes along. Partly: it stays while it still holds.
         let within = |k: &Constraint| -> (bool, bool) {
-            let ps: Vec<bool> = k.points().iter().map(|p| on.contains(p)).chain(k.curves().iter().flat_map(|&c| was.curves[c].points()).map(|p| on.contains(&p))).collect();
+            let goes = |p: &usize| on.contains(p) || zero == Some(*p);
+            // A circle's size isn't in its points: another one on the same centre keeps its own.
+            let round = |c: usize| !matches!(was.curves[c], Curve::Circle { .. } | Curve::Ellipse { .. }) || curves.contains(&c);
+            let ps: Vec<bool> = k.points().iter().map(goes).chain(k.curves().iter().flat_map(|&c| was.curves[c].points().iter().map(goes).chain([round(c)]).collect::<Vec<_>>())).collect();
             (ps.iter().all(|x| *x), ps.iter().any(|x| *x))
         };
         let holds = crate::sketch_engine::holds(&was);
@@ -600,6 +635,76 @@ mod tests {
         s.move_picked(&new, &[], &Xform::about(s.points[s.centre_of(new[0]).unwrap()].p, Xform::scale(2.0, 2.0)), false).unwrap();
         assert!((s.radius_of(new[0]).unwrap() - 10.0).abs() < 1e-6 && (s.radius_of(hole).unwrap() - 5.0).abs() < 1e-6);
         assert!(s.solve(None).converged);
+    }
+
+    #[test]
+    fn a_shape_drawn_from_zero_moves_and_scales_whole() {
+        let drawn = || {
+            let mut s = Sketch::default();
+            s.add_origin(V2::ZERO);
+            let q = [v2(0.0, 0.0), v2(100.0, 0.0), v2(100.0, 60.0), v2(0.0, 60.0)];
+            for i in 0..4 {
+                let l = s.add_line(q[i], q[(i + 1) % 4], 1e-6);
+                s.constraints.push(if i % 2 == 0 { Constraint::Horizontal(l) } else { Constraint::Vertical(l) });
+            }
+            let hole = s.add_circle(v2(20.0, 20.0), 5.0, 1e-6);
+            let (o, c) = (s.origin.unwrap(), s.centre_of(hole).unwrap());
+            assert!(s.curves.iter().any(|k| k.points().contains(&o)), "the corner is the zero point");
+            s.constraints.extend([Constraint::Length(0, 100.0), Constraint::Length(1, 60.0), Constraint::Diameter(hole, 10.0), Constraint::HDistance(o, c, 20.0), Constraint::VDistance(o, c, 20.0)]);
+            assert!(s.solve(None).converged);
+            assert_eq!(s.dof(), 0);
+            s
+        };
+        // The outline, then the hole.
+        let boxes = |s: &Sketch| {
+            let mut b: Vec<_> = s.contours().iter().map(|c| c.bbox()).collect();
+            b.sort_by(|x, y| y.w().total_cmp(&x.w()));
+            b.iter().map(|b| [b.min.x, b.min.y, b.max.x, b.max.y].map(|v| (v * 1e4).round() / 1e4)).collect::<Vec<_>>()
+        };
+        let all: Vec<usize> = (0..5).collect();
+        let sizes = |s: &Sketch| s.constraints.iter().filter(|k| k.value().is_some()).count();
+        // Moved: the same shape two over, free of zero but still held together.
+        let mut s = drawn();
+        s.move_picked(&all, &[], &Xform::translate(v2(50.0, 0.0)), false).unwrap();
+        assert_eq!(boxes(&s), [[50.0, 0.0, 150.0, 60.0], [65.0, 15.0, 75.0, 25.0]]);
+        assert_eq!((s.dof(), sizes(&s)), (2, 5));
+        assert_eq!(s.points[s.origin.unwrap()].p, V2::ZERO);
+        // Half the size about its middle, and about zero, where it stays put.
+        let mut s = drawn();
+        s.move_picked(&all, &[], &Xform::about(v2(50.0, 30.0), Xform::scale(0.5, 0.5)), false).unwrap();
+        assert_eq!(boxes(&s), [[25.0, 15.0, 75.0, 45.0], [32.5, 22.5, 37.5, 27.5]]);
+        assert_eq!((s.dof(), sizes(&s)), (2, 5));
+        let mut s = drawn();
+        s.move_picked(&all, &[], &Xform::scale(0.5, 0.5), false).unwrap();
+        assert_eq!(boxes(&s), [[0.0, 0.0, 50.0, 30.0], [7.5, 7.5, 12.5, 12.5]]);
+        assert_eq!((s.dof(), sizes(&s)), (0, 5));
+        // One side of it: its neighbours stretch, nothing comes apart.
+        let mut s = drawn();
+        let left = (0..4).find(|&c| s.curves[c].points().iter().all(|&p| s.points[p].p.x.abs() < 1e-6)).unwrap();
+        s.move_picked(&[left], &[], &Xform::translate(v2(-10.0, 0.0)), false).unwrap();
+        assert_eq!(boxes(&s), [[-10.0, 0.0, 100.0, 60.0], [15.0, 15.0, 25.0, 25.0]]);
+    }
+
+    #[test]
+    fn a_circle_on_zero_moves_and_scales() {
+        let two = || {
+            let mut s = Sketch::default();
+            s.add_origin(V2::ZERO);
+            let (a, b) = (s.add_circle(V2::ZERO, 10.0, 1e-6), s.add_circle(V2::ZERO, 20.0, 1e-6));
+            s.constraints.extend([Constraint::Diameter(a, 20.0), Constraint::Diameter(b, 40.0)]);
+            assert!(s.solve(None).converged);
+            (s, a, b)
+        };
+        // Bigger: only the one that was picked.
+        let (mut s, a, b) = two();
+        s.move_picked(&[a], &[], &Xform::scale(1.5, 1.5), false).unwrap();
+        assert!((s.radius_of(a).unwrap() - 15.0).abs() < 1e-6 && (s.radius_of(b).unwrap() - 20.0).abs() < 1e-6);
+        assert!(s.solve(None).converged);
+        // Moved off zero: the other stays.
+        let (mut s, a, b) = two();
+        s.move_picked(&[a], &[], &Xform::translate(v2(5.0, 0.0)), false).unwrap();
+        let at = |c: usize| s.points[s.centre_of(c).unwrap()].p;
+        assert!(at(a).near(v2(5.0, 0.0), 1e-6) && at(b).near(V2::ZERO, 1e-6));
     }
 
     #[test]
