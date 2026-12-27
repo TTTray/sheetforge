@@ -1,0 +1,56 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <!-- Full screen on phones: no page zoom (the app zooms its own drawing). -->
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="theme-color" content="#2b313c">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black">
+  <meta name="apple-mobile-web-app-title" content="SheetForge">
+  <title>SheetForge</title>
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icon-512.png">
+  <link rel="manifest" href="manifest.json">
+  <style>
+    html, body { margin: 0; padding: 0; height: 100%; overflow: hidden; background: #1d2129; touch-action: none; }
+    /* Keep clear of the notch and the home bar on phones (all zero on other screens). */
+    canvas { position: absolute; display: block; outline: none;
+      top: env(safe-area-inset-top, 0); right: env(safe-area-inset-right, 0);
+      bottom: env(safe-area-inset-bottom, 0); left: env(safe-area-inset-left, 0);
+      width: calc(100% - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px));
+      height: calc(100% - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)); }
+    #loading {
+      position: absolute; inset: 0; display: flex; flex-direction: column; gap: 14px;
+      align-items: center; justify-content: center; color: #d8dee9;
+      font: 15px system-ui, sans-serif; text-align: center; padding: 24px;
+    }
+    #loading img { width: 72px; height: 72px; }
+    #loading small { color: #8c96a8; }
+  </style>
+</head>
+<body>
+  <canvas id="sheetforge"></canvas>
+  <div id="loading">
+    <img src="icon.svg" alt="">
+    <div>Loading SheetForge…</div>
+    <small>Everything runs on this device. Nothing is uploaded.</small>
+  </div>
+  <script type="module">
+    import init from "./pkg/sheetforge.js";
+    init().catch((e) => {
+      // Built from text nodes, never HTML: the error's text can't become markup.
+      const box = document.getElementById("loading");
+      box.textContent = "SheetForge couldn't start in this browser:";
+      const small = document.createElement("small");
+      small.textContent = String(e);
+      box.append(document.createElement("br"), small);
+    });
+    // Works offline after the first visit (needs https, or localhost).
+    if ("serviceWorker" in navigator && (location.protocol === "https:" || location.hostname === "localhost")) {
+      navigator.serviceWorker.register("sw.js").catch(() => {});
+    }
+  </script>
+</body>
+</html>
