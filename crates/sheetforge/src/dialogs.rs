@@ -347,7 +347,9 @@ fn adjust_window(app: &mut App, ctx: &egui::Context) {
                 if ui.small_button("Show").on_hover_text("Select them on the drawing").clicked() {
                     select = Some(ids.clone());
                 }
-                if !group.is_empty() && ui.small_button("Cut full size instead").on_hover_text(format!("Turn off the \"{group}\" group: these get a normal cut (plasma holes that small may come out rough or undersize)")).clicked() {
+                // (Only the hole groups can be turned off: nothing makes a slot narrower than the torch cut.)
+                let is_group = app.doc.operations.iter().any(|o| o.hole_rules.iter().any(|r| r.enabled && r.name == *group));
+                if is_group && ui.small_button("Cut full size instead").on_hover_text(format!("Turn off the \"{group}\" group: these get a normal cut (plasma holes that small may come out rough or undersize)")).clicked() {
                     full_size = Some(group.clone());
                 }
             });

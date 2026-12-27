@@ -72,7 +72,11 @@ pub fn bridges(doc: &mut Document, ids: &[Id], width: f64, vertical: bool) -> Re
     if !region::nesting(&cs).parent.iter().any(|p| p.is_some()) {
         return Err("nothing there would drop out: no outline sits inside another".into());
     }
-    replace_closed(doc, ids, crate::generators::add_bridges(&cs, width, vertical, false))
+    let out = crate::generators::add_bridges(&cs, width, vertical, false);
+    if out.is_empty() {
+        return Err("bridges that wide would fill the whole shape: make them narrower".into());
+    }
+    replace_closed(doc, ids, out)
 }
 
 /// Put `out` in the place of the closed outlines of `ids`, on the first shape's layer and in its
@@ -164,6 +168,7 @@ pub fn explode(doc: &mut Document, ids: &[Id]) -> Vec<Id> {
 /// New outlines `dist` away from these. A shape grows as a piece of metal: its outside moves out
 /// and the holes drawn in it get smaller. Open paths move to the left of their direction.
 pub fn offset(doc: &mut Document, ids: &[Id], dist: f64, keep_original: bool) -> Result<Vec<Id>, String> {
+    sane(dist)?;
     let mut made = vec![];
     for e in doc.picked(ids) {
         let cs = &e.contours;
@@ -198,8 +203,15 @@ pub fn offset(doc: &mut Document, ids: &[Id], dist: f64, keep_original: bool) ->
     Ok(new)
 }
 
+/// A distance no sheet is big enough for is a slip of the keyboard, and working it out could
+/// take minutes.
+fn sane(dist: f64) -> Result<(), String> {
+    if dist.abs() <= 20_000.0 { Ok(()) } else { Err("that distance is bigger than any sheet: check the number".into()) }
+}
+
 /// A solid plate `dist` bigger all round than the art, one shape per piece.
 pub fn backing_plate(doc: &mut Document, ids: &[Id], dist: f64, layer: Id) -> Result<Vec<Id>, String> {
+    sane(dist)?;
     let cs: Vec<Contour> = doc.picked(ids).iter().flat_map(|e| e.contours.clone()).collect();
     let out = crate::generators::outline(&cs, dist);
     if out.is_empty() {
@@ -320,6 +332,10 @@ pub fn pattern_area(doc: &Document, id: Id) -> Result<(Contour, Vec<Contour>), S
 /// how many holes it has.
 pub fn pattern_fill(doc: &mut Document, id: Id, o: &crate::generators::PatternOpts) -> Result<(Id, usize), String> {
     let (outer, holes) = pattern_area(doc, id)?;
+    let least = crate::generators::closest_pitch(&outer);
+    if o.pitch < least {
+        return Err(format!("the holes are too close together for a shape this big: space them at least {} {} apart", doc.units.fmt(least), doc.units.suffix()));
+    }
     let layer = doc.entity(id).unwrap().layer;
     let cs = crate::generators::pattern_fill(&outer, &holes, o);
     if cs.is_empty() {

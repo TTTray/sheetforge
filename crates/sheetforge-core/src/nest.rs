@@ -3,7 +3,7 @@
 //! ones.
 
 use crate::doc::{Document, Id};
-use crate::geom::{BBox, Contour, V2, Xform, offset_outward, point_in_poly, v2};
+use crate::geom::{BBox, Contour, V2, Xform, offset_outward, v2};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct NestOpts {
@@ -62,20 +62,20 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
     struct L {
         ent: Id,
         c: Contour,
-        poly: Vec<V2>,
         bb: BBox,
         area: f64,
     }
     let mut loops: Vec<L> = vec![];
     let mut loose: Vec<(Id, BBox, bool)> = vec![];
-    for e in doc.entities.iter().filter(|e| ids.contains(&e.id)) {
+    let wanted: std::collections::HashSet<Id> = ids.iter().copied().collect();
+    for e in doc.entities.iter().filter(|e| wanted.contains(&e.id)) {
         // Shapes on reference layers (a title-block frame, bend lines) are never parts: they
         // ride along with the part they sit on instead of swallowing the whole job.
         let cut_layer = doc.layer(e.layer).is_none_or(|l| l.cut);
         let mut any = false;
         for c in &e.contours {
             if cut_layer && c.closed && c.area().abs() > 1e-6 {
-                loops.push(L { ent: e.id, c: c.clone(), poly: c.flatten(0.1), bb: c.bbox(), area: c.area().abs() });
+                loops.push(L { ent: e.id, c: c.clone(), bb: c.bbox(), area: c.area().abs() });
                 any = true;
             }
         }
@@ -88,32 +88,23 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
     // A loop drawn exactly on top of another (stacked DXF copies, paste in place) is the same
     // part, not a hole in it: it rides along with the one it copies.
     let mut dup_of: Vec<Option<usize>> = vec![None; loops.len()];
+    let near = crate::region::BoxIndex::new(loops.iter().map(|l| l.bb).collect());
     for i in 0..loops.len() {
-        for j in (0..i).rev() {
+        // (Only what's over the same corner: a perforated panel has thousands of alike holes.)
+        for j in near.touching(&BBox { min: loops[i].bb.min, max: loops[i].bb.min }.expand(0.05)).into_iter().rev().filter(|&j| j < i) {
             let (a, b) = (&loops[j], &loops[i]);
             if (a.area - b.area).abs() <= 0.005 * a.area && a.bb.min.near(b.bb.min, 0.05) && a.bb.max.near(b.bb.max, 0.05) {
                 dup_of[i] = Some(dup_of[j].unwrap_or(j));
                 break;
             }
         }
-        if dup_of[i].is_some() {
-            continue;
-        }
-        // Probe a point of this loop that's clearly off the candidate's edge (a point on the
-        // edge counts as inside or not by accident).
-        for j in (0..i).rev() {
-            if dup_of[j].is_some() || !loops[j].bb.contains_box(&loops[i].bb) {
-                continue;
-            }
-            let n = loops[i].c.seg_count().max(1);
-            let probe = (0..n.min(8)).map(|k| loops[i].c.seg(k * n / n.min(8)).at(0.5)).find(|p| loops[j].c.distance(*p) > 1e-3);
-            if let Some(probe) = probe
-                && point_in_poly(&loops[j].poly, probe)
-            {
-                parent[i] = Some(j);
-                break;
-            }
-        }
+    }
+    // What's inside what, by the same rule as the cutting: a part laid half over another is not
+    // a hole in it, and nesting takes the two apart.
+    let own: Vec<usize> = (0..loops.len()).filter(|&i| dup_of[i].is_none()).collect();
+    let inside = crate::region::nesting(&own.iter().map(|&i| &loops[i].c).collect::<Vec<_>>());
+    for (k, &i) in own.iter().enumerate() {
+        parent[i] = inside.parent[k].map(|p| own[p]);
     }
     let root = |mut i: usize| {
         while let Some(p) = parent[i] {
@@ -158,20 +149,32 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
     }
     // Parts that share an entity (multi-contour text etc.) are one part: an entity can only be
     // moved once. Merged until nothing shares (A–AB–B chains included).
-    let mut merged: Vec<Part> = parts;
-    loop {
-        let mut pair = None;
-        'find: for i in 0..merged.len() {
-            for j in i + 1..merged.len() {
-                if merged[i].entities.iter().any(|e| merged[j].entities.contains(e)) {
-                    pair = Some((i, j));
-                    break 'find;
-                }
-            }
+    let mut same_as: Vec<usize> = (0..parts.len()).collect();
+    fn first(same_as: &mut [usize], mut i: usize) -> usize {
+        while same_as[i] != i {
+            same_as[i] = same_as[same_as[i]];
+            i = same_as[i];
         }
-        let Some((i, j)) = pair else { break };
-        let p = merged.remove(j);
-        let m = &mut merged[i];
+        i
+    }
+    let mut owner: std::collections::HashMap<Id, usize> = Default::default();
+    for (i, p) in parts.iter().enumerate() {
+        for e in &p.entities {
+            let j = *owner.entry(*e).or_insert(i);
+            let (a, b) = (first(&mut same_as, i), first(&mut same_as, j));
+            same_as[a.max(b)] = a.min(b);
+        }
+    }
+    let mut merged: Vec<Part> = vec![];
+    let mut place: Vec<usize> = vec![0; parts.len()];
+    for (i, p) in parts.into_iter().enumerate() {
+        let r = first(&mut same_as, i);
+        if r == i {
+            place[i] = merged.len();
+            merged.push(p);
+            continue;
+        }
+        let m = &mut merged[place[r]];
         for e in p.entities {
             if !m.entities.contains(&e) {
                 m.entities.push(e);
@@ -210,7 +213,7 @@ pub fn find_parts(doc: &Document, ids: &[Id]) -> Vec<Part> {
     merged
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 struct Mask {
     w: usize,
     h: usize,
@@ -540,6 +543,9 @@ fn place_in_order(units: &[Unit], order: &[usize], base: &Mask, gravity: Gravity
     let mut placed = vec![];
     let mut unplaced = vec![];
     let mut extent = 0usize;
+    // The sheet only fills up: where a shape didn't fit before, a copy of it doesn't fit now. So
+    // each shape's search carries on from where the last one like it ended.
+    let mut tried: std::collections::HashMap<&Mask, usize> = Default::default();
     for &ui in order {
         let mut best: Option<(usize, usize, usize, f64)> = None; // (shape, x, y, score)
         for (si, sh) in units[ui].shapes.iter().enumerate() {
@@ -553,29 +559,23 @@ fn place_in_order(units: &[Unit], order: &[usize], base: &Mask, gravity: Gravity
                 Gravity::Bottom => (sh.com.1, sh.com.0),
             };
             let limit = best.map(|b| (b.3 - along).floor().max(0.0) as usize).unwrap_or(usize::MAX);
-            let found = 'search: {
-                match gravity {
-                    Gravity::Left => {
-                        for x in 0..=(gw - w).min(limit) {
-                            for y in 0..=(gh - h) {
-                                if !collides(&sheet, &sh.mask, x, y) {
-                                    break 'search Some((x, y));
-                                }
-                            }
-                        }
-                    }
-                    Gravity::Bottom => {
-                        for y in 0..=(gh - h).min(limit) {
-                            for x in 0..=(gw - w) {
-                                if !collides(&sheet, &sh.mask, x, y) {
-                                    break 'search Some((x, y));
-                                }
-                            }
-                        }
-                    }
-                }
-                None
+            // Places in the order they're tried: up each column and on to the next (or along the rows).
+            let (lines, per_line) = match gravity {
+                Gravity::Left => (gw - w + 1, gh - h + 1),
+                Gravity::Bottom => (gh - h + 1, gw - w + 1),
             };
+            let place = |k: usize| match gravity {
+                Gravity::Left => (k / per_line, k % per_line),
+                Gravity::Bottom => (k % per_line, k / per_line),
+            };
+            let from = tried.entry(&sh.mask).or_insert(0);
+            let end = limit.saturating_add(1).min(lines) * per_line;
+            let found = (*from..end).find(|&k| {
+                let (x, y) = place(k);
+                !collides(&sheet, &sh.mask, x, y)
+            });
+            *from = found.unwrap_or(end.max(*from));
+            let found = found.map(place);
             if let Some((x, y)) = found {
                 let (a, c) = match gravity {
                     Gravity::Left => (x as f64, y as f64),
@@ -674,8 +674,12 @@ pub fn nest_on(doc: &Document, ids: &[Id], kerf: f64, opts: &NestOpts, k: usize)
     let rotations: Vec<f64> = if opts.rotation_step <= 0.0 {
         vec![0.0]
     } else {
-        // At least 1° apart: a tiny step would ask for millions of rotations.
-        let step = opts.rotation_step.max(1.0);
+        // At least 1° apart, and more with a lot of parts: every part is drawn at every angle,
+        // and a job that takes an hour to nest is no use.
+        let most = (12_000 / parts.len().max(1)).clamp(8, 360) as f64;
+        let step = opts.rotation_step.max(1.0).max(360.0 / most);
+        // (Stay on the angles asked for: a multiple of the step, if it has to be bigger.)
+        let step = (step / opts.rotation_step.max(1.0)).ceil() * opts.rotation_step.max(1.0);
         let n = (360.0 / step).round().max(1.0) as usize;
         (0..n).map(|i| (i as f64 * step).to_radians()).collect()
     };
@@ -1038,7 +1042,7 @@ fn make_copies(doc: &mut Document, ids: &[Id], kerf: f64, opts: &NestOpts, copie
             all.retain(|i| !drop.contains(i));
             break;
         }
-        batch = (batch * 2).min(64);
+        batch *= 2;
     }
     let r = nest(doc, &all, kerf, opts);
     (Some(r), all)
@@ -1061,6 +1065,20 @@ pub fn nest_copies_sheets(doc: &mut Document, ids: &[Id], kerf: f64, opts: &Nest
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::geom::point_in_poly;
+
+    #[test]
+    fn parts_laid_over_each_other_come_apart() {
+        // Pasted a little over one another, as copies often are, and one with a real hole.
+        let mut d = Document::default();
+        let l = d.default_layer();
+        let plate = d.add_entity(l, vec![Contour::circle(v2(100.0, 100.0), 60.0)], None);
+        let over = d.add_entity(l, vec![Contour::rect(v2(120.0, 120.0), v2(158.0, 150.0))], None);
+        let hole = d.add_entity(l, vec![Contour::circle(v2(80.0, 80.0), 10.0)], None);
+        let parts = find_parts(&d, &[plate, over, hole]);
+        assert_eq!(parts.len(), 2, "{parts:?}");
+        assert!(parts.iter().any(|p| p.entities == [plate, hole] && p.holes.len() == 1) && parts.iter().any(|p| p.entities == [over]), "{parts:?}");
+    }
 
     #[test]
     fn fill_sheet_with_copies() {

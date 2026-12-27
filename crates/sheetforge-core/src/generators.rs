@@ -492,6 +492,13 @@ impl Default for PatternOpts {
     }
 }
 
+/// The closest spacing a pattern can have in this shape: any less and it's a hundred thousand
+/// holes.
+pub fn closest_pitch(boundary: &Contour) -> f64 {
+    let bb = boundary.bbox();
+    bb.w().hypot(bb.h()) / 400.0
+}
+
 /// Fill the region inside `boundary` (minus `holes`) with a grid of holes.
 pub fn pattern_fill(boundary: &Contour, holes: &[Contour], o: &PatternOpts) -> Vec<Contour> {
     let mut out = vec![];
@@ -512,23 +519,30 @@ pub fn pattern_fill(boundary: &Contour, holes: &[Contour], o: &PatternOpts) -> V
         PatternKind::Slot => r * 2.0,
         PatternKind::Circle => r,
     };
-    // No more than ~1000 rows and columns, whatever pitch was asked for.
+    // No more rows and columns than this, whatever pitch was asked for.
     let mut oc = *o;
-    oc.pitch = o.pitch.max(bb.w().hypot(bb.h()) / 1000.0);
+    oc.pitch = o.pitch.max(closest_pitch(boundary));
     let o = &oc;
     let row_h = if o.stagger { o.pitch * (3f64).sqrt() / 2.0 } else { o.pitch };
     let span = bb.w().hypot(bb.h()) / 2.0 + o.pitch;
     let nx = (span / o.pitch).ceil() as i64;
     let ny = (span / row_h).ceil() as i64;
+    // What's near a place, without going over every hole and edge for each.
+    let clear = o.margin + reach;
+    let edges: Vec<crate::geom::Seg> = boundary.segs().collect();
+    let edges_ix = crate::region::BoxIndex::new(edges.iter().map(|s| s.bbox()).collect());
+    let holes_ix = crate::region::BoxIndex::new(holes.iter().map(|h| h.bbox()).collect());
     for j in -ny..=ny {
         for i in -nx..=nx {
             let off = if o.stagger && j.rem_euclid(2) == 1 { o.pitch / 2.0 } else { 0.0 };
             let local = v2(i as f64 * o.pitch + off, j as f64 * row_h);
             let c = c0 + rot.apply_vec(local);
-            if !bb.contains(c) || !point_in_poly(&poly, c) || boundary.distance(c) < o.margin + reach {
-                continue;
-            }
-            if holes.iter().zip(&hole_polys).any(|(h, hp)| point_in_poly(hp, c) || h.distance(c) < o.margin + reach) {
+            let around = crate::geom::BBox { min: c, max: c }.expand(clear);
+            if !bb.contains(c)
+                || edges_ix.any(&around, |k| edges[k].closest(c).1 < clear)
+                || holes_ix.any(&around, |k| point_in_poly(&hole_polys[k], c) || holes[k].distance(c) < clear)
+                || !point_in_poly(&poly, c)
+            {
                 continue;
             }
             let shape = match o.kind {

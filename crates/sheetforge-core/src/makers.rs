@@ -27,6 +27,17 @@ fn from_shapes(shapes: Vec<Vec<Vec<[f64; 2]>>>) -> Vec<Contour> {
 /// Grow the outside of the art by `d` with round corners (holes ignored). Polygon-based, so it
 /// copes with outlines that trip up an exact arc offset (many tiny arcs from welded text).
 pub fn grow(cs: &[Contour], d: f64) -> Vec<Contour> {
+    // A long way out from a finely detailed outline, every little edge draws a big arc over all
+    // the others. A short way first smooths it, and the rest of the way is then quick; the two
+    // together come to the same shape.
+    const FIRST: f64 = 8.0;
+    if d > FIRST * 1.5 {
+        return grow_once(&grow_once(cs, FIRST), d - FIRST);
+    }
+    grow_once(cs, d)
+}
+
+fn grow_once(cs: &[Contour], d: f64) -> Vec<Contour> {
     use i_overlay::mesh::float::outline::offset::OutlineOffset;
     use i_overlay::mesh::float::style::{LineJoin, OutlineStyle};
     let nest = nesting(cs);
@@ -748,12 +759,22 @@ pub fn make_stack(art: &[Contour], o: &StackOpts) -> Result<Stack, String> {
     let need = o.hole_d * 0.5 + o.web;
     let step = (o.hole_d * 0.5).max(bb.w().max(bb.h()) / 160.0);
     let mut cands: Vec<V2> = vec![];
+    let segs: Vec<crate::geom::Seg> = top.iter().flat_map(|c| c.segs()).collect();
+    let near = crate::region::BoxIndex::new(segs.iter().map(|s| s.bbox()).collect());
     let mut y = bb.min.y + need;
     while y <= bb.max.y - need {
+        // Where this row goes in and out of the metal, once for the whole row.
+        let mut edges: Vec<f64> = polys
+            .iter()
+            .flat_map(|p| (0..p.len()).map(move |i| (p[i], p[(i + 1) % p.len()])))
+            .filter(|(a, b)| (a.y > y) != (b.y > y))
+            .map(|(a, b)| a.x + (y - a.y) * (b.x - a.x) / (b.y - a.y))
+            .collect();
+        edges.sort_by(|a, b| a.total_cmp(b));
         let mut x = bb.min.x + need;
         while x <= bb.max.x - need {
             let p = v2(x, y);
-            if inside(&top, &polys, p) && top.iter().all(|c| c.distance(p) >= need) {
+            if edges.partition_point(|e| *e < x) % 2 == 1 && !near.any(&BBox { min: p, max: p }.expand(need), |i| segs[i].closest(p).1 < need) {
                 cands.push(p);
             }
             x += step;
@@ -821,6 +842,23 @@ mod tests {
             }
         }
         (outers, isl)
+    }
+
+    #[test]
+    fn growing_a_long_way_is_exact_and_quick() {
+        // Lettering-like: a wavy outline of thousands of short edges.
+        let n = 6000;
+        let wavy = Contour::polyline(&(0..n).map(|i| i as f64 / n as f64 * std::f64::consts::TAU).map(|a| V2::from_angle(a) * (150.0 + 12.0 * (a * 23.0).sin())).collect::<Vec<_>>(), true);
+        let t = web_time::Instant::now();
+        let g = grow(std::slice::from_ref(&wavy), 40.0);
+        assert!(t.elapsed().as_secs_f64() < 3.0, "{:?}", t.elapsed());
+        assert_eq!(g.len(), 1);
+        for s in g[0].segs() {
+            for t in [0.0, 0.5] {
+                let off = wavy.distance(s.at(t));
+                assert!((off - 40.0).abs() < 0.2, "{off}");
+            }
+        }
     }
 
     #[test]

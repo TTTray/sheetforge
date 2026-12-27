@@ -198,6 +198,7 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
     let mut tr = Track { lines: gcode.lines().map(|l| l.to_string()).collect(), ..Default::default() };
     let mut scale = 1.0; // program units → mm
     let mut abs = true;
+    let mut ij_places = false; // after G90.1, I and J are places on the table
     let mut mode = 0i32; // motion mode ×10: 0, 10, 20, 30
     let mut feed = 1000.0; // mm/min
     let mut pos = v3(0.0, 0.0, p.start_height); // z = real height above the plate
@@ -236,9 +237,8 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
         let mut end = false;
         let mut f_word = None;
         let mut gs: Vec<i32> = vec![];
-        let (mut x, mut y, mut z, mut i, mut j, mut pw) = (None, None, None, None, None, None);
-        // Middle of an arc given as a point.
-        let (mut cx, mut cy) = (None, None);
+        let (mut x, mut y, mut z, mut pw) = (None, None, None, None);
+        let mut arc = gcode::ArcWords::default();
         for on in gcode::torch(&words) {
             torch = on;
             if on {
@@ -252,15 +252,11 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
                 'X' => x = Some(v),
                 'Y' => y = Some(v),
                 'Z' => z = Some(v),
-                'I' => i = Some(v),
-                'J' => j = Some(v),
-                'x' => cx = Some(v),
-                'y' => cy = Some(v),
                 'P' => pw = Some(v),
                 'F' => f_word = Some(v),
                 'M' => end |= matches!(v as i32, 2 | 30),
                 'H' => thc = v as i32 == 1,
-                _ => {}
+                _ => arc.take(l, v),
             }
         }
         // Modal settings first (a line can set units and move).
@@ -269,6 +265,8 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
             match g {
                 900 => abs = true,
                 910 => abs = false,
+                901 => ij_places = true,
+                911 => ij_places = false,
                 0 | 10 | 20 | 30 => mode = g,
                 _ => {}
             }
@@ -343,7 +341,7 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
             continue;
         }
         // An arc with only I/J (no end point) is a full circle back to where it started.
-        let full_circle = matches!(mode, 20 | 30) && (i.is_some() || j.is_some() || cx.is_some() || cy.is_some());
+        let full_circle = matches!(mode, 20 | 30) && arc.has_centre();
         if x.is_none() && y.is_none() && z.is_none() && !full_circle {
             continue;
         }
@@ -361,8 +359,7 @@ pub fn simulate(gcode: &str, p: &TwinParams) -> Track {
         }
         match mode {
             20 | 30 => {
-                let by = pos.xy() + v2(i.unwrap_or(0.0), j.unwrap_or(0.0)) * scale;
-                let c = v2(cx.map_or(by.x, |v| v * scale - xy_off.x), cy.map_or(by.y, |v| v * scale - xy_off.y));
+                let c = arc.scaled(scale).centre(pos.xy() + xy_off, b.xy() + xy_off, mode == 30, ij_places) - xy_off;
                 push(&mut tr, &mut t, pos, b, Some((c, mode == 30)), StepKind::Feed, feed, 0.0, torch, thc, ln, cut, feed);
             }
             10 => push(&mut tr, &mut t, pos, b, None, StepKind::Feed, feed, 0.0, torch, thc, ln, cut, feed),

@@ -254,7 +254,7 @@ pub fn job_check(doc: &Document, tp: &Toolpath, lib: &Library) -> Vec<Finding> {
     let mut tiny_holes = vec![];
     // Details the hole groups already deal with (a pilot hole, a drill mark) are listed below.
     let place = |id: Id, b: &BBox| (id, [b.min.x, b.min.y, b.max.x, b.max.y].map(|v| (v * 1000.0).round() as i64));
-    let handled: HashSet<_> = tp.adjusted.iter().filter(|a| !matches!(a.kind, AdjustKind::Skipped | AdjustKind::NarrowGap | AdjustKind::NarrowNeck)).map(|a| place(a.entity, &a.bbox)).collect();
+    let handled: HashSet<_> = tp.adjusted.iter().filter(|a| !matches!(a.kind, AdjustKind::Skipped | AdjustKind::NarrowGap | AdjustKind::NarrowNeck | AdjustKind::ClosedGap)).map(|a| place(a.entity, &a.bbox)).collect();
     for e in &cut {
         let ops = &ops_of[&e.id];
         let on_line = ops.iter().all(|&i| doc.operations[i].side == CutSide::OnLine);

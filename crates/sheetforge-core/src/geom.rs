@@ -999,7 +999,9 @@ pub fn offset(c: &Contour, dist: f64) -> Vec<Contour> {
         return vec![];
     }
     let p = to_cav(&c2);
-    p.parallel_offset(dist).iter().map(from_cav).collect()
+    // (Once in a hundred thousand odd outlines it hands back a loose end as well as, or instead
+    // of, the loops: that's no path to cut.)
+    p.parallel_offset(dist).iter().map(from_cav).filter(|o| o.closed || !c2.closed).collect()
 }
 
 /// Offset a closed loop outward (away from its interior) regardless of orientation.

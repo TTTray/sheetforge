@@ -66,21 +66,42 @@ impl Default for ImportOpts {
 // Chaining loose segments into contours
 // ---------------------------------------------------------------------------------------------
 
+/// The place halfway along an open contour of this length.
+fn middle(c: &Contour, len: f64) -> V2 {
+    let mut left = len * 0.5;
+    for s in c.segs() {
+        let l = s.length();
+        if l >= left && l > 0.0 {
+            return s.at(left / l);
+        }
+        left -= l;
+    }
+    c.end()
+}
+
 /// Join open contours whose endpoints meet into longer chains; close chains that loop.
 pub fn chain(open: Vec<Contour>, tol: f64) -> Vec<Contour> {
     let key = |p: V2| ((p.x / tol).round() as i64, (p.y / tol).round() as i64);
     // The same line or arc drawn twice (common in downloaded DXFs) would join to itself and
-    // fold the outline back on itself: keep one copy.
-    let mut seen = std::collections::HashSet::new();
+    // fold the outline back on itself: keep one copy. Same ends and same length isn't enough,
+    // the two halves of a circle have that: they have to go through the same middle too.
+    let mut kept: HashMap<(i64, i64), Vec<(V2, V2, V2, f64)>> = HashMap::new();
     let open: Vec<Contour> = open
         .into_iter()
         .filter(|c| {
             if c.closed || c.verts.is_empty() {
                 return true;
             }
-            let (a, b) = (key(c.start()), key(c.end()));
-            let k = (a.min(b), a.max(b), c.verts.len(), (c.length() / tol).round() as i64);
-            seen.insert(k)
+            let (a, b, len) = (c.start(), c.end(), c.length());
+            let mid = middle(c, len);
+            let (kx, ky) = key(a);
+            let same = |k: &(V2, V2, V2, f64)| ((k.0.near(a, tol) && k.1.near(b, tol)) || (k.0.near(b, tol) && k.1.near(a, tol))) && k.2.near(mid, tol * 2.0) && (k.3 - len).abs() < tol * 2.0;
+            if (-1..=1).any(|dx| (-1..=1).any(|dy| kept.get(&(kx + dx, ky + dy)).is_some_and(|v| v.iter().any(same)))) {
+                return false;
+            }
+            kept.entry(key(a)).or_default().push((a, b, mid, len));
+            kept.entry(key(b)).or_default().push((a, b, mid, len));
+            true
         })
         .collect();
     let mut pieces: Vec<Option<Contour>> = open.into_iter().map(Some).collect();
@@ -91,7 +112,10 @@ pub fn chain(open: Vec<Contour>, tol: f64) -> Vec<Contour> {
         grid.entry(key(p.start())).or_default().push((i, false));
         grid.entry(key(p.end())).or_default().push((i, true));
     }
-    let find = |grid: &HashMap<(i64, i64), Vec<(usize, bool)>>, pieces: &Vec<Option<Contour>>, p: V2, skip: usize| -> Option<(usize, bool)> {
+    let find = |grid: &HashMap<(i64, i64), Vec<(usize, bool)>>, pieces: &Vec<Option<Contour>>, p: V2, skip: usize| -> Option<((usize, bool), f64)> {
+        // The nearest end within reach: past an edge shorter than that there are two to choose from,
+        // and taking the far one leaves the edge behind.
+        let mut best: Option<((usize, bool), f64)> = None;
         let (kx, ky) = key(p);
         for dx in -1..=1 {
             for dy in -1..=1 {
@@ -102,15 +126,21 @@ pub fn chain(open: Vec<Contour>, tol: f64) -> Vec<Contour> {
                         }
                         if let Some(c) = &pieces[i] {
                             let q = if is_end { c.end() } else { c.start() };
-                            if q.near(p, tol) {
-                                return Some((i, is_end));
+                            let d = q.dist(p);
+                            if q.near(p, tol) && best.is_none_or(|b| d < b.1) {
+                                best = Some(((i, is_end), d));
                             }
                         }
                     }
                 }
             }
         }
-        None
+        best
+    };
+    // Back at the start: that's the outline closed, unless a tiny edge still fits in between.
+    let done = |cur: &Contour, next: Option<((usize, bool), f64)>, pieces: &Vec<Option<Contour>>| {
+        let gap = cur.start().dist(cur.end());
+        cur.verts.len() > 2 && gap <= tol && !next.is_some_and(|((j, _), d)| d < gap - 1e-9 && pieces[j].as_ref().is_some_and(|c| c.length() <= tol))
     };
     let mut out = vec![];
     for i in 0..pieces.len() {
@@ -121,10 +151,8 @@ pub fn chain(open: Vec<Contour>, tol: f64) -> Vec<Contour> {
         }
         // Grow forward.
         loop {
-            if cur.start().near(cur.end(), tol) && cur.verts.len() > 2 {
-                break;
-            }
-            let Some((j, is_end)) = find(&grid, &pieces, cur.end(), usize::MAX) else { break };
+            let next = find(&grid, &pieces, cur.end(), usize::MAX);
+            let Some(((j, is_end), _)) = next.filter(|_| !done(&cur, next, &pieces)) else { break };
             let mut next = pieces[j].take().unwrap();
             if is_end {
                 next.reverse();
@@ -135,10 +163,8 @@ pub fn chain(open: Vec<Contour>, tol: f64) -> Vec<Contour> {
         }
         // Grow backward.
         loop {
-            if cur.start().near(cur.end(), tol) && cur.verts.len() > 2 {
-                break;
-            }
-            let Some((j, is_end)) = find(&grid, &pieces, cur.start(), usize::MAX) else { break };
+            let next = find(&grid, &pieces, cur.start(), usize::MAX);
+            let Some(((j, is_end), _)) = next.filter(|_| !done(&cur, next, &pieces)) else { break };
             let mut prev = pieces[j].take().unwrap();
             if !is_end {
                 prev.reverse();
@@ -158,6 +184,22 @@ pub fn chain(open: Vec<Contour>, tol: f64) -> Vec<Contour> {
             }
         }
         out.push(cur);
+    }
+    // A crumb left over beside an outline it belonged to would be cut as a line of its own: a
+    // pierce on the edge of the part.
+    if out.len() > 1 {
+        let crumb: Vec<bool> = out.iter().map(|c| !c.closed && !c.verts.is_empty() && c.length() <= tol).collect();
+        if crumb.iter().any(|&c| c) {
+            let ix = crate::region::BoxIndex::new(out.iter().map(|c| c.bbox()).collect());
+            let keep: Vec<bool> = (0..out.len())
+                .map(|i| {
+                    let p = out[i].start();
+                    !crumb[i] || !ix.any(&crate::geom::BBox { min: p, max: p }.expand(tol), |j| !crumb[j] && out[j].distance(p) <= tol)
+                })
+                .collect();
+            let mut k = keep.iter();
+            out.retain(|_| *k.next().unwrap());
+        }
     }
     out
 }
@@ -185,14 +227,15 @@ pub fn import_dxf(path: &std::path::Path, opts: &ImportOpts) -> Result<Imported,
 
 pub fn import_dxf_bytes(bytes: &[u8], opts: &ImportOpts) -> Result<Imported, String> {
     let mut cur = std::io::Cursor::new(bytes);
+    let frozen = frozen_layers(bytes);
     match dxf::Drawing::load(&mut cur) {
-        Ok(drawing) => import_dxf_drawing(&drawing, opts),
+        Ok(drawing) => import_dxf_drawing(&drawing, opts, &frozen),
         Err(first) => {
             // Many art sites write sloppy DXF (e.g. "1.0E 20" floats). Clean it up and retry.
             let fixed = sanitize_dxf(bytes);
             let mut cur = std::io::Cursor::new(fixed);
             let drawing = dxf::Drawing::load(&mut cur).map_err(|_| format!("DXF read error: {first}"))?;
-            let mut imp = import_dxf_drawing(&drawing, opts)?;
+            let mut imp = import_dxf_drawing(&drawing, opts, &frozen)?;
             imp.warnings.push("File had formatting errors that were repaired".into());
             Ok(imp)
         }
@@ -244,7 +287,34 @@ fn dxf_scale(u: dxf::enums::Units, fallback: f64) -> f64 {
     }
 }
 
-fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Imported, String> {
+/// Layers frozen in a (text) DXF: hidden there just like ones switched off, but the reader drops
+/// that flag.
+fn frozen_layers(bytes: &[u8]) -> Vec<String> {
+    let text = String::from_utf8_lossy(bytes);
+    let mut lines = text.lines().map(|l| l.trim());
+    let mut out = vec![];
+    let (mut in_layer, mut name, mut flags) = (false, String::new(), 0i64);
+    while let (Some(code), Some(value)) = (lines.next(), lines.next()) {
+        match code {
+            "0" => {
+                if in_layer && flags & 1 == 1 {
+                    out.push(std::mem::take(&mut name));
+                }
+                // The tables come before any shapes.
+                if value == "ENDSEC" && !out.is_empty() || value == "LINE" || value == "LWPOLYLINE" {
+                    break;
+                }
+                (in_layer, flags) = (value == "LAYER", 0);
+            }
+            "2" if in_layer => name = value.to_string(),
+            "70" if in_layer => flags = value.parse().unwrap_or(0),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts, frozen: &[String]) -> Result<Imported, String> {
     use dxf::enums::Units as U;
     let du = drawing.header.default_drawing_units;
     let known = matches!(du, U::Inches | U::Feet | U::Millimeters | U::Centimeters | U::Meters | U::Mils | U::Microns | U::Yards | U::Decimeters);
@@ -256,8 +326,8 @@ fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Impor
     let mut out = Imported::default();
     let mut skipped: HashMap<&'static str, usize> = HashMap::new();
     let root = Xform::scale(scale, scale);
-    // Layers that should never be cut: switched off in the DXF, or AutoCAD's Defpoints.
-    let hidden: std::collections::HashSet<String> = drawing.layers().filter(|l| !l.is_layer_on || l.name.eq_ignore_ascii_case("defpoints")).map(|l| l.name.clone()).collect();
+    // Layers that should never be cut: switched off or frozen in the DXF, or AutoCAD's Defpoints.
+    let hidden: std::collections::HashSet<String> = drawing.layers().filter(|l| !l.is_layer_on || frozen.iter().any(|f| f.eq_ignore_ascii_case(&l.name)) || l.name.eq_ignore_ascii_case("defpoints")).map(|l| l.name.clone()).collect();
     let mut hidden_count = 0usize;
     DXF_BUDGET.with(|b| b.set(DXF_MAX_ENTITIES));
     DXF_HIDDEN.with(|h| *h.borrow_mut() = hidden.clone());
@@ -270,7 +340,7 @@ fn import_dxf_drawing(drawing: &dxf::Drawing, opts: &ImportOpts) -> Result<Impor
         dxf_entity(e, &root, &blocks, &mut loose, &mut out, &mut skipped, opts, 0, None);
     }
     if hidden_count > 0 {
-        out.warnings.push(format!("Skipped {hidden_count} entities on hidden/Defpoints layers or in paper space"));
+        out.warnings.push(format!("Skipped {hidden_count} entities on hidden, frozen or Defpoints layers or in paper space"));
     }
     if DXF_BUDGET.with(|b| b.get()) == 0 {
         out.warnings.push(format!("Stopped after {DXF_MAX_ENTITIES} shapes: the file repeats blocks far too many times (a broken or hostile DXF)"));
@@ -792,6 +862,8 @@ pub fn parse_gcode(text: &str) -> GcodePreview {
     let accumove = text.lines().any(|l| l.contains("M64") && gcode::fires(&gcode::words(l)));
     let mut scale = if accumove { 25.4 } else { 1.0 };
     let mut abs = true;
+    let mut ij_places = false; // after G90.1, I and J are places on the table
+    let mut off = V2::ZERO; // what the program calls a place, less where that is (G92)
     let mut mode = 0; // 0,1,2,3
     let mut pos = V2::ZERO;
     let mut cur: Vec<V2> = vec![pos];
@@ -815,10 +887,10 @@ pub fn parse_gcode(text: &str) -> GcodePreview {
         if gcode::fires(&words) {
             out.pierces.push(pos);
         }
-        let mut target = pos;
+        let mut target = pos + off;
         let mut has_xy = false;
-        let (mut ii, mut jj) = (0.0, 0.0);
-        let (mut cx, mut cy) = (None, None);
+        let mut here = false;
+        let mut arc = gcode::ArcWords::default();
         for &(l, v) in &words {
             match l {
                 'G' => {
@@ -830,27 +902,34 @@ pub fn parse_gcode(text: &str) -> GcodePreview {
                         30 => mode = 3,
                         900 => abs = true,
                         910 => abs = false,
+                        901 => ij_places = true,
+                        911 => ij_places = false,
+                        920 => here = true,
                         _ => {}
                     }
                 }
                 'X' => {
-                    target.x = if abs { v * scale } else { target.x + v * scale };
+                    target.x = if abs || here { v * scale } else { target.x + v * scale };
                     has_xy = true;
                 }
                 'Y' => {
-                    target.y = if abs { v * scale } else { target.y + v * scale };
+                    target.y = if abs || here { v * scale } else { target.y + v * scale };
                     has_xy = true;
                 }
-                'I' => ii = v * scale,
-                'J' => jj = v * scale,
-                'x' => cx = Some(v * scale),
-                'y' => cy = Some(v * scale),
-                _ => {}
+                _ => arc.take(l, v * scale),
             }
         }
-        if !has_xy {
+        if here {
+            // Not a move: from now on this spot goes by another name.
+            off = target - pos;
             continue;
         }
+        let turn = mode >= 2 && arc.has_centre();
+        if !has_xy && !turn {
+            continue;
+        }
+        let (from, to) = (pos + off, target);
+        target = to - off;
         let rapid = mode == 0;
         if rapid != cur_rapid {
             push(&mut out, &mut cur, cur_rapid, pos);
@@ -858,10 +937,20 @@ pub fn parse_gcode(text: &str) -> GcodePreview {
         }
         match mode {
             2 | 3 => {
-                let c = v2(cx.unwrap_or(pos.x + ii), cy.unwrap_or(pos.y + jj));
-                let seg = crate::cam::Move::Arc { to: target, c, ccw: mode == 3 }.seg(pos);
-                // Coarser on big arcs so one line can't make thousands of points.
-                seg.flatten_into(0.05_f64.max(seg.length() / 512.0), &mut cur);
+                let (c, ccw) = (arc.centre(from, to, mode == 3, ij_places) - off, mode == 3);
+                let mut draw = |a: V2, b: V2| {
+                    let seg = crate::cam::Move::Arc { to: b, c, ccw }.seg(a);
+                    // Coarser on big arcs so one line can't make thousands of points.
+                    seg.flatten_into(0.05_f64.max(seg.length() / 512.0), &mut cur);
+                };
+                if turn && target.near(pos, 1e-6) {
+                    // Back to where it started is all the way round.
+                    let half = c * 2.0 - pos;
+                    draw(pos, half);
+                    draw(half, target);
+                } else {
+                    draw(pos, target);
+                }
             }
             _ => cur.push(target),
         }
@@ -962,6 +1051,61 @@ mod tests {
     }
 
     #[test]
+    fn frozen_layers_are_left_out() {
+        let line = |layer: &str, y: f64| format!("0\nLINE\n8\n{layer}\n10\n0.0\n20\n{y}\n30\n0.0\n11\n50.0\n21\n{y}\n31\n0.0\n");
+        let layer = |name: &str, flags: i32, colour: i32| format!("0\nLAYER\n2\n{name}\n70\n{flags}\n62\n{colour}\n6\nCONTINUOUS\n");
+        let t = format!(
+            "0\nSECTION\n2\nHEADER\n9\n$INSUNITS\n70\n4\n0\nENDSEC\n0\nSECTION\n2\nTABLES\n0\nTABLE\n2\nLAYER\n70\n4\n{}{}{}{}0\nENDTAB\n0\nENDSEC\n0\nSECTION\n2\nENTITIES\n{}{}{}{}0\nENDSEC\n0\nEOF\n",
+            layer("Cut", 0, 7), layer("Notes", 1, 7), layer("Locked", 4, 7), layer("Off", 0, -7), line("Cut", 0.0), line("Notes", 9.0), line("Locked", 18.0), line("Off", 27.0)
+        );
+        let imp = import_dxf_bytes(t.as_bytes(), &ImportOpts::default()).unwrap();
+        let mut got: Vec<&str> = imp.layers.iter().map(|l| l.0.as_str()).collect();
+        got.sort();
+        assert_eq!(got, ["Cut", "Locked"], "{:?}", imp.warnings);
+        assert!(imp.warnings.iter().any(|w| w.starts_with("Skipped 2")), "{:?}", imp.warnings);
+    }
+
+    #[test]
+    fn tiny_edges_join_into_the_outline() {
+        // A square with one corner cut off by 0.03 mm: less than the joining distance.
+        let p = [v2(0.0, 0.0), v2(40.0, 0.0), v2(40.0, 39.98), v2(39.98, 40.0), v2(0.0, 40.0)];
+        let line = |i: usize, back: bool| {
+            let (a, b) = (p[i], p[(i + 1) % 5]);
+            if back { Contour::line(b, a) } else { Contour::line(a, b) }
+        };
+        // However the pieces are ordered and drawn.
+        for first in 0..5 {
+            for back in 0..32 {
+                for step in [1, 2, 3] {
+                    let lines: Vec<Contour> = (0..5).map(|k| (first + k * step) % 5).map(|i| line(i, back >> i & 1 == 1)).collect();
+                    let out = chain(lines, 0.05);
+                    assert!(out.len() == 1 && out[0].closed && (out[0].area().abs() - 1600.0).abs() < 0.01, "{first} {back} {step}: {out:?}");
+                }
+            }
+        }
+        // Small on its own is still a drawing.
+        assert_eq!(chain(vec![Contour::line(v2(0.0, 0.0), v2(0.03, 0.0)), Contour::line(v2(9.0, 0.0), v2(9.0, 5.0))], 0.05).len(), 2);
+    }
+
+    #[test]
+    fn a_circle_drawn_as_two_halves_stays_whole() {
+        // Two half circles have the same ends and the same length: they aren't one drawn twice.
+        let arc = |a: &'static str, b: &'static str| vec![(0, "ARC"), (8, "0"), (10, "5.0"), (20, "5.0"), (30, "0.0"), (40, "2.0"), (50, a), (51, b)];
+        let (top, bottom) = (arc("0.0", "180.0"), arc("180.0", "0.0"));
+        let imp = import_dxf_bytes(&dxf_text(&[&top, &bottom], 4), &ImportOpts::default()).unwrap();
+        let c = &imp.layers[0].1;
+        assert!(c.len() == 1 && c[0].closed && (c[0].area().abs() - std::f64::consts::PI * 4.0).abs() < 1e-6, "{c:?}");
+        // With one half there twice it's still that circle.
+        let imp = import_dxf_bytes(&dxf_text(&[&top, &bottom, &top], 4), &ImportOpts::default()).unwrap();
+        let c = &imp.layers[0].1;
+        assert!(c.len() == 1 && c[0].closed && (c[0].area().abs() - std::f64::consts::PI * 4.0).abs() < 1e-6, "{c:?}");
+        // The same for two curves that meet at both ends (an eye), and loose lines round a square.
+        let p = |v: &[(f64, f64)]| Contour::polyline(&v.iter().map(|p| v2(p.0, p.1)).collect::<Vec<_>>(), false);
+        let eye = chain(vec![p(&[(0.0, 0.0), (5.0, 3.0), (10.0, 0.0)]), p(&[(0.0, 0.0), (5.0, -3.0), (10.0, 0.0)])], 0.05);
+        assert!(eye.len() == 1 && eye[0].closed && (eye[0].area().abs() - 30.0).abs() < 1e-9, "{eye:?}");
+    }
+
+    #[test]
     fn gcode_parse_basic() {
         // Without its G70 a Torchmate program is still in inches.
         let g = "'Made by hand\nG90\nG00X1.058Y1.433\nM64\nG01X0.848Y1.377F100.\nG03X0.793Y1.168CX0.881Y1.256\nM65\nM02\n";
@@ -973,5 +1117,20 @@ mod tests {
         let p = parse_gcode(g);
         assert_eq!(p.pierces.len(), 1);
         assert!(p.paths.len() >= 2);
+        // A whole circle: ending where it starts, or with no end given; and by its radius.
+        let around = |line: &str| {
+            let p = parse_gcode(&format!("G21 G90\nG0 X30 Y20\nM3\n{line}\nM5\n"));
+            let pts: Vec<V2> = p.paths.iter().filter(|p| !p.0).flat_map(|p| p.1.clone()).collect();
+            assert!(pts.iter().all(|q| (q.dist(v2(20.0, 20.0)) - 10.0).abs() < 0.06), "{line}: {pts:?}");
+            pts.iter().fold(crate::geom::BBox::EMPTY, |b, q| b.union(&crate::geom::BBox::from_pts(*q, *q)))
+        };
+        for line in ["G2 X30 Y20 I-10 J0 F900", "G3 I-10 F900", "G2 X10 Y20 R10 F900\nX30 R10"] {
+            let bb = around(line);
+            assert!((bb.w() - 20.0).abs() < 0.15 && (bb.h() - 20.0).abs() < 0.15, "{line}: {bb:?}");
+        }
+        // Zero moved with G92: the cut is still where the torch is.
+        let p = parse_gcode("G21 G90\nG0 X50 Y50\nG92 X0 Y0\nM3\nG1 X10 Y0 F900\nG2 X10 Y0 I-5 J0\n");
+        let bb = p.paths.iter().filter(|p| !p.0).flat_map(|p| &p.1).fold(crate::geom::BBox::EMPTY, |b, q| b.union(&crate::geom::BBox::from_pts(*q, *q)));
+        assert!(p.pierces == [v2(50.0, 50.0)] && bb.min.near(v2(50.0, 45.0), 0.1) && bb.max.near(v2(60.0, 55.0), 0.1), "{bb:?}");
     }
 }
