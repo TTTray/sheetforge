@@ -20,7 +20,12 @@ web-time = "1"
 
 # Desktop: native window on Wayland / X11 / Windows.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "persistence"] }
+eframe = { version = "0.38", default-features = false, features = ["default_fonts", "glow", "wayland", "x11", "persistence", "links"] }
+# The Update button: HTTPS with the operating system's own certificates, checksums, and the package.
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+sha2 = "0.10"
+zip = { version = "9", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 
 # Web build: runs in a browser canvas (phones, tablets, any computer).
 [target.'cfg(target_arch = "wasm32")'.dependencies]

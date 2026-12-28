@@ -170,7 +170,7 @@ fn handle(app: &mut App, ctx: &egui::Context, req: &Request) -> Option<Result<Va
         return Some(Err(format!("{}: {e}", c.name)));
     }
     Some(match req.method.as_str() {
-        "app_status" => Ok(json!({"app": "SheetForge", "version": env!("CARGO_PKG_VERSION"), "file": app.path.as_ref().map(|p| p.display().to_string()), "selection": app.sel, "tool": app.tool.label(), "dirty": app.dirty()})),
+        "app_status" => Ok(json!({"app": "SheetForge", "version": crate::update::VERSION, "file": app.path.as_ref().map(|p| p.display().to_string()), "selection": app.sel, "tool": app.tool.label(), "dirty": app.dirty()})),
         "screenshot" => {
             // A .png only, and never a link; the default is a fresh name in the temp folder.
             let path = p.get("path").and_then(|v| v.as_str()).map(|s| s.to_string()).unwrap_or_else(|| {

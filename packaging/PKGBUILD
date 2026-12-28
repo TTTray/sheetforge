@@ -1,7 +1,7 @@
 # Maintainer: SheetForge contributors
 # Build from the local checkout:  cd packaging && makepkg -si
 pkgname=sheetforge
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
 pkgdesc="Free, open-source 2D CAD/CAM for CNC plasma tables (with MCP server)"
 arch=('x86_64')

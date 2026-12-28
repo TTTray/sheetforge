@@ -1981,7 +1981,7 @@ fn misc_windows(app: &mut App, ctx: &egui::Context) {
     let mut open = app.dialogs.about_open;
     egui::Window::new("About SheetForge").open(&mut open).show(ctx, |ui| {
         ui.heading("SheetForge");
-        ui.label(format!("Version {}", env!("CARGO_PKG_VERSION")));
+        ui.label(format!("Version {}", crate::update::VERSION));
         ui.label("Free, open-source 2D CAD/CAM for CNC plasma tables.");
         ui.label("Built in Rust with egui, cavalier_contours, dxf-rs, usvg, vtracer, ttf-parser.");
         ui.label(RichText::new("Always test new programs on scrap first.").color(theme::WARN));

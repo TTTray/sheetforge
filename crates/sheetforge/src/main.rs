@@ -1,4 +1,6 @@
 //! SheetForge — free, open-source 2D CAD/CAM for CNC plasma tables.
+// On Windows: no black console window beside the app.
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
 mod autosave;
@@ -20,6 +22,7 @@ mod table_model;
 mod theme;
 mod tuning_ui;
 mod twin;
+mod update;
 
 #[cfg(not(target_arch = "wasm32"))]
 use std::path::PathBuf;
@@ -47,10 +50,12 @@ fn main() {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn main() -> eframe::Result<()> {
+    let _ = update::this_program();
     let mut control: Option<u16> = Some(control::DEFAULT_PORT);
     let mut open: Option<PathBuf> = None;
     let mut args = std::env::args().skip(1);
     let mut files_only = false;
+    let mut after_update = false;
     while let Some(a) = args.next() {
         if files_only {
             open = Some(PathBuf::from(a));
@@ -62,6 +67,7 @@ fn main() -> eframe::Result<()> {
             "send" => {
                 // `sheetforge send file.dxf`: hand files to the running app (or the inbox).
                 let mut code = 0;
+                show_in_console();
                 for f in args.by_ref() {
                     if let Err(e) = send_file(&PathBuf::from(&f)) {
                         eprintln!("{f}: {e}");
@@ -72,13 +78,24 @@ fn main() -> eframe::Result<()> {
             }
             "--control" => control = args.next().and_then(|p| p.parse().ok()),
             "--no-control" => control = None,
+            // The copy that was just replaced started this one.
+            "--after-update" => after_update = true,
+            "--version" | "-V" => {
+                show_in_console();
+                println!("SheetForge {}", update::VERSION);
+                return Ok(());
+            }
             "--help" | "-h" => {
+                show_in_console();
                 println!("sheetforge [file.sfg|file.dxf|file.svg|image] [--control PORT] [--no-control]");
                 println!("  The control port (default {}) lets sheetforge-mcp drive the app.", control::DEFAULT_PORT);
                 return Ok(());
             }
             other => open = Some(PathBuf::from(other)),
         }
+    }
+    if after_update {
+        update::wait_for_old_copy(control);
     }
     // Single instance: if SheetForge is already open, give it the file and get out of the way.
     if let Some(p) = &open
@@ -108,7 +125,27 @@ fn main() -> eframe::Result<()> {
         persistence_path: std::env::var("SHEETFORGE_CONFIG").ok().map(|d| PathBuf::from(d).join("app.ron")),
         ..Default::default()
     };
-    eframe::run_native("SheetForge", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, control, open)))))
+    let end = eframe::run_native("SheetForge", options, Box::new(move |cc| Ok(Box::new(app::App::new(cc, control, open)))));
+    update::start_new_version();
+    end
+}
+
+/// A Windows program without its own console can still write to the one it was started from.
+#[cfg(not(target_arch = "wasm32"))]
+fn show_in_console() {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(process: u32) -> i32;
+        }
+        // (Not when the output already goes to a file or another program.)
+        if std::io::stdout().as_raw_handle().is_null() {
+            // SAFETY: a plain system call; -1 means the program that started this one.
+            unsafe { AttachConsole(u32::MAX) };
+        }
+    }
 }
 
 /// Ask a running SheetForge to open `path`. Err if none is listening.

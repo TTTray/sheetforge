@@ -34,7 +34,7 @@ Made to run on the old PC next to the table.
 
 - **Idle costs nothing:** the window only redraws when something changes. The inbox is watched by a tiny background thread that wakes the app only when a file arrives.
 - **Animations run at 30 fps**, and the simulation rebuilds its program only when the drawing or machine changes, never per frame.
-- About **100 MB of RAM** (most of it the graphics driver), starts in about **0.2 s**, and the app is a single **19 MB** file with no runtime to install. System fonts are memory-mapped, not loaded.
+- About **100 MB of RAM** (most of it the graphics driver), starts in about **0.2 s**, and the app is a single **28 MB** file with no runtime to install. System fonts are memory-mapped, not loaded.
 - Works anywhere OpenGL 2.0 / GLES 2.0 does: Linux and Windows. (The detailed 3D table needs OpenGL 3.1 or WebGL 2; without it the 3D view uses simple shapes.)
 
 ## How it works
@@ -128,6 +128,14 @@ Made to run on the old PC next to the table.
 
 ## Install
 
+**Windows**: download [sheetforge-windows-x64.zip](https://github.com/TTTray/sheetforge/releases/latest/download/sheetforge-windows-x64.zip), unzip the folder somewhere like Documents, and double-click `sheetforge.exe`. Nothing gets installed. The files aren't signed, so the first time Windows may say *Windows protected your PC*: click **More info**, then **Run anyway**.
+
+**Linux**: download [sheetforge-linux-x86_64.zip](https://github.com/TTTray/sheetforge/releases/latest/download/sheetforge-linux-x86_64.zip), unzip it and run `./sheetforge`. It needs a very recent system (glibc 2.44 or newer, such as an up-to-date Arch or CachyOS); on anything older, build it as below.
+
+**Updates**: when a newer release is out, a blue **Update** button shows at the top right. **Update now** downloads it, checks it against the release's checksum, swaps it in and offers a restart. SheetForge asks GitHub for the newest version at every start and once a day, and sends nothing about you or your drawings. **Help ▸ Check for updates automatically** turns that off.
+
+### Build it yourself
+
 **Linux** (installs to `~/.local`, with menu entry and icon):
 
 ```bash
@@ -136,7 +144,7 @@ Made to run on the old PC next to the table.
 
 Arch users can use `packaging/PKGBUILD`.
 
-**Windows**: build on Windows with `cargo build --release`, or cross-compile from Linux with `scripts/build-windows.sh`. Either way gives `sheetforge.exe` and `sheetforge-mcp.exe`.
+**Windows**: build on Windows with `cargo build --release`, or cross-compile from Linux with `scripts/build-windows.sh`. Either way gives `sheetforge.exe` and `sheetforge-mcp.exe`. `scripts/package-release.sh` makes the release files.
 
 **From source** (Rust stable):
 

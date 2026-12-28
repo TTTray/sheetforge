@@ -104,6 +104,8 @@ pub enum Pending {
     New,
     Open(PathBuf),
     Quit,
+    /// Close, and start this program (the version that was just installed).
+    Restart(PathBuf),
 }
 
 pub struct App {
@@ -208,6 +210,7 @@ pub struct App {
     /// This window's autosave file (None: nowhere to keep one).
     autosave: Option<crate::autosave::Slot>,
     saved_settings: Option<Settings>,
+    pub update: crate::update::Updater,
     /// Unsaved work found from an earlier run, waiting for an answer.
     recover: Vec<crate::autosave::Leftover>,
 }
@@ -238,6 +241,8 @@ struct Settings {
     /// Test cuts in progress: they're read long after they're set up.
     #[serde(default)]
     tuning: Option<sheetforge_core::tune::Tuning>,
+    #[serde(default)]
+    update: crate::update::Memo,
 }
 
 /// Files dropped here (by the SolidCraft plugin, the Fusion add-in, a script or a shared folder)
@@ -361,6 +366,7 @@ impl App {
             autosaved_doc: None,
             autosave: crate::autosave::Slot::new(&config_dir()),
             saved_settings: None,
+            update: Default::default(),
             recover: match cc.storage {
                 Some(s) if crate::files::WEB => s.get_string("unsaved").and_then(|t| crate::autosave::from_text(&t)).into_iter().collect(),
                 _ => crate::autosave::leftovers(&config_dir()),
@@ -398,6 +404,7 @@ impl App {
                 app.doc.sheet.thickness = t;
             }
             app.dialogs.tune.now = st.tuning;
+            app.update.memo = st.update;
             app.inbox = if st.inbox_off { None } else { Some(st.inbox.map(PathBuf::from).unwrap_or_else(default_inbox)) };
             app.saved_doc = app.doc.clone();
         }
@@ -700,7 +707,10 @@ impl App {
             Pending::Open(p) => {
                 self.open_path_now(&p);
             }
-            Pending::Quit => {
+            Pending::Quit | Pending::Restart(_) => {
+                if let Pending::Restart(exe) = action {
+                    crate::update::restart_after_closing(exe, self.path.as_deref());
+                }
                 self.allow_close = true;
                 self.egui_ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
@@ -715,6 +725,7 @@ impl App {
             Pending::New => "starting a new drawing",
             Pending::Open(_) => "opening another project",
             Pending::Quit => "closing SheetForge",
+            Pending::Restart(_) => "restarting SheetForge",
         };
         let mut choice: Option<u8> = None;
         egui::Modal::new(egui::Id::NULL.with("save_changes")).show(ctx, |ui| {
@@ -2531,11 +2542,13 @@ impl App {
                 if ui.button("Keyboard shortcuts").clicked() {
                     self.dialogs.help_open = true;
                 }
+                crate::update::menu(self, ui);
                 if ui.button("About SheetForge").clicked() {
                     self.dialogs.about_open = true;
                 }
             });
             if self.narrow(ui.ctx()) {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| crate::update::button(self, ui));
                 return;
             }
             ui.add_space(8.0);
@@ -2565,6 +2578,7 @@ impl App {
             let (r, _) = ui.allocate_exact_size(egui::vec2(g.size().x + 24.0, 24.0), egui::Sense::hover());
             ui.painter().rect_filled(r, 4.0, theme::HOVER_BG);
             ui.painter().galley(r.center() - g.size() / 2.0, g, theme::TEXT);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| crate::update::button(self, ui));
         });
     }
 }
@@ -2658,6 +2672,7 @@ impl App {
             inbox: self.inbox.as_ref().map(|p| p.display().to_string()),
             inbox_off: self.inbox.is_none(),
             tuning: self.dialogs.tune.now.clone(),
+            update: self.update.memo.clone(),
         }
     }
 }
@@ -2792,6 +2807,7 @@ impl eframe::App for App {
         self.time = ctx.input(|i| i.time);
         self.autosave_tick(ctx);
         self.library_tick(ctx);
+        crate::update::tick(self, ctx);
         // The same for the settings: eframe saves them on the first frame 30 s after the last time.
         if self.saved_settings.as_ref() != Some(&self.settings()) {
             ctx.request_repaint_after(std::time::Duration::from_millis(30_500));
@@ -2903,6 +2919,7 @@ impl eframe::App for App {
                 }
             });
             crate::dialogs::show(self, &ctx);
+            crate::update::show(self, &ctx);
             return;
         }
         if self.sketch_edit.is_some() {
@@ -2983,6 +3000,7 @@ impl eframe::App for App {
         self.params_window(&ctx);
         self.report_window(&ctx);
         self.recover_window(&ctx);
+        crate::update::show(self, &ctx);
     }
 }
 

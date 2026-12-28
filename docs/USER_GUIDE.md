@@ -315,11 +315,29 @@ If the drawing is set up for a machine that isn't in your list, SheetForge won't
 - Changes to machines and the cut chart save themselves.
 - **Cut ▸ Posts** edits the G-code templates (TOML). `{?ihs}…{/ihs}` blocks appear only when a setting is on. Change the `name` to save it as a new post. A built-in post you changed can be put back as it was. Posts live in `~/.config/sheetforge/posts/`.
 
+### Where the built-in numbers come from
+
+- **Langmuir tables**: the cutting size and top speed are the ones on Langmuir's spec pages and in FireControl itself. The G-code and the touch-off (probe distances, speeds and the 0.02 in backlash) follow Langmuir's *Post Processing for FireControl* guide and a FireControl post from their forum.
+- **Lincoln Torchmates**: size and speed from Lincoln's spec sheet, the G-code from their VMD manual.
+- **Cut charts** (amps, speed, kerf, heights, pierce delay), the PrimeWeld CUT60 ones included, are **approximate starting values, not a manufacturer's chart**. Compare them with the chart for your own cutter and torch, and find the real numbers with **Tuning**.
+
+SheetForge isn't connected to your table and can't read settings from it.
+
 ## Unsaved work
 
 SheetForge keeps a copy of unsaved work once a minute, for each window on its own. If it crashes or the computer goes down, the next start offers it back under *Recover unsaved work?*
 
 Files dropped in the inbox folder go to `Inbox/imported` once they're in the drawing. One that can't be read goes to `Inbox/failed`, and the **Log** (bottom right) says why.
+
+## Updates
+
+When a newer version is out, a blue **Update to …** button shows at the top right of the window. Click it to see what's new:
+
+- **Update now** downloads the new version, checks it, puts it in place of this one and offers a restart. If your drawing isn't saved you're asked first, and the same project opens again afterwards.
+- **Remind me later** hides the button for three days, **Skip this version** until there's a newer one.
+- If SheetForge sits in a folder it can't write to (like Program Files), you get **Download in browser** instead.
+
+**Help ▸ Check for updates** looks right away. SheetForge also looks at every start and once a day; **Help ▸ Check for updates automatically** turns that off. It asks GitHub for the newest release and sends nothing about you or your drawings. The web version has no button: it updates itself when you open it online.
 
 ## In a browser (web version)
 
