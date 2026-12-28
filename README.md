@@ -128,7 +128,7 @@ Made to run on the old PC next to the table.
 
 ## Install
 
-**Windows**: download [sheetforge-windows-x64.zip](https://github.com/TTTray/sheetforge/releases/latest/download/sheetforge-windows-x64.zip), unzip the folder somewhere like Documents, and double-click `sheetforge.exe`. Nothing gets installed. The files aren't signed, so the first time Windows may say *Windows protected your PC*: click **More info**, then **Run anyway**.
+**Windows**: download **[SheetForge.exe](https://github.com/TTTray/sheetforge/releases/latest/download/SheetForge.exe)** and double-click it. That's all: nothing gets installed. It isn't signed, so the first time Windows may say *Windows protected your PC*: click **More info**, then **Run anyway**. (For the AI helper, get [the zip](https://github.com/TTTray/sheetforge/releases/latest/download/sheetforge-windows-x64.zip) instead.)
 
 **Linux**: download [sheetforge-linux-x86_64.zip](https://github.com/TTTray/sheetforge/releases/latest/download/sheetforge-linux-x86_64.zip), unzip it and run `./sheetforge`. It needs a very recent system (glibc 2.44 or newer, such as an up-to-date Arch or CachyOS); on anything older, build it as below.
 

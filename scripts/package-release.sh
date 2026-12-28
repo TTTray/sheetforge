@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Build the files of a release into dist/release/: a .zip for Windows, one for Linux, and their
-# checksums. The names stay the same from release to release: the Update button and the README's
+# Build the files of a release into dist/release/: SheetForge.exe (all most people need), a .zip
+# for Windows (the Update button uses it), one for Linux, and their checksums. The names stay the same from release to release: the Update button and the README's
 # download links look for them.
 #
 #   scripts/package-release.sh [windows] [linux]      (both when none is named)
@@ -13,7 +13,7 @@ VERSION=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 WHAT="${*:-windows linux}"
 OUT=dist/release
 mkdir -p "$OUT"
-rm -f "$OUT"/sheetforge-*.zip "$OUT/SHA256SUMS.txt"
+rm -f "$OUT"/sheetforge-*.zip "$OUT/SheetForge.exe" "$OUT/SHA256SUMS.txt"
 TMP=$(mktemp -d)
 trap 'rm -rf "$TMP"' EXIT
 
@@ -57,6 +57,7 @@ Click \"More info\", then \"Run anyway\"." \
 "sheetforge.exe       the app
 sheetforge-mcp.exe   lets an AI assistant drive the app (optional)
 USER_GUIDE.md        the manual" dist/windows/sheetforge.exe dist/windows/sheetforge-mcp.exe
+  cp dist/windows/sheetforge.exe "$OUT/SheetForge.exe"
 fi
 if [[ " $WHAT " == *" linux "* ]]; then
   pack sheetforge-linux-x86_64.zip x86_64-unknown-linux-gnu \
@@ -67,4 +68,4 @@ scripts/install.sh instead. That is also the way if it says GLIBC is too old." \
 sheetforge-mcp    lets an AI assistant drive the app (optional)
 USER_GUIDE.md     the manual" target/linux/release/sheetforge target/linux/release/sheetforge-mcp
 fi
-(cd "$OUT" && sha256sum sheetforge-*.zip > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -la)
+(cd "$OUT" && sha256sum *.exe *.zip > SHA256SUMS.txt && cat SHA256SUMS.txt && ls -la)
